@@ -43,7 +43,7 @@
         "name": "Tagvico",
         "applicationCategory": "DocumentManagementApplication",
         "operatingSystem": "Docker",
-        "softwareVersion": "3.5.0",
+        "softwareVersion": "3.5.1",
         "description": "Self-hosted document automation, archive research, action tracking, and controlled tag cleanup for Paperless-ngx.",
         "url": "https://tagvico.arturf.ch/",
         "downloadUrl": "https://github.com/arturict/tagvico-ai/releases",
@@ -2013,7 +2013,7 @@
 
     <div class="release-note" role="status">
       <div class="container">
-        <span class="release-pill">v3.5.0</span>
+        <span class="release-pill">v3.5.1</span>
         <span>Sign in with ChatGPT, a chat-first start page, and a redesigned interface.</span>
       </div>
     </div>
@@ -2426,7 +2426,7 @@
               </div>
               <pre><code>services:
   tagvico-ai:
-    image: ghcr.io/arturict/tagvico-ai:3.5.0
+    image: ghcr.io/arturict/tagvico-ai:3.5.1
     restart: unless-stopped
     ports:
       - "${TAGVICO_AI_BIND_ADDRESS:-127.0.0.1}:8080:3000"
@@ -2464,7 +2464,7 @@ volumes:
     <script>
       const composeSnippet = `services:
   tagvico-ai:
-    image: ghcr.io/arturict/tagvico-ai:3.5.0
+    image: ghcr.io/arturict/tagvico-ai:3.5.1
     restart: unless-stopped
     ports:
       - "\${TAGVICO_AI_BIND_ADDRESS:-127.0.0.1}:8080:3000"

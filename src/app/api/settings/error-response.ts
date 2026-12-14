@@ -4,9 +4,9 @@ import { apiError } from '@/lib/server/auth';
 /** A union reports "Invalid input"; the useful message is in the branch that came closest. */
 function readableMessage(issue: ZodIssue): string {
   if (issue.code === 'invalid_union') {
-    const nested = issue.unionErrors
-      .flatMap((error) => error.issues)
-      .find((candidate) => candidate.code !== 'invalid_literal' && candidate.code !== 'invalid_type');
+    const nested = issue.errors
+      .flat()
+      .find((candidate) => candidate.code !== 'invalid_value' && candidate.code !== 'invalid_type');
     if (nested) return readableMessage(nested);
   }
   return issue.message;

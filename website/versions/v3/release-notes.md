@@ -1,5 +1,23 @@
 # Release notes
 
+## v3.5.1
+
+Released 14 December 2026.
+
+Tagvico 3.5.1 is a security and maintenance patch. The chat opens about twice
+as fast and ships 328 KB instead of 781 KB of compressed JavaScript. The Ollama
+setup check works with reasoning models such as Qwen 3.5 and waits for a cold
+model load. Failed Paperless and provider checks explain the usual Docker
+network causes in plain words.
+
+Security: Next.js 16.4.6 (two critical and one high advisory), zod 4.6.7,
+axios 1.22.0, express 4.22.3, undici 6.29.2, cross-spawn 7.1.2, ws 8.23.2 and
+DOMPurify 3.5.1. `pnpm audit --prod --audit-level high` reports zero findings.
+
+Upgrade by backing up `tagvico_ai_data`, pinning
+`ghcr.io/arturict/tagvico-ai:3.5.1`, and recreating only the Tagvico
+container. This release does not change the data schema.
+
 ## v3.5.0
 
 Released 1 October 2026.

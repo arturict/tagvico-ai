@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 3.5.1 - 2026-12-14
+
+A security and maintenance patch: a faster chat start, clearer setup errors and
+patched dependencies.
 
 ### Performance
 
@@ -42,6 +45,33 @@
 - Troubleshooting explains the connection error codes, the Ollama `localhost`
   default in Docker and the 3.5.0 Ollama setup-check issue, and uses a
   Paperless endpoint that answers `401` for the network check.
+
+### Security
+
+- `next` `16.3.8` -> `16.4.6` for two critical and one high advisory
+  (GHSA-2464-fhr4-w9xw, GHSA-673q-mjm6-r5xr, GHSA-p3m5-59mp-jv5r).
+- `zod` `3.25.76` -> `4.6.7` (GHSA-mrhx-c7xc-m3w5). The settings, setup and
+  provider schemas moved to the zod 4 API; the error messages shown next to
+  settings fields are unchanged.
+- `axios` `1.22.0` with `follow-redirects` `1.16.3`, `express` `4.22.3` with
+  `body-parser` `1.20.9`, and overrides for `undici` `6.29.2`, `cross-spawn`
+  `7.1.2`, `ws` `8.23.2` and `dompurify` `3.5.1`.
+- `pnpm audit --prod --audit-level high` reports zero findings again.
+
+### Maintenance
+
+- The project uses pnpm instead of npm. Docker users see no change; the image
+  is built with `pnpm install --frozen-lockfile --prod`.
+- `nodemon` is a development dependency and no longer ships in the image.
+- The documentation answers unknown paths with a real 404 page instead of the
+  overview, and the v2 docs no longer link to a release-notes page they do not
+  have.
+
+### Upgrade note
+
+- Back up `tagvico_ai_data`, pin `ghcr.io/arturict/tagvico-ai:3.5.1` and
+  recreate only the Tagvico container. This release does not change the data
+  schema.
 
 ## 3.5.0 - 2026-10-01
 

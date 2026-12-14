@@ -124,7 +124,7 @@ export const settingsV3PatchSchema = z.object({
     }).strict().optional(),
     provider: z.object({
       instanceId: providerInstanceIdSchema,
-      values: z.record(z.union([z.string().max(4096), z.boolean()]))
+      values: z.record(z.string(), z.union([z.string().max(4096), z.boolean()]))
     }).strict().optional(),
     automation: z.object({
       scanInterval: z.string().trim().min(1, 'Enter a cron expression, for example */30 * * * *.').max(120, 'Use at most 120 characters.').optional(),
@@ -141,7 +141,7 @@ export const settingsV3PatchSchema = z.object({
     }).strict().optional(),
     tags: z.object({
       controlled: z.boolean().optional(),
-      maximumPerDocument: z.number({ invalid_type_error: 'Enter a number from 1 to 10.' })
+      maximumPerDocument: z.number({ error: 'Enter a number from 1 to 10.' })
         .int('Use a whole number.').min(1, 'Use at least 1.').max(10, 'Use at most 10.').optional(),
       groups: z.array(z.object({
         id: z.string().trim().min(1).max(100),
@@ -168,7 +168,7 @@ export const settingsV3PatchSchema = z.object({
         .refine((value) => value === '' || value.length >= 32, 'Use at least 32 characters.').optional(),
       externalApiUrl: optionalHttpUrlSchema.optional(),
       externalApiMethod: z.enum(['GET', 'POST', 'PUT']).optional(),
-      externalApiTimeout: z.number({ invalid_type_error: 'Enter a number of milliseconds.' })
+      externalApiTimeout: z.number({ error: 'Enter a number of milliseconds.' })
         .int('Use a whole number.').min(1_000, 'Use at least 1000 ms.').max(10_000, 'Use at most 10000 ms.').optional(),
       externalApiHeaders: jsonSettingSchema(32_000, true).optional(),
       externalApiBody: jsonSettingSchema(64_000).optional(),
@@ -193,7 +193,7 @@ export const setupV3Schema = z.object({
   provider: z.object({
     instanceId: providerInstanceIdSchema,
     modelId: z.string().trim().max(200).optional().default(''),
-    values: z.record(z.string().max(4096)).default({})
+    values: z.record(z.string(), z.string().max(4096)).default({})
   }).strict(),
   account: z.object({
     username: z.string().trim().min(3).max(80).regex(/^[a-zA-Z0-9._-]+$/),
