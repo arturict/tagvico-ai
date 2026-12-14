@@ -18,7 +18,7 @@ in Settings to verify Paperless and the selected provider.
 ## Startup and network checks
 
 Before setup, `/health` should return HTTP `200`, `status: "healthy"`,
-`version: "3.5.0"` and `configured: false`. After setup, expect
+`version: "3.5.1"` and `configured: false`. After setup, expect
 `configured: true`. `/api/health` can report an unconfigured provider before
 setup; use `/health` as the startup check.
 

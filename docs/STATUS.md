@@ -1,6 +1,6 @@
 # Project status
 
-**Status:** stable v3. The latest stable release is `3.5.0`.
+**Status:** stable v3. The latest stable release is `3.5.1`.
 
 ## Stable v3 contract
 
@@ -9,11 +9,12 @@ stable, reviewable Paperless-ngx workflow. The v3.4.0 release repositioned the
 product around the Action Center, added the Discord companion bot, made both
 family bots proactive and hardened, and pinned the Paperless-ngx REST API
 version. v3.4.1 was a dependency-security patch (a critical Next.js remote code
-execution advisory and other high/critical `npm audit` findings). The current
-v3.5.0 release adds Sign in with ChatGPT (ChatGPT plan provider), a chat-first
-start page with a Needs you page and per-person pages, a Channels settings tab,
-and a redesigned interface. It changes no data schema and keeps the v3
-compatibility contract. The following are commitments for the complete v3
+execution advisory and other high/critical `npm audit` findings). v3.5.0 added
+Sign in with ChatGPT (ChatGPT plan provider), a chat-first start page with a
+Needs you page and per-person pages, a Channels settings tab, and a redesigned
+interface. The current v3.5.1 release is a security and maintenance patch with a
+faster chat start and clearer setup errors. Neither release changes the data
+schema, and both keep the v3 compatibility contract. The following are commitments for the complete v3
 release line:
 
 - Existing v2 and v3 data volumes are upgraded with versioned, idempotent SQLite
@@ -44,7 +45,7 @@ by the provider and can change independently of Tagvico.
 
 - Check the [GitHub releases page](https://github.com/arturict/tagvico-ai/releases)
   before installing or upgrading. The current recommendation is to pin
-  `ghcr.io/arturict/tagvico-ai:3.5.0` rather than `latest` for explicit change
+  `ghcr.io/arturict/tagvico-ai:3.5.1` rather than `latest` for explicit change
   control and unambiguous rollback.
 - Back up the complete `tagvico_ai_data` volume before every upgrade.
 - Start in **Review first** and test representative, non-sensitive documents

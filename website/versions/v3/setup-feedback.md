@@ -1,6 +1,6 @@
 # Setup feedback kit
 
-Use this kit to check a fresh Tagvico 3.5.0 install and report where setup
+Use this kit to check a fresh Tagvico 3.5.1 install and report where setup
 worked or stopped. Five independent installs with reproducible results are the
 target. This page is a test plan, not evidence that those installs happened.
 
@@ -32,7 +32,7 @@ There is no real payment, person, account or deadline in this document.
 Record pass, fail or not tested for each step. Stop at a failure and keep the
 smallest useful error; repeated retries can spend quota without adding evidence.
 
-1. Start the pinned `3.5.0` image. Check `/health` for HTTP `200`,
+1. Start the pinned `3.5.1` image. Check `/health` for HTTP `200`,
    `status: "healthy"` and `configured: false` before setup.
 2. Complete the Paperless connection test, provider sign-in or connection test,
    live model selection and local owner creation. Record the step where setup
@@ -68,7 +68,7 @@ full Compose configuration, document contents, personal names or account IDs.
 Review log excerpts and screenshots manually before sharing.
 
 ```text
-Tagvico image tag: 3.5.0
+Tagvico image tag: 3.5.1
 Install method: Compose / docker run / Unraid / other
 Host OS and CPU architecture:
 Docker Engine and Compose versions:
