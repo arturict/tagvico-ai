@@ -9,6 +9,30 @@ export type ChangelogEntry = {
 
 export const changelogEntries: ChangelogEntry[] = [
   {
+    version: '3.5.1',
+    date: '14 December 2026',
+    title: 'A faster chat and clearer setup',
+    summary: 'The chat opens about twice as fast, setup explains connection errors in plain words, and dependencies with new security advisories are patched.',
+    status: 'released',
+    groups: [
+      {
+        title: 'Faster and clearer',
+        items: [
+          'The chat opens about twice as fast and loads less than half the JavaScript. Diagrams, formulas and code highlighting load only for replies that use them.',
+          'The Ollama setup check works with reasoning models such as Qwen 3.5 and waits up to two minutes for a cold model load.',
+          'A failed Paperless or provider check explains localhost inside a container, host.docker.internal on Linux, shared Compose networks, timeouts and certificate errors.'
+        ]
+      },
+      {
+        title: 'Security',
+        items: [
+          'Next.js 16.4.6 fixes two critical and one high advisory. zod, axios, express, undici, cross-spawn, ws and DOMPurify are patched as well.',
+          'nodemon no longer ships in the image.'
+        ]
+      }
+    ]
+  },
+  {
     version: '3.5.0',
     date: '1 October 2026',
     title: 'Sign in with ChatGPT and a chat-first household',
@@ -332,4 +356,4 @@ export const changelogEntries: ChangelogEntry[] = [
   }
 ];
 
-export const currentChangelogAnnouncement = changelogEntries.find((entry) => entry.version === '3.5.0')!;
+export const currentChangelogAnnouncement = changelogEntries.find((entry) => entry.version === '3.5.1')!;
