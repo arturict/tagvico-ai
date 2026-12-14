@@ -6,9 +6,7 @@ import { settingsErrorResponse } from '../../error-response';
 
 export const dynamic = 'force-dynamic';
 
-const channelSchema = z.enum(['telegram', 'discord'], {
-  errorMap: () => ({ message: 'Unknown channel.' })
-});
+const channelSchema = z.enum(['telegram', 'discord'], { error: 'Unknown channel.' });
 
 const updateSchema = z.object({
   enabled: z.boolean().optional(),

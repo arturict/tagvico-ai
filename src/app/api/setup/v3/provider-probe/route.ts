@@ -18,7 +18,7 @@ let activeProbes = 0;
 
 const requestSchema = z.object({
   instanceId: providerInstanceIdSchema,
-  values: z.record(z.string().max(4096)).default({}),
+  values: z.record(z.string(), z.string().max(4096)).default({}),
   modelId: z.string().trim().min(1).max(200).optional()
 }).strict();
 
