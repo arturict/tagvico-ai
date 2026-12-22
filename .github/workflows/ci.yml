@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
@@ -65,17 +65,17 @@ jobs:
 
       - name: Set up Node
         if: steps.changes.outputs.run_full == 'true' && github.event_name != 'push'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       # PR caches are branch-scoped. A single Tagvico npm cache was about
       # 697 MB, so only the default branch writes the pnpm store cache.
       - name: Set up Node with default-branch pnpm cache
         if: steps.changes.outputs.run_full == 'true' && github.event_name == 'push'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'pnpm'
 
       - name: Install locked dependencies

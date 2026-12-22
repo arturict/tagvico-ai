@@ -17,11 +17,9 @@ pnpm start
 configuration run `dist/server.js`. Static files and views remain in `public/`
 and `views/` and are loaded from the project root.
 
-The file-format migration is complete, but strict typing is still in progress.
-Modules without a suppression are checked with TypeScript's `strict` mode.
-Legacy modules that still need structural typing carry a clearly marked
-`@ts-nocheck` directive. `pnpm check:type-debt` prevents that suppression
-count from increasing; each typing change should reduce it.
+The migration is complete: every server module is checked with TypeScript's
+`strict` mode and none carries a `@ts-nocheck` directive.
+`pnpm check:type-debt` keeps it that way.
 
 ## JavaScript that remains
 
@@ -30,7 +28,7 @@ Some JavaScript is intentional and is not server TypeScript source:
 - `public/js/` contains browser assets served directly to clients.
 - `ecosystem.config.js` is a PM2 configuration file.
 - `scripts/*.js` contains Node maintenance utilities.
-- Root `test-*.js` files are standalone diagnostic scripts, not runtime modules.
+- `tests/*.test.js` is the unit-test suite; it runs against the compiled output.
 
 The completed one-time migration workflow and converter have been removed. New
 server runtime code must be strict TypeScript and is enforced by the build,

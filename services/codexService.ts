@@ -15,8 +15,9 @@ const codexRuntimeConfig = (reasoningEffort = process.env.AI_REASONING_EFFORT ||
   web_search: 'disabled',
   allow_login_shell: false,
   history: { persistence: 'none' },
-  memories: { enabled: false },
-  features: { shell_tool: false, hooks: false, skill_mcp_dependency_install: false },
+  // Codex refuses to start on a config key it does not know, so check every key
+  // here against the CLI when the SDK is upgraded.
+  features: { shell_tool: false, hooks: false, memories: false, multi_agent: false, skill_mcp_dependency_install: false },
   ...(reasoningEffort !== 'auto'
     ? { model_reasoning_effort: reasoningEffort }
     : {})

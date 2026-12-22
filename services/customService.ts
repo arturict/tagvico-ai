@@ -82,7 +82,7 @@ class CustomOpenAIService {
     const effort = String(process.env.AI_REASONING_EFFORT || 'auto');
     const result = await generateText({
       model: compatible.chatModel(payload.model),
-      ...(system ? { system } : {}),
+      ...(system ? { instructions: system } : {}),
       messages,
       ...(payload.max_tokens ? { maxOutputTokens: payload.max_tokens } : {}),
       ...(effort !== 'auto' ? { providerOptions: { tagvicoCompatible: { reasoningEffort: effort } } } : {})

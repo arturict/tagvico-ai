@@ -148,10 +148,11 @@ async function truncateToTokenLimit(text: string, maxTokens: number, model: stri
         }
       
         const truncatedTokens = tokens.slice(0, maxTokens);
-        const truncatedText = tokenizer.decode(truncatedTokens);
+        // tiktoken decodes to UTF-8 bytes, and the cut can fall inside a
+        // character, so drop an incomplete character at the end.
+        const truncatedText = new TextDecoder().decode(tokenizer.decode(truncatedTokens)).replace(/\uFFFD+$/, '');
         tokenizer.free();
-        
-        // No need for TextDecoder here, tiktoken.decode() returns a string
+
         return truncatedText;
         
     } catch (error) {

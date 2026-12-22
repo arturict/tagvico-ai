@@ -60,7 +60,9 @@ export function chatCompletionsToolReasoningEffort(model: unknown): 'none' | 'lo
 export function openAIResponsesProviderOptions(model: unknown, effort: unknown, plan = false) {
   const reasoningEffort = openAIReasoningEffort(model, effort);
   return {
-    ...(reasoningEffort ? { reasoningEffort } : {}),
+    // AI SDK 7 asks for detailed reasoning summaries whenever an effort is set.
+    // Tagvico does not show reasoning, so it keeps them off.
+    ...(reasoningEffort ? { reasoningEffort, reasoningSummary: null } : {}),
     ...(isGpt6Model(model) ? { forceReasoning: true } : {}),
     ...(plan ? { store: false } : {})
   };

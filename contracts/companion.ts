@@ -374,10 +374,10 @@ const GENERIC_MODEL_ERROR = 'The selected model could not complete the request. 
  */
 export function describeCompanionModelError(error: unknown): CompanionErrorView {
   const source = error && typeof error === 'object' ? error as Record<string, unknown> : {};
-  if (source.name === 'ChatGPTPlanError' && error instanceof Error && error.message) {
-    return { code: 'chatgpt', message: error.message };
-  }
   const cause = source.cause && typeof source.cause === 'object' ? source.cause as Record<string, unknown> : {};
+  // The AI SDK wraps an error raised inside a response stream and keeps the original as its cause.
+  const planError = [source, cause].find((candidate) => candidate.name === 'ChatGPTPlanError' && candidate.message);
+  if (planError) return { code: 'chatgpt', message: String(planError.message) };
   const status = Number(source.statusCode ?? source.status);
   const code = String(cause.code || source.code || '');
   const text = error instanceof Error ? error.message : '';

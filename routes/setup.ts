@@ -52,7 +52,6 @@ const documentModel = require('../models/document.js');
 const AIServiceFactory = require('../services/aiServiceFactory');
 const debugService = require('../services/debugService.js');
 const configFile = require('../config/config.js');
-const ownerProfileService = require('../services/ownerProfileService');
 const onboardingService = require('../services/onboardingService');
 const jwt = require('../services/jwtCompat');
 const bcrypt = require('bcryptjs');
@@ -71,12 +70,12 @@ const reviewService = require('../services/reviewService');
 const reviewProgressService = require('../services/reviewProgressService');
 const historyService = require('../services/historyService');
 const { compareMetadata } = require('../services/metadataDiff');
+const { buildUpdateData } = require('../services/documentUpdateService');
 const ocrService = require('../services/ocrService');
 const reconciliationService = require('../services/reconciliationService');
 const telemetryService = require('../services/telemetryService');
 const tagGroupService = require('../services/tagGroupService');
 const tagExceptionService = require('../services/tagExceptionService');
-const controlledTaggingService = require('../services/controlledTaggingService');
 const { createRateLimiter } = require('../services/rateLimiter');
 const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, keyPrefix: 'login' });
 const setupLimiter = createRateLimiter({ windowMs: 60_000, max: 10, keyPrefix: 'setup' });
@@ -101,7 +100,7 @@ interface NamedItem { id: number; name: string; model?: string; size?: number; m
 interface DocumentData { id: number; title: string; created?: string; owner?: number; tags?: number[]; correspondent?: number; document_type?: number; custom_fields?: UnknownRecord[]; language?: string }
 interface AnalysisData {
   error?: string;
-  document: { tags: string[]; title?: string; document_date?: string; document_type?: string; custom_fields?: Record<string, { field_name?: string; value?: string }>; correspondent?: string; language?: string };
+  document: { held_for_review?: string[]; tags: string[]; title?: string; document_date?: string; document_type?: string; custom_fields?: Record<string, { field_name?: string; value?: string }>; correspondent?: string; language?: string };
   metrics: { promptTokens: number; completionTokens: number; totalTokens: number };
 }
 interface DocumentUpdate { tags?: number[]; title?: string; created?: string; document_type?: number; custom_fields?: UnknownRecord[]; correspondent?: number; language?: string; owner?: number }
@@ -133,7 +132,7 @@ const {
   resolveEnv,
   serializeArray
 } = require('../services/configHelpers');
-require('dotenv').config({ path: require('path').join(resolveDataDirectory(), '.env') });
+require('dotenv').config({ path: require('path').join(resolveDataDirectory(), '.env'), quiet: true });
 
 /**
  * @swagger
@@ -1685,139 +1684,6 @@ async function processDocument(doc: DocumentData, existingTags: string[], existi
   }
 }
 
-async function buildUpdateData(analysis: AnalysisData, doc: DocumentData, content = '') {
-  const updateData: DocumentUpdate = {};
-
-  // Create options object with restriction settings
-  const options = {
-    restrictToExistingTags: config.restrictToExistingTags === 'yes' ? true : false,
-    restrictToExistingCorrespondents: config.restrictToExistingCorrespondents === 'yes' ? true : false
-  };
-
-  console.log(`[DEBUG] Building update data with restrictions: tags=${options.restrictToExistingTags}, correspondents=${options.restrictToExistingCorrespondents}`);
-
-  // Only process tags if tagging is activated
-  if (config.limitFunctions?.activateTagging !== 'no') {
-    const { tagIds, errors } = await controlledTaggingService.processSuggestions(doc.id, analysis.document.tags);
-    if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
-    }
-    updateData.tags = tagIds;
-  } else if (config.limitFunctions?.activateTagging === 'no' && config.addAIProcessedTag === 'yes') {
-    // Add AI processed tags to the document (processTags function awaits a tags array)
-    // get tags from .env file and split them by comma and make an array
-    console.log('[DEBUG] Tagging is deactivated but AI processed tag will be added');
-    const tags = config.addAIProcessedTags.split(',');
-    const { tagIds, errors } = await paperlessService.processTags(tags, options);
-    if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
-    }
-    updateData.tags = tagIds;
-    console.log('[DEBUG] Tagging is deactivated');
-  }
-
-  // Only process title if title generation is activated
-  if (config.limitFunctions?.activateTitle !== 'no') {
-    updateData.title = analysis.document.title || doc.title;
-  }
-
-  // Add created date regardless of settings as it's a core field
-  updateData.created = analysis.document.document_date || doc.created;
-
-  // Only process document type if document type classification is activated
-  if (config.limitFunctions?.activateDocumentType !== 'no' && analysis.document.document_type) {
-    try {
-      const documentType = await paperlessService.getOrCreateDocumentType(analysis.document.document_type);
-      if (documentType) {
-        updateData.document_type = documentType.id;
-      }
-    } catch (error) {
-      console.error(`[ERROR] Error processing document type:`, error);
-    }
-  }
-
-  // Only process custom fields if custom fields detection is activated
-  if (config.limitFunctions?.activateCustomFields !== 'no' && analysis.document.custom_fields) {
-    const customFields = analysis.document.custom_fields;
-    const processedFields = [];
-
-    // Get existing custom fields
-    const existingFields = await paperlessService.getExistingCustomFields(doc.id);
-    console.log(`[DEBUG] Found existing fields:`, existingFields);
-
-    // Keep track of which fields we've processed to avoid duplicates
-    const processedFieldIds = new Set();
-
-    // First, add any new/updated fields
-    for (const key in customFields) {
-      const customField = customFields[key];
-      
-      if (!customField.field_name || !customField.value?.trim()) {
-        console.log(`[DEBUG] Skipping empty/invalid custom field`);
-        continue;
-      }
-
-      const fieldDetails = await paperlessService.findExistingCustomField(customField.field_name);
-      if (fieldDetails?.id) {
-        processedFields.push({
-          field: fieldDetails.id,
-          value: customField.value.trim()
-        });
-        processedFieldIds.add(fieldDetails.id);
-      }
-    }
-
-    // Then add any existing fields that weren't updated
-    for (const existingField of existingFields) {
-      if (!processedFieldIds.has(existingField.field)) {
-        processedFields.push(existingField);
-      }
-    }
-
-    if (processedFields.length > 0) {
-      updateData.custom_fields = processedFields;
-    }
-  }
-
-  // Only process correspondent if correspondent detection is activated
-  if (config.limitFunctions?.activateCorrespondents !== 'no' && analysis.document.correspondent) {
-    try {
-      const correspondent = await paperlessService.getOrCreateCorrespondent(analysis.document.correspondent, options);
-      if (correspondent) {
-        updateData.correspondent = correspondent.id;
-      }
-    } catch (error) {
-      console.error(`[ERROR] Error processing correspondent:`, error);
-    }
-  }
-
-  // Always include language if provided as it's a core field
-  if (analysis.document.language) {
-    updateData.language = analysis.document.language;
-  }
-
-  if (config.activateOwnerAssignment !== 'no' && !doc.owner) {
-    try {
-      const users = await paperlessService.getUsers();
-      const ownerMatch = ownerProfileService.findOwnerMatch({
-        content,
-        analysis,
-        doc,
-        users,
-        rawProfiles: config.ownerProfiles
-      });
-      if (ownerMatch) {
-        updateData.owner = ownerMatch.id;
-        console.log(`[DEBUG] Assigned owner ${ownerMatch.username} to document ${doc.id} via profile match`, ownerMatch.matched);
-      }
-    } catch (error) {
-      console.error('[ERROR] Error assigning owner profile:', errorMessage(error));
-    }
-  }
-
-  return updateData;
-}
-
 async function saveDocumentChanges(docId: number, updateData: DocumentUpdate, analysis: AnalysisData, originalData: DocumentData) {
   await documentModel.saveOriginalSnapshot(docId, originalData);
   const before = await paperlessService.getDocument(docId);
@@ -1955,21 +1821,10 @@ async function includeRequestedRescans(documents: DocumentData[]) {
  */
 router.post('/api/key-regenerate', async (req: Req, res: Res) => {
   try {
-    const fs = require('fs');
-    const dotenv = require('dotenv');
-    const crypto = require('crypto');    
-    const envPath = require('path').join(resolveDataDirectory(), '.env');
-    const envConfig = dotenv.parse(fs.readFileSync(envPath));
-    // Generiere ein neues API-Token
-    const apiKey = crypto.randomBytes(32).toString('hex');
-    envConfig.API_KEY = apiKey;
-
-    // Schreibe die aktualisierte .env-Datei
-    const envContent = Object.entries(envConfig)
-      .map(([key, value]) => `${key}=${value}`)
-      .join('\n');
-    fs.writeFileSync(envPath, `${envContent}\n`, { encoding: 'utf8', mode: 0o600 });
-    try { fs.chmodSync(envPath, 0o600); } catch { /* Windows and read-only mounts may not expose POSIX modes. */ }
+    const apiKey = require('crypto').randomBytes(32).toString('hex');
+    // The settings writer quotes every value. Joining key=value by hand cut
+    // multi-line prompts and values containing "#" out of data/.env.
+    await setupService.savePartialConfig({ API_KEY: apiKey });
 
     // Setze die Umgebungsvariable für den aktuellen Prozess
     process.env.API_KEY = apiKey;
@@ -4407,420 +4262,8 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
   }
 });
 
-/**
- * @swagger
- * /settings:
- *   post:
- *     summary: Update application settings
- *     description: |
- *       Updates the configuration settings of the Tagvico AI application after initial setup.
- *       This endpoint allows administrators to modify connections to Paperless-ngx, 
- *       AI provider settings, processing parameters, and feature toggles.
- *       
- *       Changes made through this endpoint are applied immediately and affect all future
- *       document processing operations.
- *     tags:
- *       - System
- *       - Setup
- *     security:
- *       - BearerAuth: []
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             properties:
- *               paperlessUrl:
- *                 type: string
- *                 description: URL of the Paperless-ngx instance
- *                 example: "https://paperless.example.com"
- *               paperlessToken:
- *                 type: string
- *                 description: API token for Paperless-ngx access
- *                 example: "abc123def456"
- *               paperlessUsername:
- *                 type: string
- *                 description: Username for Paperless-ngx (alternative to token authentication)
- *                 example: "admin"
- *               aiProvider:
- *                 type: string
- *                 description: Selected AI provider for document analysis
- *                 enum: ["openai", "ollama", "custom", "azure"]
- *                 example: "openai"
- *               openaiKey:
- *                 type: string
- *                 description: API key for OpenAI (required when aiProvider is 'openai')
- *                 example: "sk-abc123def456"
- *               openaiModel:
- *                 type: string
- *                 description: OpenAI model to use for analysis
- *                 example: "gpt-4"
- *               ollamaUrl:
- *                 type: string
- *                 description: URL for Ollama API (required when aiProvider is 'ollama')
- *                 example: "http://localhost:11434"
- *               ollamaModel:
- *                 type: string
- *                 description: Ollama model to use for analysis
- *                 example: "llama2"
- *               customApiKey:
- *                 type: string
- *                 description: API key for custom LLM provider
- *                 example: "api-key-123"
- *               customBaseUrl:
- *                 type: string
- *                 description: Base URL for custom LLM provider
- *                 example: "https://api.customllm.com"
- *               customModel:
- *                 type: string
- *                 description: Model name for custom LLM provider
- *                 example: "custom-model"
- *               scanInterval:
- *                 type: number
- *                 description: Interval in minutes for scanning new documents
- *                 example: 15
- *               systemPrompt:
- *                 type: string
- *                 description: Custom system prompt for document analysis
- *                 example: "Extract key information from the following document..."
- *               showTags:
- *                 type: boolean
- *                 description: Whether to show tags in the UI
- *                 example: true
- *               tokenLimit:
- *                 type: integer
- *                 description: The maximum number of tokens th AI can handle
- *                 example: 128000
- *               responseTokens:
- *                 type: integer
- *                 description: The approx. amount of tokens required for the response
- *                 example: 1000
- *               tags:
- *                 type: string
- *                 description: Comma-separated list of tags to use for filtering
- *                 example: "Invoice,Receipt,Contract"
- *               aiProcessedTag:
- *                 type: boolean
- *                 description: Whether to add a tag for AI-processed documents
- *                 example: true
- *               aiTagName:
- *                 type: string
- *                 description: Tag name to use for AI-processed documents
- *                 example: "AI-Processed"
- *               usePromptTags:
- *                 type: boolean
- *                 description: Whether to use tags in prompts
- *                 example: true
- *               promptTags:
- *                 type: string
- *                 description: Comma-separated list of tags to use in prompts
- *                 example: "Invoice,Receipt"
- *               useExistingData:
- *                 type: boolean
- *                 description: Whether to use existing data from a previous setup
- *                 example: false
- *               activateTagging:
- *                 type: boolean
- *                 description: Enable AI-based tag suggestions
- *                 example: true
- *               activateCorrespondents:
- *                 type: boolean
- *                 description: Enable AI-based correspondent suggestions
- *                 example: true
- *               activateDocumentType:
- *                 type: boolean
- *                 description: Enable AI-based document type suggestions
- *                 example: true
- *               activateTitle:
- *                 type: boolean
- *                 description: Enable AI-based title suggestions
- *                 example: true
- *               activateCustomFields:
- *                 type: boolean
- *                 description: Enable AI-based custom field extraction
- *                 example: false
- *               customFields:
- *                 type: string
- *                 description: JSON string defining custom fields to extract
- *                 example: '{"invoice_number":{"type":"string"},"total_amount":{"type":"number"}}'
- *               disableAutomaticProcessing:
- *                 type: boolean
- *                 description: Disable automatic document processing
- *                 example: false
- *     responses:
- *       200:
- *         description: Settings updated successfully
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 status:
- *                   type: string
- *                   enum: ["success"]
- *                   example: "success"
- *                 message:
- *                   type: string
- *                   example: "Settings updated successfully"
- *       400:
- *         description: Invalid configuration parameters
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 status:
- *                   type: string
- *                   enum: ["error"]
- *                   example: "error"
- *                 message:
- *                   type: string
- *                   example: "Invalid settings: AI provider required when automatic processing is enabled"
- *       500:
- *         description: Server error while updating settings
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 status:
- *                   type: string
- *                   enum: ["error"]
- *                   example: "error"
- *                 message:
- *                   type: string
- *                   example: "Failed to update settings: Database error"
- */
-// v3 has one settings write path with validation and optimistic concurrency.
-// Keep the historical handler below unreachable for one compatibility cycle,
-// then remove its OpenAPI block and implementation in the next cleanup.
+// Settings have one write path with validation and optimistic concurrency.
 router.post('/settings', retiredApiRoute('Legacy settings writes are retired. Use PATCH /api/settings/v3.'));
-router.post('/settings', express.json(), async (req: Req, res: Res) => {
-  try {
-    const { 
-      paperlessUrl, 
-      paperlessToken,
-      aiProvider,
-      openaiKey,
-      openaiModel,
-      ollamaUrl,
-      ollamaModel,
-      scanInterval,
-      systemPrompt,
-      showTags,
-      tokenLimit,
-      responseTokens,
-      tags,
-      aiProcessedTag,
-      aiTagName,
-      usePromptTags,
-      promptTags,
-      paperlessUsername,
-      useExistingData,
-      customApiKey,
-      customBaseUrl,
-      customModel,
-      activateTagging,
-      activateCorrespondents,
-      activateDocumentType,
-      activateTitle,
-      activateCustomFields,
-      customFields,  // Added parameter
-      disableAutomaticProcessing,
-      azureEndpoint,
-      azureApiKey,
-      azureDeploymentName,
-      azureApiVersion
-    } = req.body;
-    const currentConfig: Record<string, string | undefined> = {
-      ...process.env,
-      PAPERLESS_API_URL: process.env.PAPERLESS_API_URL || '',
-      PAPERLESS_API_TOKEN: process.env.PAPERLESS_API_TOKEN || '',
-      PAPERLESS_USERNAME: process.env.PAPERLESS_USERNAME || ''
-    };
-
-    // Process custom fields
-    let processedCustomFields: Array<{ value: string; data_type: string; currency?: string }> = [];
-    if (customFields) {
-      try {
-        const parsedFields = typeof customFields === 'string' 
-          ? JSON.parse(customFields) 
-          : customFields;
-        
-        processedCustomFields = parsedFields.custom_fields.map((field: { value: string; data_type: string; currency?: string }) => ({
-          value: field.value,
-          data_type: field.data_type,
-          ...(field.currency && { currency: field.currency })
-        }));
-      } catch (error) {
-        console.error('Error processing custom fields:', error);
-        processedCustomFields = [];
-      }
-    }
-
-    try {
-      for (const field of processedCustomFields) {
-        await paperlessService.createCustomFieldSafely(field.value, field.data_type, field.currency);
-      }
-    } catch (error) {
-      console.log('[ERROR] Error creating custom fields:', error);
-    }
-
-    if (paperlessUrl !== currentConfig.PAPERLESS_API_URL?.replace('/api', '') || 
-        paperlessToken !== currentConfig.PAPERLESS_API_TOKEN) {
-      const isPaperlessValid = await setupService.validatePaperlessConfig(paperlessUrl, paperlessToken);
-      if (!isPaperlessValid) {
-        return res.status(400).json({ 
-          error: 'Paperless-ngx connection failed. Please check URL and Token.'
-        });
-      }
-    }
-
-    const providerConfig = normalizeProviderPayload(req.body);
-
-    if (providerConfig.provider === 'openrouter') {
-      const isValid = await setupService.validateOpenRouterConfig(
-        providerConfig.openrouterApiKey,
-        providerConfig.selectedModel,
-        injectedEnvironmentValue('OPENROUTER_BASE_URL') || providerConfig.openrouterBaseUrl || currentConfig.OPENROUTER_BASE_URL || undefined
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'OpenRouter connection failed. Please check the API key and selected model.'
-        });
-      }
-    } else if (providerConfig.provider === 'openai' && providerConfig.openaiApiKey) {
-      const isValid = await setupService.validateOpenAIConfig(
-        providerConfig.openaiApiKey,
-        providerConfig.selectedModel || currentConfig.OPENAI_MODEL
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'OpenAI connection failed. Please check the API key and selected model.'
-        });
-      }
-    } else if (providerConfig.provider === 'ollama') {
-      const isValid = await setupService.validateOllamaConfig(
-        providerConfig.ollamaUrl || currentConfig.OLLAMA_API_URL,
-        providerConfig.selectedModel || currentConfig.OLLAMA_MODEL,
-        providerConfig.ollamaApiKey || currentConfig.OLLAMA_API_KEY
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'Ollama connection failed. Please check URL and model.'
-        });
-      }
-    } else if (providerConfig.provider === 'ollama-cloud') {
-      const isValid = await setupService.validateOllamaConfig(
-        providerConfig.ollamaCloudUrl || currentConfig.OLLAMA_CLOUD_API_URL || 'https://ollama.com',
-        providerConfig.selectedModel || currentConfig.OLLAMA_CLOUD_MODEL,
-        providerConfig.ollamaCloudApiKey || currentConfig.OLLAMA_CLOUD_API_KEY
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'Ollama Cloud connection failed. Check the API key and cloud model.'
-        });
-      }
-    } else if (providerConfig.provider === 'opencode') {
-      const isValid = await setupService.validateCustomConfig(
-        providerConfig.opencodeBaseUrl || currentConfig.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
-        providerConfig.opencodeApiKey || currentConfig.OPENCODE_API_KEY,
-        providerConfig.selectedModel || currentConfig.OPENCODE_MODEL
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'OpenCode Go connection failed. Check the service API key, gateway, and model ID.'
-        });
-      }
-    } else if (providerConfig.provider === 'copilot') {
-      const status = await copilotService.healthcheck({ gitHubToken: providerConfig.copilotGitHubToken || currentConfig.COPILOT_GITHUB_TOKEN });
-      const selectedModel = providerConfig.selectedModel || currentConfig.COPILOT_MODEL;
-      if (!status.ok || !status.models.includes(selectedModel)) {
-        return res.status(400).json({
-          error: `GitHub Copilot connection failed: ${status.error || 'the selected model is unavailable to this account.'}`
-        });
-      }
-    } else if (providerConfig.provider === 'chatgpt') {
-      const status = await chatgptPlanService.healthcheck();
-      const selectedModel = providerConfig.selectedModel || currentConfig.CHATGPT_MODEL;
-      if (!status.ok || !status.models.includes(selectedModel)) {
-        return res.status(400).json({
-          error: `ChatGPT plan connection failed: ${status.error || 'sign in with ChatGPT and choose a model your plan offers.'}`
-        });
-      }
-    } else if (providerConfig.provider === 'codex') {
-      const selectedModel = providerConfig.selectedModel || currentConfig.CODEX_MODEL;
-      try {
-        const models = await codexAuthService.models();
-        if (!models.some((model: { id?: string }) => model.id === selectedModel)) {
-          return res.status(400).json({
-            error: 'ChatGPT subscription connection failed. Sign in again and choose an available model.'
-          });
-        }
-      } catch {
-        return res.status(400).json({
-          error: 'ChatGPT subscription connection failed. Complete device sign-in and retry.'
-        });
-      }
-    } else if (providerConfig.provider === 'compatible') {
-      const isValid = await setupService.validateCustomConfig(
-        providerConfig.compatibleBaseUrl || currentConfig.COMPATIBLE_BASE_URL || currentConfig.CUSTOM_BASE_URL,
-        providerConfig.compatibleApiKey || currentConfig.COMPATIBLE_API_KEY || currentConfig.CUSTOM_API_KEY,
-        providerConfig.selectedModel || currentConfig.COMPATIBLE_MODEL || currentConfig.CUSTOM_MODEL
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'OpenAI-compatible connection failed. Please check base URL, key, and model.'
-        });
-      }
-    } else if (providerConfig.provider === 'azure') {
-      const isValid = await setupService.validateAzureConfig(
-        azureApiKey || currentConfig.AZURE_API_KEY,
-        azureEndpoint || currentConfig.AZURE_ENDPOINT,
-        azureDeploymentName || currentConfig.AZURE_DEPLOYMENT_NAME,
-        azureApiVersion || currentConfig.AZURE_API_VERSION
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'Azure connection failed. Please check URL, API key, deployment name, and API version.'
-        });
-      }
-    }
-
-    const mergedConfig = buildConfigForSave(req.body, {
-      currentConfig,
-      processedCustomFields,
-      apiToken: process.env.API_KEY
-    });
-
-    await setupService.saveConfig(mergedConfig);
-    resetRuntimeServices();
-    const tagProvisioning = await provisionControlledTags();
-    onboardingService.writeOnboardingSnapshot(mergedConfig);
-    persistWriteMode(req.body);
-    try {
-      for (const field of processedCustomFields) {
-        await paperlessService.createCustomFieldSafely(field.value, field.data_type, field.currency);
-      }
-    } catch (error) {
-      console.log('[ERROR] Error creating custom fields:', error);
-    }
-
-    res.json({ 
-      success: true,
-      message: 'Configuration saved successfully.',
-      restart: false,
-      tagProvisioning
-    });
-
-  } catch (error) {
-    console.error('Settings update error:', error);
-    res.status(500).json({ 
-      error: 'An error occurred: ' + errorMessage(error)
-    });
-  }
-});
 
 /**
  * @swagger

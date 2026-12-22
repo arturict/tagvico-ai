@@ -21,7 +21,7 @@ test('the application serves bundled docs and aliases documentation locally', ()
   const nextConfig = fs.readFileSync(path.join(root, 'next.config.ts'), 'utf8');
 
   assert.match(server, /app\.use\('\/docs', express\.static\(bundledDocsDirectory/);
-  assert.match(server, /res\.sendFile\(path\.join\(bundledDocsDirectory, 'index\.html'\)\)/);
+  assert.match(server, /res\.sendFile\('index\.html', \{ root: bundledDocsDirectory \}\)/);
   assert.match(nextConfig, /source: '\/docs', destination: `\$\{backend\}\/docs`/);
   assert.match(nextConfig, /source: '\/docs\/:path\*'/);
   assert.match(nextConfig, /source: '\/documentation'/);

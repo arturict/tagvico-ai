@@ -1,6 +1,6 @@
 ## Contributing
 
-Tagvico AI requires Node.js 22 and pnpm 10 (`corepack enable` picks the version pinned in `package.json`). Before starting substantial work, open
+Tagvico AI is developed on Node.js 24 and also runs on Node.js 22.13 or newer. It uses pnpm 11 (`corepack enable` picks the version pinned in `package.json`). Before starting substantial work, open
 an issue or comment on an existing one so that implementation direction can be
 agreed without duplicating effort.
 
