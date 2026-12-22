@@ -41,6 +41,8 @@ function startServer(t, { port, paperlessPort, automatic }) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'tagvico-server-'));
   const dataDir = path.join(cwd, 'data');
   fs.mkdirSync(dataDir);
+  fs.mkdirSync(path.join(cwd, 'docs-site/v3'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'docs-site/v3/index.html'), 'bundled v3');
   fs.writeFileSync(path.join(dataDir, '.env'), [
     'TAGVICO_AI_INITIAL_SETUP=yes',
     `PAPERLESS_API_URL=http://127.0.0.1:${paperlessPort}/api`,
@@ -107,6 +109,24 @@ test('the configured server answers bodiless requests, nested queries and API ke
   const history = await call(port, 'GET', '/api/history?draw=1&start=0&length=10&search%5Bvalue%5D=Beta');
   assert.equal(history.status, 200);
   assert.deepEqual((await history.json()).data.map((row) => row.title), ['Beta contract']);
+
+  // Next.js strips trailing slashes, so these must answer without a redirect.
+  const docs = await call(port, 'GET', '/docs/v3');
+  assert.equal(docs.status, 200);
+  assert.match(await docs.text(), /bundled v3/);
+  assert.equal((await call(port, 'GET', '/docs/v99')).status, 404);
+  const apiDocs = await call(port, 'GET', '/api-docs');
+  assert.equal(apiDocs.status, 200);
+  const assets = [...(await apiDocs.text()).matchAll(/(?:href|src)="([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(assets.length > 3);
+  for (const asset of assets) {
+    const response = await call(port, 'GET', asset);
+    assert.equal(response.status, 200, asset);
+    assert.doesNotMatch(response.headers.get('content-type'), /text\/html/, asset);
+  }
+  const specification = await call(port, 'GET', '/api-docs/openapi.json');
+  assert.match(specification.headers.get('content-type'), /application\/json/);
+  assert.match((await specification.json()).openapi, /^3\./);
 
   const regenerated = await call(port, 'POST', '/api/key-regenerate');
   assert.equal(regenerated.status, 200);

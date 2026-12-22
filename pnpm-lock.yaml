@@ -27,11 +27,11 @@ importers:
         specifier: ^1.23.0
         version: 1.23.0(zod@4.6.7)
       '@github/copilot':
-        specifier: ^1.0.129
-        version: 1.0.129
+        specifier: 1.0.79
+        version: 1.0.79
       '@github/copilot-sdk':
-        specifier: ^1.0.34
-        version: 1.0.34
+        specifier: 1.0.11
+        version: 1.0.11
       '@openai/codex':
         specifier: 0.179.0
         version: 0.179.0
@@ -793,117 +793,65 @@ packages:
   '@floating-ui/utils@0.2.13':
     resolution: {integrity: sha512-5dSoJ3TQsGLtUbvINWs/cpQv8VIzMF7s3axJYsYdhE7D8CFVwT60c3RTEuXZVCmwlIp36dqaeBQ5mvy4c0A2jg==}
 
-  '@github/copilot-darwin-arm64@1.0.129':
-    resolution: {integrity: sha512-fH9f3y6NFDHJboy/Gy0BmlrV19vC2Aq83HwHBmDhbHUDKgZURWu2NBu4t7SXpJgYyX/TJK/2swJOo3MdmN8SSg==}
+  '@github/copilot-darwin-arm64@1.0.79':
+    resolution: {integrity: sha512-rsw7JoMvlcxXb0yx08oIeEc0x2hUEwKSfhX9ESKfdMVt0Ckrzm4OEvNUyzOpOnLJ9+l3h/aI+u1w5g2ZU2K7UA==}
     cpu: [arm64]
     os: [darwin]
     hasBin: true
 
-  '@github/copilot-darwin-x64@1.0.129':
-    resolution: {integrity: sha512-ieynTbG/QJMnXveWCVRpsRS92NY9sJVqZrju4wZnMQUEzPF9wO0wtC3KoGJeACkpwVeYBpH+NCGLCOsgWJ4ecQ==}
+  '@github/copilot-darwin-x64@1.0.79':
+    resolution: {integrity: sha512-D983e2lXYnq+KhjA8mTZXonY1+LGfJN9BM195J73shUvx49nRJmibDHWLvVtGeYc+43evGUOAQrOqOspAhhWPQ==}
     cpu: [x64]
     os: [darwin]
     hasBin: true
 
-  '@github/copilot-linux-arm64@1.0.129':
-    resolution: {integrity: sha512-5kkwnnEWwznzaC6Bc/75+a9K6KQXs2bPmi30ga4cdiyp9AAinluh3ewnQLq7Qs65U1MC8Ro8HQE56+LwDMvmZA==}
+  '@github/copilot-linux-arm64@1.0.79':
+    resolution: {integrity: sha512-qqaNkvi92Wg+4OZk/kTWC2nUG72G0vV6eRAo5+PnKaPmjdX1GsI0a+lPxXPEbzX0zYLi/8yrUyANwyyNEsGgXA==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@github/copilot-linux-x64@1.0.129':
-    resolution: {integrity: sha512-1LcDFLzfkcIRhGK4nyaPLaASjb28THwld+Q1ZLLihVL1ok1AjRk0y7BRzvVvaefQnd1nDTAybAuq/6/XGqw8Rw==}
+  '@github/copilot-linux-x64@1.0.79':
+    resolution: {integrity: sha512-wzotZfvHkItutciLFMXZT2k9Qiii4Ta8tsVDCMQ7CP8hPxV91FyJ1yf3+FFSSfPvWrfYM6BOAiqIuX+LjgRuiw==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@github/copilot-linuxmusl-arm64@1.0.129':
-    resolution: {integrity: sha512-vel6nJV5p3XKul9jBo5okxfaemoa5iG2QqSUQk/dYuWVw34XRzqEJV02Fl/h91y5i/eYyv0gKaUfDeP4GdAvlw==}
+  '@github/copilot-linuxmusl-arm64@1.0.79':
+    resolution: {integrity: sha512-INtRSARl7DdNm2MXnn4GJuK+Y7QD24ANox02uH8htNQwRlNvdvg+YGS1V/mYgLDXFepeUjMjzTNC+i70+kh5uw==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
     hasBin: true
 
-  '@github/copilot-linuxmusl-x64@1.0.129':
-    resolution: {integrity: sha512-8p6qwz9FfeVztZw4+8CBdL/VdgIkFFJzBktmWuZUdMq7mYlT7dUxhu7vY1OHfCl5L53Ecn3y8K1LpAS8HI3BcQ==}
+  '@github/copilot-linuxmusl-x64@1.0.79':
+    resolution: {integrity: sha512-LxJAIfPP6Ok/9qpXGZuhnAft3W9JVcK9tbO3jWXcGDJT3v+2NtutyjmP/A7/cDXdTruXVQ4MybwAgacN8Gj/sg==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
     hasBin: true
 
-  '@github/copilot-sdk-darwin-arm64@1.0.34':
-    resolution: {integrity: sha512-zJDSa0Psmtvv2Sn394wqel1AMuzaM/Bm+8rFOw9mLO/bXzPmUIKUutNcn4RkRz3FTxnbeB/914VwL7KB4IFRZQ==}
-    cpu: [arm64]
-    os: [darwin]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-darwin-x64@1.0.34':
-    resolution: {integrity: sha512-bRnCZBbSnkLpKfHEO3harCa1UXwUIDG/tCuwCLhAIUrC9A6vK4Dr7uMPGqPXN+47A3Zpzk/5JmadczY1S0UQdQ==}
-    cpu: [x64]
-    os: [darwin]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-linux-arm64@1.0.34':
-    resolution: {integrity: sha512-T1UWVZLQ/6yQIoXvLEepNqLi+15+BxBkkyQW4BbN1n+WJ6SMcUJFVBOVIXXbDFhG7e+xLL2ITzRBS/oRZH06Xw==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [glibc]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-linux-x64@1.0.34':
-    resolution: {integrity: sha512-/3BS48gnx1mEfXXkCO/reFZudVdEb3+BOG+h7SdC/zg25wHg5FvDR0zesNYFfv47W9zOGo6SInVnKf9O1MhJ7g==}
-    cpu: [x64]
-    os: [linux]
-    libc: [glibc]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-linuxmusl-arm64@1.0.34':
-    resolution: {integrity: sha512-l5U3Z2/vzPXaKLbmiP0b2iX5Y29lfL+ZhCfHQyaZu/jW2otlF8TjhHedFiSDC2u1fQVfiIRM+L5vpcboLP0/yA==}
-    cpu: [arm64]
-    os: [linux]
-    libc: [musl]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-linuxmusl-x64@1.0.34':
-    resolution: {integrity: sha512-Ahe0w7JkW40cWtVd1BD2O4AsWzVB2yQw9dcgTuE5hHv1esLNHzun2BKr+kU+ueSFr/tRbJR8EF6UbtGcaYSbmA==}
-    cpu: [x64]
-    os: [linux]
-    libc: [musl]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-win32-arm64@1.0.34':
-    resolution: {integrity: sha512-UEpFWlJyaBhTr12JOrFKF6Pp2ydQoLzWSs+t26OJhNDKOcoJ0O/85iIFHJx+/PN/b6FsF/gcsTPdhVeM5aq6Fg==}
-    cpu: [arm64]
-    os: [win32]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk-win32-x64@1.0.34':
-    resolution: {integrity: sha512-d8H8C/UBgx06JILbn+AaxpjNlygi2M48T4rHBufiDYHZIeqdGkNk4Idh9dDAYM/Vze1QXS75I7kgzoBa+p49qw==}
-    cpu: [x64]
-    os: [win32]
-    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-  '@github/copilot-sdk@1.0.34':
-    resolution: {integrity: sha512-dwqeNhR71lPDdzRE4QKTFXmax+dAzWfkXK4/4DKJBZp+kFrK660z+4evYdvS8Dw8yaQs1EVGAa63plrbn8MSPw==}
+  '@github/copilot-sdk@1.0.11':
+    resolution: {integrity: sha512-ngrnfa9052fLTOMoY0iiQS2B6pFDYJpWNj3syCdjzdje0R5mWoij9b8exJZciLvX7BbJjKz2/lIdwo24av3e3A==}
     engines: {node: ^20.19.0 || >=22.12.0}
     deprecated: 'Deprecated: migrate to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
 
-  '@github/copilot-win32-arm64@1.0.129':
-    resolution: {integrity: sha512-WbrTj0/RDx7Ii7RXS/qMQI50Huqg0sYGAtaCsAUnMks3sF5EByHcfoE66nUHnCaTGWRmIXov5vb6ubI804aLcQ==}
+  '@github/copilot-win32-arm64@1.0.79':
+    resolution: {integrity: sha512-5wg/ayCBTVy4g4FdO/9BJZRVARY0sgjAn9rBkw5BSJMv4u7Mvxg5Sftlift+V5UWxTyCSHAELZ5IHKvox4Yi8w==}
     cpu: [arm64]
     os: [win32]
     hasBin: true
 
-  '@github/copilot-win32-x64@1.0.129':
-    resolution: {integrity: sha512-j+84j4psMS030DJeciojt59YB3XfERP17F9yfBHocqYgEZoamKf8acMeLFVUe3+G3Dzixd+YJ7iFpS+LzcL96w==}
+  '@github/copilot-win32-x64@1.0.79':
+    resolution: {integrity: sha512-FTpThWwwCDYnLdE0pfdo5zpAQLLVg36kmC2IKyVMuCYv9iPe7rE1mz7ng/UITN9M3TAMBrwHSvCV3pITvw4W8Q==}
     cpu: [x64]
     os: [win32]
     hasBin: true
 
-  '@github/copilot@1.0.129':
-    resolution: {integrity: sha512-UT56Hs6lRB7NJwyk+05LgadZuGA/r7iMcCiL5piczOSr4z6EalUwrln1KOkrG2N5JEoGHFqbc0Pt78l5BWnAjw==}
+  '@github/copilot@1.0.79':
+    resolution: {integrity: sha512-uHBm2BYbKJgyfiKp1WokX7QUNHGvzEX0zaGeb3qM3CybP06rsJrX3JgQe95qwwma6vQz0ah9gV68ERW2JqaKRA==}
     hasBin: true
 
   '@humanfs/core@0.19.2':
@@ -3801,9 +3749,6 @@ packages:
   longest-streak@3.1.0:
     resolution: {integrity: sha512-9Ri+o0JYgehTaVBBDoMqIl8GXtbWg711O3srftcHhZ0dqnETqLaoIK0x17fUw9rFSlK/0NlsKe0Ahhyl5pXE2g==}
 
-  lossless-json@4.3.3:
-    resolution: {integrity: sha512-FGFrGArHsv7BRiYOf37ZRieT9HlKw+Kpu9HvtpYjcoOEo8lqNkjny8A2YAfWNWWQC+9pcLIrLZ+IviKJhaHwGQ==}
-
   lru-cache@11.6.4:
     resolution: {integrity: sha512-DGhmmNO2DWLt3F78HM4TyqPfT3sFdQMOwqKvDRqdLfBPBnPeyGrXi+haxlZqTEKiyHO0RPNnlJVs5DrqvTAg+w==}
     engines: {node: 20 || >=22}
@@ -4828,9 +4773,9 @@ packages:
       postcss:
         optional: true
 
-  vscode-jsonrpc@10.0.0:
-    resolution: {integrity: sha512-USSfxg0vDIpTQqlQBGxF3mBARyoS8cU7LHLpbYNh6dOJt32dlskxPWB0Irrh5TllTmyf7oNLAvqDqzklbwwnpA==}
-    engines: {node: '>=14.17.0'}
+  vscode-jsonrpc@8.2.1:
+    resolution: {integrity: sha512-kdjOSJ2lLIn7r1rtrMbbNCHjyMPfRnowdKjBQ+mGq6NAW5QY2bEZC/khaC5OR8svbbjvLEaIXkOq45e2X9BIbQ==}
+    engines: {node: '>=14.0.0'}
 
   vue@3.5.48:
     resolution: {integrity: sha512-gKZNTRN5XnjUZsCxzP8FmJPh2CjeyQhigwnmCFugna0DrXhPFm6MQJvq2VBaE5sFcargITTOkpExdhUXzn6SOQ==}
@@ -5408,82 +5353,49 @@ snapshots:
 
   '@floating-ui/utils@0.2.13': {}
 
-  '@github/copilot-darwin-arm64@1.0.129':
+  '@github/copilot-darwin-arm64@1.0.79':
     optional: true
 
-  '@github/copilot-darwin-x64@1.0.129':
+  '@github/copilot-darwin-x64@1.0.79':
     optional: true
 
-  '@github/copilot-linux-arm64@1.0.129':
+  '@github/copilot-linux-arm64@1.0.79':
     optional: true
 
-  '@github/copilot-linux-x64@1.0.129':
+  '@github/copilot-linux-x64@1.0.79':
     optional: true
 
-  '@github/copilot-linuxmusl-arm64@1.0.129':
+  '@github/copilot-linuxmusl-arm64@1.0.79':
     optional: true
 
-  '@github/copilot-linuxmusl-x64@1.0.129':
+  '@github/copilot-linuxmusl-x64@1.0.79':
     optional: true
 
-  '@github/copilot-sdk-darwin-arm64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-darwin-x64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-linux-arm64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-linux-x64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-linuxmusl-arm64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-linuxmusl-x64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-win32-arm64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk-win32-x64@1.0.34':
-    optional: true
-
-  '@github/copilot-sdk@1.0.34':
+  '@github/copilot-sdk@1.0.11':
     dependencies:
+      '@github/copilot': 1.0.79
       koffi: 3.3.6
-      lossless-json: 4.3.3
-      vscode-jsonrpc: 10.0.0
+      vscode-jsonrpc: 8.2.1
       zod: 4.6.7
-    optionalDependencies:
-      '@github/copilot-sdk-darwin-arm64': 1.0.34
-      '@github/copilot-sdk-darwin-x64': 1.0.34
-      '@github/copilot-sdk-linux-arm64': 1.0.34
-      '@github/copilot-sdk-linux-x64': 1.0.34
-      '@github/copilot-sdk-linuxmusl-arm64': 1.0.34
-      '@github/copilot-sdk-linuxmusl-x64': 1.0.34
-      '@github/copilot-sdk-win32-arm64': 1.0.34
-      '@github/copilot-sdk-win32-x64': 1.0.34
 
-  '@github/copilot-win32-arm64@1.0.129':
+  '@github/copilot-win32-arm64@1.0.79':
     optional: true
 
-  '@github/copilot-win32-x64@1.0.129':
+  '@github/copilot-win32-x64@1.0.79':
     optional: true
 
-  '@github/copilot@1.0.129':
+  '@github/copilot@1.0.79':
     dependencies:
       detect-libc: 2.1.2
     optionalDependencies:
-      '@github/copilot-darwin-arm64': 1.0.129
-      '@github/copilot-darwin-x64': 1.0.129
-      '@github/copilot-linux-arm64': 1.0.129
-      '@github/copilot-linux-x64': 1.0.129
-      '@github/copilot-linuxmusl-arm64': 1.0.129
-      '@github/copilot-linuxmusl-x64': 1.0.129
-      '@github/copilot-win32-arm64': 1.0.129
-      '@github/copilot-win32-x64': 1.0.129
+      '@github/copilot-darwin-arm64': 1.0.79
+      '@github/copilot-darwin-x64': 1.0.79
+      '@github/copilot-linux-arm64': 1.0.79
+      '@github/copilot-linux-x64': 1.0.79
+      '@github/copilot-linuxmusl-arm64': 1.0.79
+      '@github/copilot-linuxmusl-x64': 1.0.79
+      '@github/copilot-win32-arm64': 1.0.79
+      '@github/copilot-win32-x64': 1.0.79
 
   '@humanfs/core@0.19.2':
     dependencies:
@@ -8458,8 +8370,6 @@ snapshots:
 
   longest-streak@3.1.0: {}
 
-  lossless-json@4.3.3: {}
-
   lru-cache@11.6.4: {}
 
   lucide-react@1.94.0(@types/react@19.3.4)(react@19.3.1):
@@ -9869,7 +9779,7 @@ snapshots:
       - universal-cookie
       - yaml
 
-  vscode-jsonrpc@10.0.0: {}
+  vscode-jsonrpc@8.2.1: {}
 
   vue@3.5.48(typescript@6.0.3):
     dependencies:

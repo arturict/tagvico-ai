@@ -24,7 +24,7 @@ type NextFunction = () => void;
 interface HttpResponse {
   setHeader(name: string, value: string): void;
   send(body: unknown): HttpResponse;
-  sendFile(path: string): HttpResponse;
+  sendFile(path: string, done?: (error?: Error) => void): HttpResponse;
   redirect(path: string): void;
   status(code: number): HttpResponse;
   json(body: unknown): HttpResponse;
@@ -135,9 +135,17 @@ const bundledDocsDirectory = path.join(process.cwd(), 'docs-site');
 app.get('/docs', (_req: HttpRequest, res: HttpResponse) => {
   res.sendFile(path.join(bundledDocsDirectory, 'index.html'));
 });
+// Next.js removes a trailing slash and forwards the request here, so static
+// middleware must not redirect a directory to the version with a slash.
+app.get('/docs/:version', (req: HttpRequest, res: HttpResponse, next: NextFunction) => {
+  const { version } = req.params as { version: string };
+  if (!/^v\d+$/.test(version)) return next();
+  res.sendFile(path.join(bundledDocsDirectory, version, 'index.html'), (error?: Error) => { if (error) next(); });
+});
 app.use('/docs', express.static(bundledDocsDirectory, {
   extensions: ['html'],
   index: 'index.html',
+  redirect: false,
   setHeaders(res: HttpResponse, filePath: string) {
     if (filePath.endsWith('.html')) {
       res.setHeader('Cache-Control', 'no-cache');
@@ -149,13 +157,6 @@ app.use('/docs', express.static(bundledDocsDirectory, {
 app.use(express.static(path.join(process.cwd(), 'public')));
 app.use(cookieParser());
 app.use('/api', createRateLimiter({ windowMs: 15 * 60 * 1000, max: Number(process.env.GLOBAL_RATE_LIMIT_MAX || 1000) }));
-
-// Swagger documentation route
-app.use('/api-docs', isAuthenticated, swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
-  swaggerOptions: {
-    url: '/api-docs/openapi.json'
-  }
-}));
 
 /**
  * @swagger
@@ -190,8 +191,17 @@ app.use('/api-docs', isAuthenticated, swaggerUi.serve, swaggerUi.setup(swaggerSp
  *               $ref: '#/components/schemas/Error'
  */
 app.get('/api-docs/openapi.json', isAuthenticated, (_req: HttpRequest, res: HttpResponse) => {
-  res.setHeader('Content-Type', 'application/json');
-  res.send(swaggerSpec);
+  res.json(swaggerSpec);
+});
+
+// Swagger documentation route. The page is served without a trailing slash, so
+// its assets need absolute paths.
+const swaggerPage = swaggerUi.generateHTML(swaggerSpec, {
+  swaggerOptions: { url: '/api-docs/openapi.json' }
+}).replace(/(href|src)="\.\//g, '$1="/api-docs/');
+app.use('/api-docs', isAuthenticated, swaggerUi.serveWithOptions({ redirect: false }));
+app.get('/api-docs', isAuthenticated, (_req: HttpRequest, res: HttpResponse) => {
+  res.send(swaggerPage);
 });
 
 // Add a redirect for the old endpoint for backward compatibility

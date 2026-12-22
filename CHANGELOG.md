@@ -26,6 +26,9 @@ environment variables and the database schema are unchanged.
 - **Regenerating the API key keeps the other settings.** The endpoint rewrote
   `data/.env` without quotes, which cut multi-line prompts and values
   containing `#`.
+- The bundled documentation of a major version (`/docs/v3`) and the API
+  reference (`/api-docs`) open again instead of redirecting forever, and
+  `/api-docs/openapi.json` returns JSON.
 - The first start no longer fails when the web process reads the new session
   secret while the backend is still writing it.
 - A failed request in a backend route no longer stops the whole server, and a
@@ -40,7 +43,7 @@ environment variables and the database schema are unchanged.
 - Updated to AI SDK 7, OpenAI SDK 7, Anthropic SDK 1, Express 5, better-sqlite3
   13, dotenv 18, EJS 7, TypeScript 6 and ESLint 10, plus current minor versions
   of Next.js, React and the remaining dependencies.
-- Removed five unused dependencies and the unreachable legacy settings handler.
+- Removed six unused dependencies and the unreachable legacy settings handler.
 
 ## 3.5.1 - 2026-12-14
 
