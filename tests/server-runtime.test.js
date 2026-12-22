@@ -38,10 +38,12 @@ async function until(check, message) {
 }
 
 function startServer(t, { port, paperlessPort, automatic }) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'tagvico-server-'));
+  // Installs below a hidden folder must work too, so the name starts with a dot.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), '.tagvico-server-'));
   const dataDir = path.join(cwd, 'data');
   fs.mkdirSync(dataDir);
   fs.mkdirSync(path.join(cwd, 'docs-site/v3'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'docs-site/index.html'), 'documentation overview');
   fs.writeFileSync(path.join(cwd, 'docs-site/v3/index.html'), 'bundled v3');
   fs.writeFileSync(path.join(dataDir, '.env'), [
     'TAGVICO_AI_INITIAL_SETUP=yes',
@@ -54,8 +56,9 @@ function startServer(t, { port, paperlessPort, automatic }) {
   ].join('\n'));
   // A fresh price cache keeps the server from fetching models.dev.
   fs.writeFileSync(path.join(dataDir, 'model-pricing-cache.json'), JSON.stringify({ fetchedAt: Date.now(), source: 'test', models: {} }));
-  const environment = Object.fromEntries(Object.entries(process.env)
-    .filter(([name]) => !/^(TAGVICO|ARCHIVISTA|PAPERLESS|TELEGRAM|DISCORD|API_KEY|SYSTEM_PROMPT|AI_PROVIDER)/.test(name)));
+  // Start from a clean environment so settings of the machine cannot leak in.
+  const environment = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'LANG']
+    .filter(name => process.env[name]).map(name => [name, process.env[name]]));
   const child = spawn(process.execPath, [serverPath], {
     cwd,
     env: {
@@ -111,6 +114,7 @@ test('the configured server answers bodiless requests, nested queries and API ke
   assert.deepEqual((await history.json()).data.map((row) => row.title), ['Beta contract']);
 
   // Next.js strips trailing slashes, so these must answer without a redirect.
+  assert.equal((await call(port, 'GET', '/docs')).status, 200);
   const docs = await call(port, 'GET', '/docs/v3');
   assert.equal(docs.status, 200);
   assert.match(await docs.text(), /bundled v3/);

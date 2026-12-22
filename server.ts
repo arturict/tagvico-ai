@@ -24,7 +24,7 @@ type NextFunction = () => void;
 interface HttpResponse {
   setHeader(name: string, value: string): void;
   send(body: unknown): HttpResponse;
-  sendFile(path: string, done?: (error?: Error) => void): HttpResponse;
+  sendFile(path: string, options: { root: string }, done?: (error?: Error) => void): HttpResponse;
   redirect(path: string): void;
   status(code: number): HttpResponse;
   json(body: unknown): HttpResponse;
@@ -132,15 +132,17 @@ app.use((req: HttpRequest, _res: HttpResponse, next: NextFunction) => {
 // exposed through encoded-path mount bypasses.
 app.use(blockLegacyPublicImages);
 const bundledDocsDirectory = path.join(process.cwd(), 'docs-site');
+// Pass the directory as `root`: Express 5 answers 404 when any folder of an
+// absolute path starts with a dot, such as an install below ~/.local.
 app.get('/docs', (_req: HttpRequest, res: HttpResponse) => {
-  res.sendFile(path.join(bundledDocsDirectory, 'index.html'));
+  res.sendFile('index.html', { root: bundledDocsDirectory });
 });
 // Next.js removes a trailing slash and forwards the request here, so static
 // middleware must not redirect a directory to the version with a slash.
 app.get('/docs/:version', (req: HttpRequest, res: HttpResponse, next: NextFunction) => {
   const { version } = req.params as { version: string };
   if (!/^v\d+$/.test(version)) return next();
-  res.sendFile(path.join(bundledDocsDirectory, version, 'index.html'), (error?: Error) => { if (error) next(); });
+  res.sendFile(`${version}/index.html`, { root: bundledDocsDirectory }, (error?: Error) => { if (error) next(); });
 });
 app.use('/docs', express.static(bundledDocsDirectory, {
   extensions: ['html'],
