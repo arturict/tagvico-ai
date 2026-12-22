@@ -7,7 +7,13 @@ const secretPath = path.join(resolveDataDirectory(), '.jwt-secret');
 
 function readStoredSecret(): string | null {
   try {
-    const value = fs.readFileSync(secretPath, 'utf8').trim();
+    // The web and backend processes start together. The one that loses the
+    // race can see the new file before the winner has written the secret.
+    let value = fs.readFileSync(secretPath, 'utf8').trim();
+    for (let attempt = 0; !value && attempt < 40; attempt += 1) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      value = fs.readFileSync(secretPath, 'utf8').trim();
+    }
     if (value.length < 32) throw new Error('Stored JWT secret is invalid; restore data/.jwt-secret from backup');
     return value;
   } catch (error) {

@@ -1,5 +1,5 @@
 // service to debug the paperless-ngx api routes
-const env = require('dotenv').config();
+require('dotenv').config({ quiet: true });
 const axios = require('axios');
 const { PAPERLESS_ACCEPT } = require('./paperlessApi');
 const paperless_api = process.env.PAPERLESS_API_URL;

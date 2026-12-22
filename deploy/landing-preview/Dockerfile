@@ -1,4 +1,4 @@
-FROM nginx:1.27-alpine
+FROM nginx:1.30-alpine
 
 COPY docs/index.html /usr/share/nginx/html/index.html
 COPY docs/favicon.ico /usr/share/nginx/html/favicon.ico

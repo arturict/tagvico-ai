@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+Maintenance: current major versions of the main dependencies and fixes for
+document scans. Existing installs update without manual steps; configuration,
+environment variables and the database schema are unchanged.
+
+### Fixed
+
+- **"Scan now" and webhooks respect the confidence check.** Scheduled scans
+  already left fields below the confidence threshold alone and never assigned
+  an owner on their own. Manual scans and webhooks wrote them anyway and
+  skipped the custom-field type check. All three now share one code path.
+  Custom fields held back by the confidence check are no longer written by
+  scheduled scans either.
+- **The startup scan takes the scan lock.** A scheduled or manual scan could
+  start while the scan at startup was still running and process the same
+  documents twice, and Stop did not reach it.
+- **Long documents reach OpenAI models as text.** A document cut to the token
+  limit was sent as a list of byte values instead of its text.
+- **Claude 4.7 and later work with a reasoning effort.** These models reject the
+  fixed thinking budget Tagvico sent; they now get adaptive thinking with the
+  matching effort level. The two highest levels are no longer refused before
+  the request is sent.
+- **Regenerating the API key keeps the other settings.** The endpoint rewrote
+  `data/.env` without quotes, which cut multi-line prompts and values
+  containing `#`.
+- The first start no longer fails when the web process reads the new session
+  secret while the backend is still writing it.
+- A failed request in a backend route no longer stops the whole server, and a
+  port that is already in use ends the start with a clear error.
+
+### Changed
+
+- The Docker image runs on Node.js 24 and Debian 13 instead of Node.js 22.13
+  and Debian 12.
+- Running from source needs Node.js 22.13 or newer (Node.js 20 is end of life)
+  and pnpm 11. Node.js 24 now installs without a compiler.
+- Updated to AI SDK 7, OpenAI SDK 7, Anthropic SDK 1, Express 5, better-sqlite3
+  13, dotenv 18, EJS 7, TypeScript 6 and ESLint 10, plus current minor versions
+  of Next.js, React and the remaining dependencies.
+- Removed five unused dependencies and the unreachable legacy settings handler.
+
 ## 3.5.1 - 2026-12-14
 
 A security and maintenance patch: a faster chat start, clearer setup errors and

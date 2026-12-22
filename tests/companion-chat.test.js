@@ -368,7 +368,7 @@ const messageEvents = (text) => [
 // Mirrors src/lib/server/agent/model-runtime.ts (the Next-only files cannot load here): the AI SDK
 // Responses model with the plan fetch, driven by the same tool set and provider options as the chat.
 async function planChat({ agent, context, prompt, steps, selectedEffort = 'high' }) {
-  const { streamText, stepCountIs, tool } = await import('ai');
+  const { streamText, isStepCount, tool } = await import('ai');
   const { createOpenAI } = await import('@ai-sdk/openai');
   const { chatgptPlanFetch } = require('../dist/services/chatgptPlanFetch');
   const { RESOURCE } = require('../dist/services/chatgptPlanAuthService');
@@ -395,15 +395,15 @@ async function planChat({ agent, context, prompt, steps, selectedEffort = 'high'
     const plan = createOpenAI({ apiKey: 'chatgpt-plan', baseURL: RESOURCE, fetch: chatgptPlanFetch });
     const result = streamText({
       model: plan.responses('gpt-6-luna'),
-      system: agent.companionSystemPrompt(),
+      instructions: agent.companionSystemPrompt(),
       messages: [{ role: 'user', content: prompt }],
       tools,
-      stopWhen: stepCountIs(6),
+      stopWhen: isStepCount(6),
       maxRetries: 0,
       providerOptions: { openai: openAIResponsesProviderOptions('gpt-6-luna', selectedEffort, true) }
     });
     const parts = [];
-    for await (const part of result.fullStream) parts.push(part);
+    for await (const part of result.stream) parts.push(part);
     return { requests, parts, steps: parts.some((part) => part.type === 'error') ? [] : await result.steps };
   } finally {
     auth.accessToken = previousToken;

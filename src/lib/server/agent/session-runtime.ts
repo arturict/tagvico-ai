@@ -3,8 +3,9 @@ import {
   convertToModelMessages,
   createUIMessageStream,
   createUIMessageStreamResponse,
+  isStepCount,
   streamText,
-  stepCountIs,
+  toUIMessageStream,
   tool,
   type UIMessage,
   type UIMessageChunk
@@ -206,21 +207,22 @@ export async function streamCompanion(
   };
   const result = streamText({
     model: model.model,
-    system: companionSystemPrompt(),
+    instructions: companionSystemPrompt(),
     messages: await convertToModelMessages(history, { tools, ignoreIncompleteToolCalls: true }),
     tools,
-    stopWhen: stepCountIs(6),
+    stopWhen: isStepCount(6),
     // Reasoning models (GPT-5 and later) reject temperature.
     ...(reasoningEffort === 'auto' && !planModel && !isOpenAIReasoningModel(model.modelId) ? { temperature: 0.2 } : {}),
     ...(Object.keys(providerOptions).length
       ? { providerOptions: { [openAIModel ? 'openai' : model.provider]: providerOptions } }
       : {}),
     abortSignal: signal,
-    onFinish: ({ steps }) => persist(steps),
+    onEnd: ({ steps }) => persist(steps),
     // A stopped answer keeps the steps that finished, so a reload shows what the user saw.
     onAbort: ({ steps }) => persist(steps)
   });
-  const safeStream = redactToolStream(result.toUIMessageStream({
+  const safeStream = redactToolStream(toUIMessageStream({
+    stream: result.stream,
     originalMessages: history,
     sendReasoning: false,
     onError: (error) => encodeCompanionError(describeCompanionModelError(error))

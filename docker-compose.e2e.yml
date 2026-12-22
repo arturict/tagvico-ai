@@ -60,7 +60,7 @@ services:
       start_period: 30s
 
   release-mock:
-    image: docker.io/library/node:22-slim
+    image: docker.io/library/node:24.24-trixie-slim
     restart: "no"
     working_dir: /workspace
     command: ["node", "tests/fixtures/release-mock-server.mjs"]

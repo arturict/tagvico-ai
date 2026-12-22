@@ -12,12 +12,10 @@ const setupRoutes = require('./routes/setup');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const Logger = require('./services/loggerService');
-const { max } = require('date-fns');
 const swaggerUi = require('swagger-ui-express');
 const swaggerSpec = require('./swagger');
-const ownerProfileService = require('./services/ownerProfileService');
 const historyService = require('./services/historyService');
-const customFieldsService = require('./services/customFieldsService');
+const { buildUpdateData } = require('./services/documentUpdateService');
 const { compareMetadata } = require('./services/metadataDiff');
 const { resolveEnv } = require('./services/configHelpers');
 const scanScheduler = require('./services/scanScheduler');
@@ -62,7 +60,6 @@ interface ScanControl { running: boolean; stopRequested: boolean; startedAt: str
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const { isAuthenticated } = require('./routes/auth');
 const { createRateLimiter } = require('./services/rateLimiter');
-const controlledTaggingService = require('./services/controlledTaggingService');
 const tagGroupService = require('./services/tagGroupService');
 const reviewService = require('./services/reviewService');
 const { blockLegacyPublicImages, removeLegacyPublicThumbnailCache } = require('./services/staticPathSecurity');
@@ -110,6 +107,9 @@ const corsOptions = {
 if (allowedOrigins.length > 0) app.use(cors(corsOptions));
 
 app.disable('x-powered-by');
+// The history table sends nested keys such as search[value]; Express 5 only
+// parses those with the extended parser, which was the default in Express 4.
+app.set('query parser', 'extended');
 app.set('trust proxy', process.env.TRUST_PROXY === 'yes' ? 1 : false);
 app.use((_req: HttpRequest, res: HttpResponse, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -121,6 +121,12 @@ app.use((_req: HttpRequest, res: HttpResponse, next: NextFunction) => {
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+// Express 5 leaves req.body undefined when a request has no parsable body.
+// The API answers such requests with its own validation errors.
+app.use((req: HttpRequest, _res: HttpResponse, next: NextFunction) => {
+  req.body ??= {};
+  next();
+});
 // Paperless thumbnails used to be cached below public/images. Block decoded
 // and normalized variants before static middleware so old files cannot be
 // exposed through encoded-path mount bypasses.
@@ -319,190 +325,6 @@ async function processDocument(doc: DocumentRecord, existingTags: string[], exis
   }
 }
 
-async function buildUpdateData(analysis: AnalysisRecord, doc: DocumentRecord, content = '') {
-  const updateData: UpdateData = {};
-  const heldFields = Array.isArray(analysis?.document?.held_for_review)
-    ? analysis.document.held_for_review
-    : [];
-
-  // Only process tags if tagging is activated and tags are not held for review
-  if (config.limitFunctions?.activateTagging !== 'no' && !heldFields.includes('tags')) {
-    const { tagIds, errors } = await controlledTaggingService.processSuggestions(doc.id, analysis.document.tags);
-    if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
-    }
-    updateData.tags = tagIds;
-  } else if (config.limitFunctions?.activateTagging === 'no' && config.addAIProcessedTag === 'yes') {
-    // Add AI processed tags to the document (processTags function awaits a tags array)
-    // get tags from .env file and split them by comma and make an array
-    console.log('[DEBUG] Tagging is deactivated but AI processed tag will be added');
-    const tags = config.addAIProcessedTags.split(',');
-    const { tagIds, errors } = await paperlessService.processTags(tags);
-    if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
-    }
-    updateData.tags = tagIds;
-    console.log('[DEBUG] Tagging is deactivated');
-  } else if (heldFields.includes('tags')) {
-    console.log('[DEBUG] Tags held for review, skipping auto-apply');
-  }
-
-  // Only process title if title generation is activated and title is not held for review
-  if (config.limitFunctions?.activateTitle !== 'no' && !heldFields.includes('title')) {
-    updateData.title = analysis.document.title || doc.title;
-  } else if (heldFields.includes('title')) {
-    console.log('[DEBUG] Title held for review, skipping auto-apply');
-  }
-
-  // Add created date regardless of settings as it's a core field (unless held)
-  if (!heldFields.includes('document_date')) {
-    updateData.created = analysis.document.document_date || doc.created;
-  } else {
-    updateData.created = doc.created;
-    console.log('[DEBUG] Document date held for review, keeping original');
-  }
-
-  // Only process document type if document type classification is activated and not held
-  if (config.limitFunctions?.activateDocumentType !== 'no' && analysis.document.document_type && !heldFields.includes('document_type')) {
-    try {
-      const documentType = await paperlessService.getOrCreateDocumentType(analysis.document.document_type);
-      if (documentType) {
-        updateData.document_type = documentType.id;
-      }
-    } catch (error) {
-      console.error(`[ERROR] Error processing document type:`, error);
-    }
-  }
-  
-  // Only process custom fields if custom fields detection is activated
-  if (config.limitFunctions?.activateCustomFields !== 'no' && analysis.document.custom_fields) {
-    const customFields = analysis.document.custom_fields;
-    const processedFields = [];
-
-    // Discover the live field list so we can validate model output against
-    // the declared Paperless type. Failures here are non-fatal — the
-    // legacy lookup-by-name path is still used as a fallback.
-    let liveFields = [];
-    try {
-      liveFields = await customFieldsService.listFields();
-    } catch (error) {
-      console.warn('[WARN] Custom field discovery failed, continuing with legacy lookup:', errorMessage(error));
-    }
-
-    // Validate + drop invalid values. The model output is sanitized
-    // against the live type list first; whatever passes is then turned
-    // into a Paperless-friendly { field, value } array. Values for
-    // fields the discovery step didn't return (e.g. legacy / unknown)
-    // fall through to the existing name lookup.
-    const { valid: sanitizedValid, dropped: sanitizedDropped } = customFieldsService.sanitize(
-      liveFields,
-      customFields
-    );
-    if (sanitizedDropped.length > 0) {
-      console.warn(
-        `[WARN] Dropped ${sanitizedDropped.length} custom field(s) that did not match their declared type`
-      );
-    }
-
-    // Get existing custom fields
-    const existingFields = await paperlessService.getExistingCustomFields(doc.id);
-    console.log(`[DEBUG] Found existing fields:`, existingFields);
-
-    // Keep track of which fields we've processed to avoid duplicates
-    const processedFieldIds = new Set();
-    const processedNames = new Set();
-
-    // First, add any new/updated fields
-    for (const key in customFields) {
-      const customField = customFields[key];
-
-      if (!customField.field_name || !customField.value?.trim()) {
-        console.log(`[DEBUG] Skipping empty/invalid custom field`);
-        continue;
-      }
-
-      const fieldDetails = await paperlessService.findExistingCustomField(customField.field_name);
-      if (fieldDetails?.id) {
-        const trimmedValue = customField.value.trim();
-        const liveField = liveFields.find(
-          (f: NamedResource) => String(f.name).toLowerCase() === String(fieldDetails.name).toLowerCase()
-        );
-        if (liveField) {
-          // Re-check the value against the declared type after trimming.
-          const reason = customFieldsService.validateValue(liveField, trimmedValue);
-          if (reason) {
-            console.warn(
-              `[WARN] Custom field "${liveField.name}" value rejected: ${reason}`
-            );
-            continue;
-          }
-        }
-        processedFields.push({
-          field: fieldDetails.id,
-          value: trimmedValue
-        });
-        processedFieldIds.add(fieldDetails.id);
-        processedNames.add(String(fieldDetails.name).toLowerCase());
-      }
-    }
-
-    // Then add any existing fields that weren't updated
-    for (const existingField of existingFields) {
-      if (!processedFieldIds.has(existingField.field)) {
-        processedFields.push(existingField);
-      }
-    }
-
-    if (processedFields.length > 0) {
-      updateData.custom_fields = processedFields;
-    }
-  } else if (heldFields.includes('custom_fields')) {
-    console.log('[DEBUG] Custom fields held for review, skipping auto-apply');
-  }
-
-  // Only process correspondent if correspondent detection is activated and not held
-  if (config.limitFunctions?.activateCorrespondents !== 'no' && analysis.document.correspondent && !heldFields.includes('correspondent')) {
-    try {
-      const correspondent = await paperlessService.getOrCreateCorrespondent(analysis.document.correspondent);
-      if (correspondent) {
-        updateData.correspondent = correspondent.id;
-      }
-    } catch (error) {
-      console.error(`[ERROR] Error processing correspondent:`, error);
-    }
-  } else if (heldFields.includes('correspondent')) {
-    console.log('[DEBUG] Correspondent held for review, skipping auto-apply');
-  }
-
-  // Always include language if provided as it's a core field
-  if (analysis.document.language) {
-    updateData.language = analysis.document.language;
-  }
-
-  if (config.activateOwnerAssignment !== 'no' && !doc.owner && !heldFields.includes('owner')) {
-    try {
-      const users = await paperlessService.getUsers();
-      const ownerMatch = ownerProfileService.findOwnerMatch({
-        content,
-        analysis,
-        doc,
-        users,
-        rawProfiles: config.ownerProfiles
-      });
-      if (ownerMatch) {
-        updateData.owner = ownerMatch.id;
-        console.log(`[DEBUG] Assigned owner ${ownerMatch.username} to document ${doc.id} via profile match`, ownerMatch.matched);
-      }
-    } catch (error) {
-      console.error('[ERROR] Error assigning owner profile:', errorMessage(error));
-    }
-  } else if (heldFields.includes('owner')) {
-    console.log('[DEBUG] Owner held for review, skipping auto-apply');
-  }
-
-  return updateData;
-}
-
 async function saveDocumentChanges(docId: number, updateData: UpdateData, analysis: AnalysisRecord, originalData: OriginalData) {
   await documentModel.saveOriginalSnapshot(docId, originalData);
   const before = await paperlessService.getDocument(docId);
@@ -604,29 +426,16 @@ async function scanInitial() {
       console.log('[ERROR] Setup not completed. Skipping document scan.');
       return;
     }
-
-    let [existingTags, documents, ownUserId, existingCorrespondentList, existingDocumentTypes] = await Promise.all([
-      paperlessService.getTags(),
-      paperlessService.getAllDocuments(),
-      paperlessService.getOwnUserID(),
-      paperlessService.listCorrespondentsNames(),
-      paperlessService.listDocumentTypesNames()
-    ]);
-    //get existing correspondent list
-    existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedResource) => correspondent.name);
-    let existingDocumentTypesList = existingDocumentTypes.map((docType: NamedResource) => docType.name);
-    
-    // Extract tag names from tag objects
-    const existingTagNames = existingTags.map((tag: NamedResource) => tag.name);
-
-    documents = await includeRequestedRescans(documents);
-    await processDocumentCollection(documents, existingTagNames, existingCorrespondentList, existingDocumentTypesList, ownUserId);
   } catch (error) {
     console.error('[ERROR] during initial document scan:', error);
+    return;
   }
+  // The startup scan takes the same lock as scheduled and manual scans, so it
+  // can be stopped and never works on the same documents as another scan.
+  await scanDocuments('startup');
 }
 
-async function scanDocuments() {
+async function scanDocuments(source = 'scheduler') {
   if (runningTask || scanControl.running) {
     console.log('[DEBUG] Task already running');
     return;
@@ -636,7 +445,7 @@ async function scanDocuments() {
   scanControl.running = true;
   scanControl.stopRequested = false;
   scanControl.startedAt = new Date().toISOString();
-  scanControl.source = 'scheduler';
+  scanControl.source = source;
   try {
     let [existingTags, documents, ownUserId, existingCorrespondentList, existingDocumentTypes] = await Promise.all([
       paperlessService.getTags(),
@@ -891,7 +700,12 @@ async function startServer() {
     } catch (error) {
       console.warn('[WARNING] Could not warm model pricing catalog:', error instanceof Error ? error.message : String(error));
     }
-    app.listen(port, () => {
+    app.listen(port, (error?: Error) => {
+      // Express 5 reports listen errors such as a used port here.
+      if (error) {
+        console.error('Failed to start server:', error);
+        process.exit(1);
+      }
       console.log(`Server running on port ${port}`);
       telemetryService.start();
       telegramBotService.start();

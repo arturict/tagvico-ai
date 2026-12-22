@@ -1,0 +1,13 @@
+# pnpm 11 reads its settings here instead of the "pnpm" field in package.json.
+allowBuilds:
+  '@scarf/scarf': false
+  better-sqlite3: false
+  koffi: false
+  esbuild: true
+
+# Patched versions for packages whose parent still pins an older one.
+overrides:
+  'mermaid>katex': 0.19.1
+  'nodemon>minimatch': 11.0.19
+  'swagger-jsdoc>glob': 14.0.9
+  vite: 6.4.6

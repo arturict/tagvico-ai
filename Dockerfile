@@ -1,24 +1,20 @@
 # Build architecture-independent application output once on the native runner.
 # Production dependencies are installed separately for each target platform so
-# native modules such as better-sqlite3 still match the final architecture.
-FROM --platform=$BUILDPLATFORM node:22.13-slim AS build
+# prebuilt native modules such as sharp still match the final architecture.
+FROM --platform=$BUILDPLATFORM node:24.24-trixie-slim AS build
 
 WORKDIR /app
 
+# VitePress calls git for the "last updated" dates.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    make \
-    g++ \
-    git && \
+    apt-get install -y --no-install-recommends git && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# The corepack bundled with Node 22.13 predates npm's 2025 signing-key
-# rotation and rejects current pnpm releases, so update it before enabling.
-# Corepack then installs the pnpm version pinned in package.json.
-RUN npm install -g corepack@0.35.0 && corepack enable
+# Corepack installs the pnpm version pinned in package.json.
+RUN corepack enable
 
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm build && \
@@ -27,25 +23,17 @@ RUN pnpm build && \
     rm -rf .next/cache && \
     rm -rf node_modules "$(pnpm store path)"
 
-FROM node:22.13-slim AS production-dependencies
+FROM node:24.24-trixie-slim AS production-dependencies
 
 WORKDIR /app
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    make \
-    g++ \
-    git && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+RUN corepack enable
 
-RUN npm install -g corepack@0.35.0 && corepack enable
-
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile --prod && \
     rm -rf "$(pnpm store path)"
 
-FROM node:22.13-slim AS runtime
+FROM node:24.24-trixie-slim AS runtime
 
 WORKDIR /app
 

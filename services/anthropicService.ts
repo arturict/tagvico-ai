@@ -6,6 +6,35 @@ const { ProviderAdapter } = require('./providerAdapter');
 type BatchItem = { params: unknown; resolve: (value: unknown) => void; reject: (reason?: unknown) => void; customId: string };
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
+const THINKING_TOKENS: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192, xhigh: 16000, max: 24000, ultra: 32000 };
+
+/**
+ * Maps AI_REASONING_EFFORT onto what the Claude model accepts. Models before
+ * 4.7 take a thinking budget; 4.7 and later reject it with a 400 and take
+ * adaptive thinking with an effort level. Thinking counts toward max_tokens,
+ * and Claude 5 models think without being asked, so they always get headroom.
+ */
+function reasoningOptions(model: unknown, configuredEffort: unknown) {
+  const id = String(model || '').toLowerCase();
+  const effort = String(configuredEffort || 'auto');
+  const tokens = Object.hasOwn(THINKING_TOKENS, effort) ? THINKING_TOKENS[effort] : 0;
+  // claude-3-5-haiku-… carries the version first, claude-sonnet-4-5-… last;
+  // a date directly after the major version means minor version 0.
+  const named = /^claude-[a-z]+-(\d+)(?:-(\d{1,2})(?!\d))?/.exec(id);
+  const version = named ? Number(named[1]) + Number(named[2] || 0) / 100 : /^claude-\d/.test(id) ? 3 : Infinity;
+  if (version < 4.07) {
+    return {
+      headroom: tokens,
+      parameters: tokens ? { thinking: { type: 'enabled', budget_tokens: tokens } } : {}
+    };
+  }
+  const level = effort === 'minimal' ? 'low' : effort === 'ultra' ? 'max' : effort;
+  return {
+    headroom: tokens || (version >= 5 ? THINKING_TOKENS.high : 0),
+    parameters: tokens ? { thinking: { type: 'adaptive' }, output_config: { effort: level } } : {}
+  };
+}
+
 class AnthropicService extends ProviderAdapter {
   pending: BatchItem[];
   timer: NodeJS.Timeout | null;
@@ -32,7 +61,9 @@ class AnthropicService extends ProviderAdapter {
 
   initialize() {
     if (config.anthropic?.apiKey && this.key !== config.anthropic.apiKey) {
-      this.client = new Anthropic({ apiKey: config.anthropic.apiKey });
+      // Without an explicit timeout the SDK refuses requests above about 21,000
+      // output tokens, which the two highest effort levels exceed.
+      this.client = new Anthropic({ apiKey: config.anthropic.apiKey, timeout: 10 * 60 * 1000 });
       this.key = config.anthropic.apiKey;
     }
   }
@@ -41,15 +72,13 @@ class AnthropicService extends ProviderAdapter {
 
   buildRequest(content: string, existingTags: string[], correspondents: string[], documentTypes: string[]) {
     const context = `Existing tags: ${existingTags.join(', ')}\nExisting correspondents: ${correspondents.join(', ')}\nExisting document types: ${documentTypes.join(', ')}`;
-    const effort = String(process.env.AI_REASONING_EFFORT || 'auto');
-    const budgets: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192, xhigh: 16000, max: 24000, ultra: 32000 };
-    const thinkingBudget = budgets[effort];
+    const reasoning = reasoningOptions(config.anthropic.model, process.env.AI_REASONING_EFFORT);
     return {
       model: config.anthropic.model,
-      max_tokens: Number(config.responseTokens || 1000) + (thinkingBudget || 0),
+      max_tokens: Number(config.responseTokens || 1000) + reasoning.headroom,
       system: confidenceGuard.appendConfidencePrompt(`${process.env.SYSTEM_PROMPT || ''}\n${context}\n${config.mustHavePrompt}\n${tagGroupService.promptContract()}`),
       messages: [{ role: 'user', content }],
-      ...(thinkingBudget ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {})
+      ...reasoning.parameters
     };
   }
 
@@ -81,14 +110,13 @@ class AnthropicService extends ProviderAdapter {
   async generateText(prompt: string, options: { model?: string } = {}) {
     this.initialize();
     if (!this.client) throw new Error('Anthropic client not initialized');
-    const effort = String(process.env.AI_REASONING_EFFORT || 'auto');
-    const budgets: Record<string, number> = { minimal: 1024, low: 2048, medium: 4096, high: 8192, xhigh: 16000, max: 24000, ultra: 32000 };
-    const thinkingBudget = budgets[effort];
+    const model = options.model || config.anthropic.model;
+    const reasoning = reasoningOptions(model, process.env.AI_REASONING_EFFORT);
     const response = await this.client.messages.create({
-      model: options.model || config.anthropic.model,
-      max_tokens: Math.max(300, Number(config.responseTokens || 1000)) + (thinkingBudget || 0),
+      model,
+      max_tokens: Math.max(300, Number(config.responseTokens || 1000)) + reasoning.headroom,
       messages: [{ role: 'user', content: prompt }],
-      ...(thinkingBudget ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {})
+      ...reasoning.parameters
     });
     const text = response.content?.find((block: { type: string; text?: string }) => block.type === 'text')?.text;
     if (!text) throw new Error('Anthropic returned no text');
