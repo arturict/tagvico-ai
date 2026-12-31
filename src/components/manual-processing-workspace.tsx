@@ -20,7 +20,29 @@ type DocumentPreview = {
   documentType?: string | number;
   title?: string;
   owner?: { id?: number } | null;
+  connection?: string;
 };
+type Fields = { title: string; tags: string[]; correspondent: string; documentType: string; ownerId: string };
+
+/** Splits the tag field at its commas, but not inside a tag that has one in its name. */
+function splitTags(text: string, known: string[]): string[] {
+  let rest = text;
+  const names: string[] = [];
+  for (const name of known.filter((tag) => tag.includes(','))) {
+    if (!rest.includes(name)) continue;
+    names.push(name);
+    rest = rest.replace(name, '');
+  }
+  return [...names, ...rest.split(',').map((tag) => tag.trim()).filter(Boolean)];
+}
+
+/** Only the fields somebody changed, so a save never writes back an old value. */
+function changes(loaded: Fields, current: Fields): Partial<Fields> {
+  const plain = (value: string | string[]) => Array.isArray(value) ? JSON.stringify([...value].sort()) : value.trim();
+  return Object.fromEntries((Object.keys(current) as Array<keyof Fields>)
+    .filter((field) => plain(current[field]) !== plain(loaded[field]))
+    .map((field) => [field, current[field]]));
+}
 
 async function json<T>(url: string, init?: RequestInit, timeoutMs = 15_000): Promise<T> {
   const controller = new AbortController();
@@ -44,12 +66,11 @@ export function ManualProcessingWorkspace() {
   const [tags, setTags] = useState('');
   const [correspondent, setCorrespondent] = useState('');
   const [documentType, setDocumentType] = useState('');
-  // Set when the document has a type whose name could not be loaded.
-  const [unknownType, setUnknownType] = useState(false);
   const [ownerId, setOwnerId] = useState('');
   const [status, setStatus] = useState('Loading Paperless documents…');
   const [busy, setBusy] = useState<'loading' | 'analyzing' | 'saving' | null>('loading');
-  const [previewReady, setPreviewReady] = useState(false);
+  // The document as Paperless had it. Saving sends what differs from it.
+  const [loaded, setLoaded] = useState<(Fields & { connection?: string }) | null>(null);
   const previewRequest = useRef(0);
 
   const loadIndex = useCallback(async () => {
@@ -75,7 +96,7 @@ export function ManualProcessingWorkspace() {
   const loadDocument = async (nextId: string) => {
     const requestId = ++previewRequest.current;
     setDocumentId(nextId);
-    setPreviewReady(false);
+    setLoaded(null);
     setContent('');
     setTitle('');
     setTags('');
@@ -92,16 +113,22 @@ export function ManualProcessingWorkspace() {
       const doc = await json<DocumentPreview>(`/api/manual/preview/${encodeURIComponent(nextId)}`, undefined, 30_000);
       if (requestId !== previewRequest.current) return;
       setContent(doc.content || '');
-      setTags(Array.isArray(doc.tags) ? doc.tags.join(', ') : '');
-      setCorrespondent(typeof doc.correspondent === 'string' ? doc.correspondent : (doc.correspondent?.name || ''));
       const documentType = options.documentTypes.find((item) =>
         item.id !== undefined && String(item.id) === String(doc.documentType)
       );
-      setDocumentType(documentType?.name || (typeof doc.documentType === 'string' ? doc.documentType : ''));
-      setUnknownType(typeof doc.documentType === 'number' && !documentType?.name);
-      setTitle(doc.title || '');
-      setOwnerId(doc.owner?.id ? String(doc.owner.id) : '');
-      setPreviewReady(true);
+      const fields: Fields = {
+        title: doc.title || '',
+        tags: Array.isArray(doc.tags) ? doc.tags : [],
+        correspondent: typeof doc.correspondent === 'string' ? doc.correspondent : (doc.correspondent?.name || ''),
+        documentType: documentType?.name || (typeof doc.documentType === 'string' ? doc.documentType : ''),
+        ownerId: doc.owner?.id ? String(doc.owner.id) : ''
+      };
+      setTitle(fields.title);
+      setTags(fields.tags.join(', '));
+      setCorrespondent(fields.correspondent);
+      setDocumentType(fields.documentType);
+      setOwnerId(fields.ownerId);
+      setLoaded({ ...fields, connection: doc.connection });
       setStatus('');
     } catch (error) {
       if (requestId !== previewRequest.current) return;
@@ -111,10 +138,7 @@ export function ManualProcessingWorkspace() {
     }
   };
 
-  const existingTags = useMemo(
-    () => tags.split(',').map((tag) => tag.trim()).filter(Boolean),
-    [tags]
-  );
+  const existingTags = useMemo(() => splitTags(tags, loaded?.tags || []), [tags, loaded]);
 
   const analyze = async () => {
     if (!documentId) return;
@@ -140,22 +164,23 @@ export function ManualProcessingWorkspace() {
   };
 
   const save = async () => {
-    if (!documentId) return;
+    if (!documentId || !loaded) return;
+    const { connection, ...before } = loaded;
+    const current: Fields = { title: title.trim(), tags: existingTags, correspondent: correspondent.trim(), documentType: documentType.trim(), ownerId };
+    const changed = changes(before, current);
+    if (!Object.keys(changed).length) {
+      setStatus('Nothing was changed, so nothing was sent.');
+      return;
+    }
     setBusy('saving');
     setStatus('Saving the reviewed metadata to Paperless…');
     try {
       await json('/api/manual/update-document', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId,
-          tags: existingTags,
-          correspondent: correspondent.trim(),
-          documentType: unknownType && !documentType.trim() ? undefined : documentType.trim(),
-          title: title.trim(),
-          ownerId: ownerId || null
-        })
+        body: JSON.stringify({ documentId, connection, ...changed })
       }, 60_000);
+      setLoaded({ ...current, connection });
       setStatus('Document updated successfully.');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'The document could not be updated.');
@@ -201,8 +226,8 @@ export function ManualProcessingWorkspace() {
         </label>
 
         <div className="man-actions">
-          <button className="btn btn-secondary" type="button" disabled={options.canMutate !== true || !previewReady || !content.trim() || Boolean(busy)} onClick={() => void analyze()}>{busy === 'analyzing' ? 'Analyzing…' : 'Suggest with AI'}</button>
-          <button className="btn btn-primary" type="button" disabled={options.canMutate !== true || !previewReady || Boolean(busy)} onClick={() => void save()}>{busy === 'saving' ? 'Saving…' : 'Save to Paperless'}</button>
+          <button className="btn btn-secondary" type="button" disabled={options.canMutate !== true || !loaded || !content.trim() || Boolean(busy)} onClick={() => void analyze()}>{busy === 'analyzing' ? 'Analyzing…' : 'Suggest with AI'}</button>
+          <button className="btn btn-primary" type="button" disabled={options.canMutate !== true || !loaded || Boolean(busy)} onClick={() => void save()}>{busy === 'saving' ? 'Saving…' : 'Save to Paperless'}</button>
         </div>
       </section>
 

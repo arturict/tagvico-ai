@@ -125,7 +125,9 @@ export function ReviewQueueWorkspace() {
         {suggestions.map((suggestion) => {
           const proposal = suggestion.proposed_metadata || {};
           const tags = Array.isArray(proposal.tags) ? proposal.tags.map(String) : [];
-          const other = Object.entries(proposal).filter(([key]) => !['title', 'tags'].includes(key));
+          const other = Object.entries(proposal).filter(([key]) => !['title', 'tags', 'unclear'].includes(key));
+          // What Tagvico could not read for certain. Applying the suggestion does not write it.
+          const unclear = Array.isArray(proposal.unclear) ? proposal.unclear.map(String) : [];
           const proposedTitle = proposal.title ?? suggestion.title;
           const isBusy = busy.has(suggestion.id);
           const isOpen = expanded.has(suggestion.id);
@@ -143,6 +145,7 @@ export function ReviewQueueWorkspace() {
                   <span>Document #{suggestion.document_id}</span>
                   {tags.length ? <span>Tags {tags.join(', ')}</span> : null}
                   {other.length ? <span>{other.length} other {other.length === 1 ? 'change' : 'changes'}</span> : null}
+                  {unclear.length ? <span>{unclear.length} to check by hand</span> : null}
                 </p>
               </div>
               <div className="work-actions review-actions">
@@ -157,6 +160,7 @@ export function ReviewQueueWorkspace() {
               <div><dt>Title</dt><dd>{formatValue(proposal.title ?? suggestion.title)}</dd></div>
               <div><dt>Tags</dt><dd>{tags.length ? tags.join(', ') : 'Unchanged'}</dd></div>
               {other.map(([key, value]) => <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{formatValue(value)}</dd></div>)}
+              {unclear.length ? <div><dt>Check by hand (not saved)</dt><dd>{unclear.join('; ')}</dd></div> : null}
             </dl> : null}
           </li>;
         })}
