@@ -9,17 +9,19 @@ import {
 } from 'lucide-react';
 import { fetchJson } from '@/lib/client/fetch-json';
 import { keepIfUnchanged } from '@/lib/utils';
+import type { ConnectionState } from '@root/services/paperlessConnection';
 import type { HouseholdNavigation } from '@/lib/server/household-navigation';
 import { SidebarContent, type SidebarModel } from '@/components/shell/sidebar-content';
 import { listedSessions, type ChatSession } from '@/components/shell/chat-sessions';
 import { NEW_CHAT_HREF, pageTitle } from '@/components/shell/routes';
 import { useChatSessions } from '@/components/shell/use-chat-sessions';
+import { ConnectionQuestion } from '@/components/shell/connection-question';
 import { DocumentTitle } from '@/components/shell/document-title';
 import { OfflineBanner } from '@/components/shell/offline-banner';
 import { shortcutAction } from '@/components/shell/shortcuts';
 import { ToastProvider } from '@/components/ui/toast';
 
-// Links in the account menu; the first two depend on the write mode and the member's role.
+// Links in the account menu. The review queue shows up in automatic mode only when something waits there.
 const moreLinks = [
   { href: '/review', label: 'Review queue', Icon: Stamp },
   { href: '/tags', label: 'Organize tags', Icon: Tags },
@@ -34,17 +36,18 @@ function roleLabel(role: string) {
   return role ? `${role.charAt(0).toUpperCase()}${role.slice(1)}` : '';
 }
 
-export function AppNavigationShell({ children, username, workspaceRole, initialWriteMode, initialNavigation, initialSessions }: {
+export function AppNavigationShell({ children, username, workspaceRole, initialWriteMode, initialConnection, initialNavigation, initialSessions }: {
   children: React.ReactNode;
   username: string;
   workspaceRole: string;
   initialWriteMode: 'review' | 'automatic';
+  initialConnection: ConnectionState;
   initialNavigation?: HouseholdNavigation;
   initialSessions: ChatSession[];
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [writeMode, setWriteMode] = useState(initialWriteMode);
-  const [recoveryCounts, setRecoveryCounts] = useState({ failed: 0, ignored: 0 });
+  const [recoveryCounts, setRecoveryCounts] = useState({ failed: 0, ignored: 0, waiting: 0 });
   const [household, setHousehold] = useState<HouseholdNavigation | undefined>(initialNavigation);
   const [menuOpen, setMenuOpen] = useState(false);
   const [peopleOpen, setPeopleOpen] = useState(false);
@@ -131,10 +134,11 @@ export function AppNavigationShell({ children, username, workspaceRole, initialW
     let active = true;
     const loadCounts = async () => {
       try {
-        const counts = await fetchJson<{ failed?: number; ignored?: number }>('/api/navigation/counts');
+        const counts = await fetchJson<{ failed?: number; ignored?: number; waiting?: number }>('/api/navigation/counts');
         if (active) setRecoveryCounts(keepIfUnchanged({
           failed: Number(counts.failed) || 0,
-          ignored: Number(counts.ignored) || 0
+          ignored: Number(counts.ignored) || 0,
+          waiting: Number(counts.waiting) || 0
         }));
       } catch {
         // Navigation remains usable when recovery metrics are temporarily unavailable.
@@ -180,7 +184,7 @@ export function AppNavigationShell({ children, username, workspaceRole, initialW
 
   const me = household?.members.find((member) => member.id === household.currentMemberId);
   const accountLinks = moreLinks.filter(({ href }) =>
-    (href !== '/review' || writeMode === 'review')
+    (href !== '/review' || writeMode === 'review' || recoveryCounts.waiting > 0)
     && (href !== '/tags' || workspaceRole === 'owner')
   );
 
@@ -235,6 +239,9 @@ export function AppNavigationShell({ children, username, workspaceRole, initialW
         <SidebarContent model={model} variant="sidebar" collapsed={collapsed} />
       </div>
     </aside>
-    <main className="main" inert={menuOpen || undefined}>{children}</main>
+    <main className="main" inert={menuOpen || undefined}>
+      <ConnectionQuestion initial={initialConnection} canAnswer={workspaceRole === 'owner'} />
+      {children}
+    </main>
   </div></ToastProvider>;
 }

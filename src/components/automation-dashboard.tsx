@@ -64,7 +64,7 @@ function describeScan(result: ScanResult): string {
   if (result.error) return `The last scan stopped: ${result.error}${result.eligible ? ` ${result.processed + result.stagedForReview} of ${result.eligible} documents were handled.` : ''}`;
   if (result.eligible === 0) return `Scan complete: 0 eligible documents. No new document is waiting; trigger tags are optional. ${result.skipped} skipped.`;
   const completed = result.processed + result.stagedForReview;
-  return `Scan complete: ${completed} of ${result.eligible} eligible documents handled (${result.processed} applied, ${result.stagedForReview} staged); ${result.skipped} skipped; ${result.failed} failed${result.stopped ? ' · stopped early' : ''}.`;
+  return `Scan complete: ${completed} of ${result.eligible} eligible documents handled (${result.processed} applied, ${result.stagedForReview} waiting for review); ${result.skipped} skipped; ${result.failed} failed${result.stopped ? ' · stopped early' : ''}.`;
 }
 
 const integer = new Intl.NumberFormat('en-US');
@@ -206,6 +206,9 @@ export function AutomationDashboard() {
           <div className="pg-row"><dt>Processed today</dt><dd>{integer.format(processing.processedToday ?? summary.today.total)}</dd></div>
           <div className="pg-row"><dt>Current document</dt><dd>{processing.currentlyProcessing?.title || 'None'}</dd></div>
           <div className="pg-row"><dt>Last processed</dt><dd>{processing.lastProcessed?.title || 'None yet'}</dd></div>
+          {lastScan?.stagedForReview ? <div className="pg-row"><dt>Waiting for review</dt><dd>{integer.format(lastScan.stagedForReview)} from the last scan <span className="pg-secondary">(in review-first mode, or because the model was not sure)</span></dd>
+            <Link className="btn btn-ghost btn-28 pg-row-action" href="/review">Open</Link>
+          </div> : null}
           {lastScan?.error ? <div className="pg-row"><dt>Last scan</dt><dd>{describeScan(lastScan)}</dd></div> : null}
         </dl>
       </section>

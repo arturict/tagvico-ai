@@ -5,6 +5,7 @@ import { AppNavigationShell } from '@/components/app-navigation-shell';
 import { parseSessions } from '@/components/shell/chat-sessions';
 import { MemberTonesProvider } from '@/components/member-tones';
 import { householdTones } from '@/components/member-tone-palette';
+import { connectionState } from '@root/services/paperlessConnection';
 import settingsV3Service from '@root/services/settingsV3Service';
 
 export const dynamic = 'force-dynamic';
@@ -20,6 +21,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     username={user.username}
     workspaceRole={workspace.role}
     initialWriteMode={settings.automation.writeMode}
+    initialConnection={connectionState()}
     initialNavigation={navigation}
     initialSessions={sessions}
   >

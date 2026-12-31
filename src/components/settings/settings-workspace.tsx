@@ -219,6 +219,8 @@ function OwnerSettingsWorkspace({
           detail: { writeMode: body.automation.writeMode }
         }));
       }
+      // The Paperless address may be another one now, which every page asks about.
+      if ('paperless' in patch) window.dispatchEvent(new Event('tagvico:navigation-refresh'));
       showMessage('success', successMessage);
       return body as SettingsResponse;
     });
@@ -766,7 +768,7 @@ function OwnerSettingsWorkspace({
                   checked={settings.automation.writeMode === 'automatic'}
                   onChange={() => void applyPatch({ automation: { writeMode: 'automatic' } }, 'Automatic write mode enabled.')}
                 />
-                <span><strong>Full access</strong><small>Metadata is applied automatically when policy and confidence checks pass.</small></span>
+                <span><strong>Full access</strong><small>Metadata is applied automatically. What the model is not sure about, or gives no confidence for, waits in the review queue.</small></span>
               </label>
             </div>
           </SettingsRow>

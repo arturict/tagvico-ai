@@ -116,7 +116,7 @@ export function ReviewQueueWorkspace() {
         ? 'Only owners and adults can apply or reject suggestions. You can still inspect them.'
         : reviewMode
           ? 'Review-first is active. Automatic writes wait here for approval.'
-          : 'Automatic writes are active. Suggestions already in this queue still require a decision.')}
+          : 'Automatic writes are active. Here waits what the model was not sure about or gave no confidence for, and what somebody changed in Paperless in the meantime.')}
     </p>
 
     {suggestions.length ? <section aria-label="Awaiting review">

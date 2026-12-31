@@ -816,6 +816,19 @@ button.list-row {
   color: var(--color-text-warning-surface);
 }
 
+.connection-question {
+  margin: 16px 16px 0;
+}
+.connection-question code {
+  overflow-wrap: anywhere;
+}
+.connection-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 /* Loading text shimmer for "working" states; replaces spinners and pulsing dots. */
 .shimmer {
   background: linear-gradient(
