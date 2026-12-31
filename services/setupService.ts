@@ -529,6 +529,8 @@ class SetupService {
   }
 
   reloadRuntimeConfig() {
+    // The file may now say that setup is done.
+    if (this.configured === false) this.configured = null;
     const persistedEnvironment = this.readPersistedEnvironment();
     if (persistedEnvironment) {
       for (const key of this.persistedEnvironmentKeys) {

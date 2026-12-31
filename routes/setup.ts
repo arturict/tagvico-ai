@@ -64,12 +64,12 @@ const JWT_SECRET = getJwtSecret();
 const customService = require('../services/customService.js');
 const config = require('../config/config.js');
 const providerCatalogService = require('../services/providerCatalogService');
+const documentPipeline = require('../services/documentPipeline');
+const { isValidApiKey } = require('../services/apiKey');
 const dashboardMetrics = require('../services/dashboardMetrics');
 const reviewService = require('../services/reviewService');
 const reviewProgressService = require('../services/reviewProgressService');
 const historyService = require('../services/historyService');
-const { compareMetadata } = require('../services/metadataDiff');
-const { buildUpdateData } = require('../services/documentUpdateService');
 const ocrService = require('../services/ocrService');
 const reconciliationService = require('../services/reconciliationService');
 const telemetryService = require('../services/telemetryService');
@@ -96,13 +96,6 @@ function packageVersion(): string {
 
 type SetupProviderStatus = { ok: boolean; models: string[]; error?: string };
 interface NamedItem { id: number; name: string; model?: string; size?: number; modified_at?: string }
-interface DocumentData { id: number; title: string; created?: string; owner?: number; tags?: number[]; correspondent?: number; document_type?: number; custom_fields?: UnknownRecord[]; language?: string }
-interface AnalysisData {
-  error?: string;
-  document: { held_for_review?: string[]; tags: string[]; title?: string; document_date?: string; document_type?: string; custom_fields?: Record<string, { field_name?: string; value?: string }>; correspondent?: string; language?: string };
-  metrics: { promptTokens: number; completionTokens: number; totalTokens: number };
-}
-interface DocumentUpdate { tags?: number[]; title?: string; created?: string; document_type?: number; custom_fields?: UnknownRecord[]; correspondent?: number; language?: string; owner?: number }
 interface SaveOptions { currentConfig?: Record<string, string | undefined>; apiToken?: string; jwtToken?: string; processedCustomFields?: UnknownRecord[] }
 interface TokenMetric { promptTokens: number; completionTokens: number; totalTokens: number }
 
@@ -293,20 +286,22 @@ router.use(async (req: Req, res: Res, next: Next) => {
   }
 
   // API key authentication
-  if (apiKey && apiKey === process.env.API_KEY) {
+  if (isValidApiKey(apiKey)) {
     req.user = { apiKey: true };
   } else {
     // Fallback to JWT authentication
-    if (!token) {
-      return res.redirect('/login');
-    }
+    // Programs calling the API need an error, not the login page.
+    const refuse = (message: string) => req.path.startsWith('/api/')
+      ? res.status(401).json({ error: message })
+      : res.redirect('/login');
+    if (!token) return refuse('Authentication required');
 
     try {
       const decoded = jwt.verify(token, JWT_SECRET);
       req.user = decoded;
     } catch (error) {
       res.clearCookie('jwt');
-      return res.redirect('/login');
+      return refuse('The session is not valid any more. Sign in again.');
     }
   }
 
@@ -1388,14 +1383,39 @@ router.post('/api/reset-documents', async (req: Req, res: Res) => {
  *     security:
  *       - BearerAuth: []
  *       - ApiKeyAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: wait
+ *         schema:
+ *           type: boolean
+ *           default: true
+ *         description: |
+ *           With `false` the scan runs in the background and the answer comes at
+ *           once. Follow it with GET /api/processing-status.
  *     responses:
  *       200:
- *         description: Scan initiated successfully
+ *         description: The scan has ended
  *         content:
- *           text/plain:
+ *           application/json:
  *             schema:
- *               type: string
- *               example: "Task completed"
+ *               type: object
+ *               properties:
+ *                 visible: { type: integer, example: 120 }
+ *                 eligible: { type: integer, example: 3 }
+ *                 processed: { type: integer, example: 1 }
+ *                 stagedForReview: { type: integer, example: 2 }
+ *                 skipped: { type: integer, example: 117 }
+ *                 failed: { type: integer, example: 0 }
+ *                 stopped: { type: boolean, example: false }
+ *                 error:
+ *                   type: string
+ *                   description: Why the scan ended early, when it did
+ *       202:
+ *         description: The scan was started in the background
+ *       409:
+ *         description: A scan is already running, or setup is not complete
+ *       502:
+ *         description: Paperless cannot be reached
  *       401:
  *         description: Unauthorized - authentication required
  *         content:
@@ -1418,269 +1438,31 @@ router.post('/api/reset-documents', async (req: Req, res: Res) => {
  *                   example: "Error during document scan"
  */
 router.post('/api/scan/now', async (req: Req, res: Res) => {
-  const control = (global as typeof global & {
-    __tagvicoScanControl?: {
-      running: boolean;
-      stopRequested: boolean;
-      startedAt?: string | null;
-      source?: string | null;
-    };
-  }).__tagvicoScanControl;
-  if (control?.running) {
+  if (documentPipeline.scanControl.running) {
     return res.status(409).json({ error: 'A document scan is already running.' });
   }
-  if (control) {
-    control.running = true;
-    control.stopRequested = false;
-    control.startedAt = new Date().toISOString();
-    control.source = 'manual';
-  }
   try {
-    const isConfigured = await setupService.isConfigured();
-    if (!isConfigured) {
-      console.log('Setup not completed. Open /setup on the published Tagvico address, for example http://localhost:8080/setup with the documented Compose file.');
+    if (!await setupService.isConfigured()) {
       return res.status(409).json({ error: 'Setup is not complete' });
     }
-
-    const userId = await paperlessService.getOwnUserID();
-    if (!userId) {
-      console.error('Failed to get own user ID. Abort scanning.');
-      return res.status(502).json({ error: 'Could not resolve the Paperless API user' });
+    if (!await paperlessService.getOwnUserID()) {
+      return res.status(502).json({ error: 'Paperless cannot be reached or did not accept the API token.' });
     }
-    
-    let [existingTags, documents, ownUserId, existingCorrespondentList, existingDocumentTypes] = await Promise.all([
-      paperlessService.getTags(),
-      paperlessService.getAllDocuments(),
-      paperlessService.getOwnUserID(),
-      paperlessService.listCorrespondentsNames(),
-      paperlessService.listDocumentTypesNames()
-    ]);
-
-    existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedItem) => correspondent.name);
-    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
-    const existingTagNames = existingTags.map((tag: NamedItem) => tag.name);
-
-    documents = await includeRequestedRescans(documents);
-    const result = {
-      visible: documents.length,
-      eligible: 0,
-      processed: 0,
-      stagedForReview: 0,
-      skipped: 0,
-      failed: 0,
-      stopped: false
-    };
-    for (const doc of documents) {
-      if (control?.stopRequested) {
-        result.stopped = true;
-        break;
-      }
-      if (
-        await documentModel.isDocumentProcessed(doc.id)
-        || await documentModel.isDocumentFailed(doc.id)
-        || await documentModel.isDocumentIgnored(doc.id)
-        || await reviewService.hasActiveSuggestion(doc.id)
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-      result.eligible += 1;
-      const outcome = await processAndSaveDocument(
-        doc,
-        existingTagNames,
-        existingCorrespondentList,
-        existingDocumentTypesList,
-        ownUserId
-      );
-      if (outcome === 'processed') result.processed += 1;
-      else if (outcome === 'staged') result.stagedForReview += 1;
-      else if (outcome === 'failed') result.failed += 1;
-      else result.skipped += 1;
+    const scan = documentPipeline.runScan('manual');
+    if (req.query.wait === 'false') {
+      // The result is stored for /api/processing-status.
+      scan.catch((error: unknown) => console.error('[ERROR] during manual document scan:', errorMessage(error)));
+      return res.status(202).json({ started: true });
     }
-    console.log('[INFO] Manual scan completed:', result);
-    return res.json(result);
+    const result = await scan;
+    return result
+      ? res.json(result)
+      : res.status(409).json({ error: 'A document scan is already running.' });
   } catch (error) {
-    console.error('[ERROR] during manual document scan:', error);
+    console.error('[ERROR] during manual document scan:', errorMessage(error));
     return res.status(500).json({ error: 'Error during document scan' });
-  } finally {
-    if (control) {
-      control.running = false;
-      control.stopRequested = false;
-      control.startedAt = null;
-      control.source = null;
-    }
   }
 });
-
-async function processDocument(doc: DocumentData, existingTags: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], ownUserId: number, customPrompt: string | null = null) {
-  const isProcessed = await documentModel.isDocumentProcessed(doc.id);
-  if (isProcessed) return null;
-  if (await documentModel.isDocumentFailed(doc.id)) return null;
-  if (await documentModel.isDocumentIgnored(doc.id)) return null;
-  const reviewMode = reviewService.isReviewModeEnabled();
-  const reviewReservation = reviewMode
-    ? await reviewService.reserveSuggestion(doc, customPrompt ? 'webhook' : 'manual-scan')
-    : null;
-  if (reviewMode && !reviewReservation) return null;
-
-  await documentModel.setProcessingStatus(doc.id, doc.title, 'processing');
-  try {
-    const documentEditable = await paperlessService.getPermissionOfDocument(doc.id);
-    if (!documentEditable) {
-      console.log(`[DEBUG] Document belongs to: ${documentEditable}, skipping analysis`);
-      console.log(`[DEBUG] Document ${doc.id} not editable by Tagvico AI user, skipping analysis`);
-      if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, 'document is not editable');
-      return null;
-    }
-    console.log(`[DEBUG] Document ${doc.id} rights for AI User - processed`);
-
-    let [content, originalData] = await Promise.all([
-      paperlessService.getDocumentContent(doc.id),
-      paperlessService.getDocument(doc.id)
-    ]);
-
-    if (!content || content.length < config.minContentLength) {
-      console.log(`[DEBUG] Document ${doc.id} has insufficient OCR content, skipping analysis`);
-      await documentModel.setProcessingStatus(doc.id, doc.title, 'failed');
-      if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, 'insufficient OCR content');
-      return null;
-    }
-
-    if (content.length > 50000) content = content.substring(0, 50000);
-
-    const options: { restrictToExistingTags: boolean; restrictToExistingCorrespondents: boolean; externalApiData?: unknown } = {
-      restrictToExistingTags: config.restrictToExistingTags === 'yes',
-      restrictToExistingCorrespondents: config.restrictToExistingCorrespondents === 'yes'
-    };
-
-    if (config.externalApiConfig.enabled === 'yes') {
-      try {
-        const externalApiService = require('../services/externalApiService');
-        const externalData = await externalApiService.fetchData();
-        if (externalData !== null && externalData !== undefined) {
-          options.externalApiData = externalData;
-          console.log('[DEBUG] Retrieved external API data for prompt enrichment');
-        }
-      } catch (error) {
-        console.error('[ERROR] Failed to fetch external API data:', errorMessage(error));
-      }
-    }
-
-    const aiService = AIServiceFactory.getService();
-    const tagPolicy = tagGroupService.getConfig();
-    existingTags = tagPolicy.enabled ? tagPolicy.vocabulary : existingTags;
-    let analysis;
-    if (customPrompt) {
-      console.log('[DEBUG] Starting document analysis with custom prompt');
-      analysis = await aiService.analyzeDocument(content, existingTags, existingCorrespondentList, existingDocumentTypesList, doc.id, customPrompt, options);
-    } else {
-      analysis = await aiService.analyzeDocument(content, existingTags, existingCorrespondentList, existingDocumentTypesList, doc.id, null, options);
-    }
-    console.log('Response from AI service:', analysis);
-    if (analysis.error) throw new Error(`[ERROR] Document analysis failed: ${analysis.error}`);
-
-    if (reviewReservation) {
-      const suggestion = await reviewService.stageSuggestion(reviewReservation.id, {
-        doc,
-        analysis,
-        originalData,
-        content
-      });
-      if (!suggestion) throw new Error('Review reservation could not be staged');
-      await documentModel.setProcessingStatus(doc.id, doc.title, 'complete');
-      return { reviewSuggestion: suggestion };
-    }
-
-    await documentModel.setProcessingStatus(doc.id, doc.title, 'complete');
-    return { analysis, originalData, content };
-  } catch (error) {
-    if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, errorMessage(error));
-    throw error;
-  }
-}
-
-async function saveDocumentChanges(docId: number, updateData: DocumentUpdate, analysis: AnalysisData, originalData: DocumentData) {
-  await documentModel.saveOriginalSnapshot(docId, originalData);
-  const before = await paperlessService.getDocument(docId);
-  const after = await paperlessService.updateDocument(docId, { ...updateData });
-  if (!after) throw new Error(`Paperless-ngx rejected the metadata update for document ${docId}`);
-  const metrics = {
-    promptTokens: analysis.metrics.promptTokens || 0,
-    completionTokens: analysis.metrics.completionTokens || 0,
-    totalTokens: analysis.metrics.totalTokens || 0
-  };
-  const historySaved = historyService.addToHistory(
-    docId,
-    Array.isArray(after.tags) ? after.tags : updateData.tags || [],
-    after.title || updateData.title || null,
-    analysis.document.correspondent || null,
-    compareMetadata(before || {}, after || {}),
-    {
-      eventType: 'processed',
-      source: 'manual-scan',
-      metadata: after,
-      metrics
-    }
-  );
-  if (!historySaved) throw new Error(`Could not persist history for document ${docId}`);
-  const metricsSaved = await documentModel.addOpenAIMetrics(
-    docId,
-    metrics.promptTokens,
-    metrics.completionTokens,
-    metrics.totalTokens
-  );
-  if (!metricsSaved) throw new Error(`Could not persist token metrics for document ${docId}`);
-  await documentModel.addProcessedDocument(docId, after.title || updateData.title);
-}
-
-async function processAndSaveDocument(
-  doc: DocumentData,
-  existingTags: string[],
-  existingCorrespondents: string[],
-  existingDocumentTypes: string[],
-  ownUserId: number
-) {
-  for (let attempt = 1; attempt <= config.maxRetries; attempt += 1) {
-    try {
-      const result = await processDocument(doc, existingTags, existingCorrespondents, existingDocumentTypes, ownUserId);
-      if (!result || result.reviewSuggestion) {
-        await documentModel.completeRescanRequest(doc.id);
-        if (result?.reviewSuggestion) return 'staged';
-        return await documentModel.isDocumentFailed(doc.id) ? 'failed' : 'skipped';
-      }
-      const { analysis, originalData, content } = result;
-      const updateData = await buildUpdateData(analysis, doc, content);
-      await saveDocumentChanges(doc.id, updateData, analysis, originalData);
-      await documentModel.completeRescanRequest(doc.id);
-      return 'processed';
-    } catch (error) {
-      console.error(`[ERROR] processing document ${doc.id} (attempt ${attempt}/${config.maxRetries}):`, error);
-      if (attempt === config.maxRetries) {
-        await documentModel.addFailedDocument(doc.id, doc.title, 'ai_failed', 'ai', errorMessage(error));
-        await documentModel.setProcessingStatus(doc.id, doc.title, 'failed');
-        await documentModel.completeRescanRequest(doc.id);
-        return 'failed';
-      }
-    }
-  }
-  return 'failed';
-}
-
-async function includeRequestedRescans(documents: DocumentData[]) {
-  const merged = new Map(documents.map((document) => [Number(document.id), document]));
-  for (const request of await documentModel.getPendingRescanRequests(500)) {
-    const documentId = Number(request.document_id);
-    if (!Number.isInteger(documentId) || merged.has(documentId)) continue;
-    try {
-      const document = await paperlessService.getDocument(documentId);
-      if (document?.id) merged.set(documentId, document);
-      else await documentModel.completeRescanRequest(documentId);
-    } catch {
-      await documentModel.completeRescanRequest(documentId);
-    }
-  }
-  return [...merged.values()];
-}
 
 /**
  * @swagger
@@ -2690,87 +2472,30 @@ router.get('/api/tagsCount', async (req: Req, res: Res) => {
   res.json(tags);
 });
 
-const documentQueue: DocumentData[] = [];
-let isProcessing = false;
-
-function extractDocumentId(url: string) {
-  const match = url.match(/\/documents\/(\d+)\//);
-  if (match && match[1]) {
-    return parseInt(match[1], 10);
-  }
-  throw new Error('Could not extract document ID from URL');
+async function processingStatus() {
+  const { running, startedAt, source, last } = documentPipeline.scanControl;
+  return { ...await documentModel.getCurrentProcessingStatus(), scan: { running, startedAt, source, last } };
 }
 
-async function processQueue(customPrompt?: string) {
-  if (customPrompt) {
-    console.log('Using custom prompt:', customPrompt);
-  }
-
-  if (isProcessing || documentQueue.length === 0) return;
-  
-  isProcessing = true;
-  
-  try {
-    const isConfigured = await setupService.isConfigured();
-    if (!isConfigured) {
-      console.log('Setup not completed. Open /setup on the published Tagvico address, for example http://localhost:8080/setup with the documented Compose file.');
-      return;
-    }
-
-    const userId = await paperlessService.getOwnUserID();
-    if (!userId) {
-      console.error('Failed to get own user ID. Abort scanning.');
-      return;
-    }
-
-    const [existingTags, existingCorrespondentList, existingDocumentTypes, ownUserId] = await Promise.all([
-      paperlessService.getTags(),
-      paperlessService.listCorrespondentsNames(),
-      paperlessService.listDocumentTypesNames(),
-      paperlessService.getOwnUserID()
-    ]);
-
-    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
-
-    while (documentQueue.length > 0) {
-      const doc = documentQueue.shift();
-      if (!doc) continue;
-      
-      try {
-        const result = await processDocument(doc, existingTags, existingCorrespondentList, existingDocumentTypesList, ownUserId, customPrompt);
-        if (!result) continue;
-        if (result.reviewSuggestion) continue;
-
-        const { analysis, originalData, content } = result;
-        const updateData = await buildUpdateData(analysis, doc, content);
-        await saveDocumentChanges(doc.id, updateData, analysis, originalData);
-      } catch (error) {
-        console.error(`[ERROR] Failed to process document ${doc.id}:`, error);
-      }
-    }
-  } catch (error) {
-    console.error('[ERROR] Error during queue processing:', error);
-  } finally {
-    isProcessing = false;
-    
-    if (documentQueue.length > 0) {
-      processQueue();
-    }
-  }
+/** The document a webhook is about: a Paperless link, or the plain id. */
+function webhookDocumentId(body: Record<string, unknown>): number | null {
+  const fromUrl = /\/documents\/(\d+)(?:[/?#]|$)/.exec(String(body.url || ''))?.[1];
+  const id = Number(fromUrl ?? body.document_id);
+  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 /**
  * @swagger
  * /api/webhook/document:
  *   post:
- *     summary: Webhook for document updates
+ *     summary: Analyze a document as soon as Paperless has it
  *     description: |
- *       Processes incoming webhook notifications from Paperless-ngx about document
- *       changes, additions, or deletions. The webhook allows Tagvico AI to respond
- *       to document changes in real-time.
- *       
- *       When a new document is added or updated in Paperless-ngx, this endpoint can
- *       trigger automatic AI processing for metadata extraction.
+ *       For a Paperless-ngx workflow with a webhook action, for example on
+ *       "Document added". The document is queued and the answer comes at once.
+ *       It follows the same rules as a scan: in "Review first" mode the result
+ *       waits for approval.
+ *
+ *       Paperless repeats a webhook that is answered with an error.
  *     tags:
  *       - Documents
  *       - API
@@ -2783,112 +2508,64 @@ async function processQueue(customPrompt?: string) {
  *         application/json:
  *           schema:
  *             type: object
- *             required:
- *               - event_type
- *               - document_id
  *             properties:
- *               event_type:
+ *               url:
  *                 type: string
- *                 description: Type of event that occurred
- *                 enum: ["added", "updated", "deleted"]
- *                 example: "added"
+ *                 description: Link to the document. Paperless fills in {{doc_url}}.
+ *                 example: "https://paperless.example.com/documents/123/"
  *               document_id:
  *                 type: integer
- *                 description: ID of the affected document
+ *                 description: The document id, when there is no url
  *                 example: 123
- *               document_info:
- *                 type: object
- *                 description: Additional information about the document (optional)
- *                 properties:
- *                   title:
- *                     type: string
- *                     example: "Invoice"
+ *               prompt:
+ *                 type: string
+ *                 description: Instructions for this document only, instead of the saved prompt
  *     responses:
- *       200:
- *         description: Webhook processed successfully
+ *       202:
+ *         description: Document accepted for processing
  *         content:
  *           application/json:
  *             schema:
  *               type: object
  *               properties:
- *                 success:
- *                   type: boolean
- *                   example: true
  *                 message:
  *                   type: string
- *                   example: "Document event processed"
- *                 processing_queued:
- *                   type: boolean
- *                   description: Whether AI processing was queued for this document
- *                   example: true
+ *                   example: "Document accepted for processing"
+ *                 documentId:
+ *                   type: integer
+ *                   example: 123
+ *                 queuePosition:
+ *                   type: integer
+ *                   example: 1
  *       400:
- *         description: Invalid webhook payload
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 success:
- *                   type: boolean
- *                   example: false
- *                 error:
- *                   type: string
- *                   example: "Missing required fields: event_type, document_id"
+ *         description: The request names no document
  *       401:
- *         description: Unauthorized - invalid or missing API key
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 error:
- *                   type: string
- *                   example: "Unauthorized: Invalid API key"
- *       500:
- *         description: Server error processing webhook
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/Error'
+ *         description: Invalid or missing API key
+ *       404:
+ *         description: Paperless has no document with this id
+ *       409:
+ *         description: Setup is not complete
+ *       502:
+ *         description: Paperless cannot be reached
  */
 router.post('/api/webhook/document', async (req: Req, res: Res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const documentId = webhookDocumentId(body);
+  if (!documentId) {
+    return res.status(400).json({ error: 'Send the document as "url" (https://paperless.example.com/documents/123/) or as "document_id".' });
+  }
+  if (!await setupService.isConfigured()) return res.status(409).json({ error: 'Setup is not complete' });
   try {
-    const { url, prompt } = req.body;
-    if (!url) {
-      return res.status(400).send('Missing document URL');
-    }
-    
-    try {
-      const documentId = extractDocumentId(String(url));
-      const document = await paperlessService.getDocument(documentId);
-      
-      if (!document) {
-        return res.status(404).send(`Document with ID ${documentId} not found`);
-      }
-      
-      documentQueue.push(document);
-      if (prompt) {
-        console.log('[DEBUG] Using custom prompt:', prompt);
-        await processQueue(String(prompt));
-      } else {
-        await processQueue();
-      }
-      
-      
-      res.status(202).send({
-        message: 'Document accepted for processing',
-        documentId: documentId,
-        queuePosition: documentQueue.length
-      });
-      
-    } catch (error) {
-      console.error('[ERROR] Failed to extract document ID or fetch document:', error);
-      return res.status(200).send('Invalid document URL format');
-    }
-    
+    const document = await paperlessService.getDocument(documentId);
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    const queuePosition = documentPipeline.enqueueWebhookDocument({ id: documentId, title: document.title }, prompt || null);
+    return res.status(202).json({ message: 'Document accepted for processing', documentId, queuePosition });
   } catch (error) {
-    console.error('[ERROR] Error in webhook endpoint:', error);
-    res.status(200).send('Internal server error');
+    if ((error as { response?: { status?: number } })?.response?.status === 404) {
+      return res.status(404).json({ error: `Paperless has no document ${documentId}` });
+    }
+    console.error(`[ERROR] Webhook for document ${documentId}:`, errorMessage(error));
+    return res.status(502).json({ error: 'Paperless cannot be reached or did not accept the API token.' });
   }
 });
 
@@ -2984,7 +2661,7 @@ router.get('/api/dashboard', async (_req: Req, res: Res) => {
   try {
     const [summary, processing] = await Promise.all([
       loadDashboardSummary(),
-      documentModel.getCurrentProcessingStatus()
+      processingStatus()
     ]);
     res.json({
       summary,
@@ -4209,8 +3886,7 @@ router.post('/settings', retiredApiRoute('Legacy settings writes are retired. Us
  */
 router.get('/api/processing-status', async (req: Req, res: Res) => {
   try {
-      const status = await documentModel.getCurrentProcessingStatus();
-      res.json(status);
+      res.json(await processingStatus());
   } catch (error) {
       res.status(500).json({ error: 'Failed to fetch processing status' });
   }
@@ -4249,8 +3925,8 @@ router.get('/dashboard/doc/:id', async (req: Req, res: Res) => {
 });
 
 router.post('/api/scan/stop', async (req: Req, res: Res) => {
-  const control = (global as typeof global & { __tagvicoScanControl?: { running: boolean; stopRequested: boolean } }).__tagvicoScanControl;
-  if (!control?.running) return res.status(409).json({ error: 'No scan is running' });
+  const control = documentPipeline.scanControl;
+  if (!control.running) return res.status(409).json({ error: 'No scan is running' });
   control.stopRequested = true;
   res.json({ success: true, message: 'The scan will stop before the next document' });
 });

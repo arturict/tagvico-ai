@@ -30,7 +30,7 @@ export async function manualBackendRequest(
     throw new ApiError(502, 'The Tagvico backend is unavailable.');
   }
 
-  if (response.status >= 300 && response.status < 400) {
+  if (response.status === 401 || (response.status >= 300 && response.status < 400)) {
     throw new ApiError(502, 'The Tagvico backend rejected the authenticated request.');
   }
 

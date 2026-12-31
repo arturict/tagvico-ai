@@ -1,4 +1,13 @@
+'use strict';
+
+// Writes dist/openapi.json from the @swagger comments in the TypeScript sources.
+// It is part of the backend build, so a start does not have to parse them.
+
+const fs = require('node:fs');
+const path = require('node:path');
 const swaggerJSDoc = require('swagger-jsdoc');
+
+const root = path.resolve(__dirname, '..');
 
 const swaggerDefinition = {
   openapi: '3.0.0',
@@ -46,9 +55,10 @@ const swaggerDefinition = {
 
 const options = {
   swaggerDefinition,
-  apis: ['./server.ts', './routes/*.ts', './schemas.ts'], // TypeScript sources containing API docs
+  apis: ['server.ts', 'routes/*.ts', 'schemas.ts'].map((source) => path.join(root, source)),
+  failOnErrors: true
 };
 
-const swaggerSpec = swaggerJSDoc(options);
-
-module.exports = swaggerSpec;
+const specification = swaggerJSDoc(options);
+if (!Object.keys(specification.paths || {}).length) throw new Error('No API documentation found');
+fs.writeFileSync(path.join(root, 'dist/openapi.json'), JSON.stringify(specification));

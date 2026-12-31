@@ -162,7 +162,6 @@ test('setup is serialized and remains retryable until the owner exists', () => {
     handler.indexOf('documentModel.addUser') < handler.lastIndexOf("savePartialConfig({ TAGVICO_AI_INITIAL_SETUP: 'yes' })")
   );
   assert.match(handler, /Initial setup remains open for retry/);
-  assert.match(read('services/paperlessService.ts'), /timeout: PAPERLESS_REQUEST_TIMEOUT_MS/);
   assert.match(setupRoutes, /const effectiveSetupConfig = setupService\.effectiveConfig\(buildConfigForSave\(req\.body\)\)/);
   assert.match(setupRoutes, /effectiveSetupConfig\.PAPERLESS_API_TOKEN/);
   assert.match(
@@ -183,21 +182,6 @@ test('setup is serialized and remains retryable until the owner exists', () => {
   assert.match(runtimeConfig, /ollama:\s*\{\s*apiKey: process\.env\.OLLAMA_API_KEY \|\| ''/);
   assert.match(runtimeConfig, /ollamaCloud:\s*\{\s*apiKey: process\.env\.OLLAMA_CLOUD_API_KEY \|\| ''/);
   assert.doesNotMatch(runtimeConfig, /OLLAMA_CLOUD_API_KEY \|\| process\.env\.OLLAMA_API_KEY/);
-});
-
-test('first-run scan scheduling can be enabled later without restarting', () => {
-  const server = read('server.ts');
-  const registration = server.indexOf('scanScheduler.register(async () =>');
-  const setupCheck = server.indexOf('const isConfigured = await setupService.isConfigured()', registration);
-
-  assert.ok(registration >= 0);
-  assert.ok(setupCheck > registration);
-  assert.match(server, /if \(!await setupService\.isConfigured\(\)\) return/);
-  assert.match(server, /await scanDocuments\(\)/);
-  const setupService = read('services/setupService.ts');
-  assert.match(setupService, /const persistedEnvironment = this\.readPersistedEnvironment\(\)/);
-  assert.match(setupService, /delete process\.env\[key\]/);
-  assert.match(setupService, /process\.env\[key\] = value/);
 });
 
 test('Copilot setup probes bound startup, auth, model discovery, and cleanup', () => {

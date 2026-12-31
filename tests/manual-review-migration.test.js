@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '..');
 const source = (relativePath) => fs.readFileSync(path.join(root, relativePath), 'utf8');
 
 test('legacy manual and review backends are not exposed through Next fallback rewrites', () => {
-  const config = source('next.config.ts');
+  const config = source('next.config.mjs');
   assert.doesNotMatch(config, /source:\s*['"]\/manual\/:path\*['"]/);
   assert.doesNotMatch(config, /source:\s*['"]\/review\/:path\*['"]/);
   assert.match(source('src/app/(app)/manual/page.tsx'), /redirect\(['"]\/automation\/manual['"]\)/);

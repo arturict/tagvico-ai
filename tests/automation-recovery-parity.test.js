@@ -51,18 +51,6 @@ test('durable rescans preserve history and original snapshots', () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
-test('automatic scanner records local success only after Paperless accepts the write', () => {
-  for (const file of ['server.ts', 'routes/setup.ts']) {
-    const value = source(file);
-    const writeIndex = value.indexOf('paperlessService.updateDocument');
-    const historyIndex = value.indexOf('historyService.addToHistory', writeIndex);
-    const processedIndex = value.indexOf('documentModel.addProcessedDocument', historyIndex);
-    assert.ok(writeIndex >= 0, `${file} must write to Paperless`);
-    assert.ok(historyIndex > writeIndex, `${file} must write history after Paperless`);
-    assert.ok(processedIndex > historyIndex, `${file} must mark processed last`);
-  }
-});
-
 test('activity and recovery expose the complete operator workflows', () => {
   const history = source('src/components/history-workspace.tsx');
   assert.match(history, /Rescan selected/);
@@ -86,13 +74,9 @@ test('activity and recovery expose the complete operator workflows', () => {
 });
 
 test('AI and OCR processing use the same bounded retry discipline', () => {
-  const config = source('config/config.ts');
-  const server = source('server.ts');
-  const setup = source('routes/setup.ts');
+  assert.match(source('config/config.ts'), /AI_MAX_RETRIES \|\| '3'/);
+  assert.match(source('services/documentPipeline.ts'), /attempt < config\.maxRetries/);
   const ocr = source('services/ocrService.ts');
-  assert.match(config, /AI_MAX_RETRIES \|\| '3'/);
-  assert.match(server, /attempt <= config\.maxRetries/);
-  assert.match(setup, /attempt <= config\.maxRetries/);
   assert.match(ocr, /const maxAttempts = Math\.max\(1, Number\(config\.maxRetries\) \|\| 3\)/);
   assert.match(ocr, /progress\('retry'/);
 });

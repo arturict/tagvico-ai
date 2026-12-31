@@ -523,8 +523,9 @@ const clearProcessingStatus = db.prepare(`
 `);
 
 const getActiveProcessing = db.prepare(`
+  -- A local model can need minutes. The limit only hides rows a crash left.
   SELECT * FROM processing_status 
-  WHERE start_time >= datetime('now', '-30 seconds')
+  WHERE status = 'processing' AND start_time >= datetime('now', '-2 hours')
   ORDER BY start_time DESC LIMIT 1
 `);
 
