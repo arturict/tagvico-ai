@@ -20,7 +20,10 @@ export const filing = {
 function decide(body) {
   const messages = body.messages || [];
   const forced = body.tool_choice?.function?.name;
-  if (forced) return { tool: forced, input: { ok: true, supported: true } };
+  if (forced) {
+    const schema = body.tools.find((tool) => tool.function.name === forced).function.parameters;
+    return { tool: forced, input: Object.fromEntries(Object.keys(schema.properties).map((name) => [name, true])) };
+  }
   const text = (message) => typeof message?.content === 'string'
     ? message.content
     : (message?.content || []).map((part) => part.text || '').join('\n');
@@ -70,5 +73,5 @@ export function startFakeAi(port, host = '0.0.0.0') {
     send({ choices: [{ index: 0, delta: {}, finish_reason: reason }], usage });
     response.end('data: [DONE]\n\n');
   });
-  return new Promise((resolve) => server.listen(port, host, () => resolve({ requests, close: () => new Promise((done) => { server.closeAllConnections(); server.close(done); }) })));
+  return new Promise((resolve) => server.listen(port, host, () => resolve({ requests, port: server.address().port, close: () => new Promise((done) => { server.closeAllConnections(); server.close(done); }) })));
 }

@@ -99,7 +99,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, s
     let vars = tagvico.conf.process_env()
     let port = (try std.text.parse_i64(pick(vars, "TAGVICO_AI_PORT", pick(vars, "PORT", "3000")))).ok() ?? 0
     log("Tagvico $VERSION. This is the Blood version: a pre-alpha for testing, not for your only copy of anything.")
-    log("Go back any time: set TAGVICO_ENGINE=node and start again.")
+    log("Go back any time with scripts/switch-version.sh node; see blood/README.md.")
     if port < 1 || port > 65535 { log("TAGVICO_AI_PORT or PORT must be 1 to 65535"); return 2 }
     let data = pick(vars, "TAGVICO_DATA_DIR", "data")
     let web = pick(vars, "TAGVICO_WEB_DIR", "web")

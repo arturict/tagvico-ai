@@ -157,7 +157,7 @@ async function frame() {
       h('div', { className: 'brand' }, h('img', { src: '/tagvico-icon.png', alt: '' }), 'Tagvico', stamp()),
       Object.entries(PAGES).filter(([key]) => key !== 'settings' || nav.role === 'owner').map(([key, [text]]) =>
         h('a', { href: `/${key}`, 'aria-current': key === here ? 'page' : null }, text, key === 'inbox' && nav.needsYouCount > 0 && h('span', { className: 'muted' }, String(nav.needsYouCount)))),
-      h('div', { className: 'foot' }, h('small', {}, 'Go back any time with TAGVICO_ENGINE=node.'),
+      h('div', { className: 'foot' }, h('small', {}, 'Go back any time: scripts/switch-version.sh node'),
         button('Sign out', async () => { await fetch('/api/auth/logout', { method: 'POST', redirect: 'manual' }); location.href = '/login'; }))),
     main));
   const reload = async () => { try { await view(main, reload); } catch (error) { main.replaceChildren(h('h1', {}, title), h('p', { className: 'bad', role: 'alert' }, error.message)); } };
@@ -409,7 +409,7 @@ async function settings(main, again) {
       field('API token', { name: 'token', type: 'password', autocomplete: 'off', placeholder: now.paperless.token.configured ? 'Saved. Leave empty to keep it.' : '' })),
     h('div', {}, button('Test connection', async () => say((await api('POST', '/api/paperless/test', {})).message)))),
     part('API key for scripts', 'Scripts send it as x-api-key to scan and read the history.', form('Save', (data) => save({ security: { apiKey: data.apiKey } }), field('New key', { name: 'apiKey', type: 'password', minLength: 32, autocomplete: 'off', required: true, placeholder: now.security.apiKey.configured ? 'A key is saved' : '' }))),
-    part('About', null, h('p', {}, `Tagvico ${now.diagnostics.version}`), empty('Telegram, Discord, OCR, manual processing, tag clean-up and several providers are not in the Blood version yet. To go back, set TAGVICO_ENGINE=node and start again. Your data stays.')));
+    part('About', null, h('p', {}, `Tagvico ${now.diagnostics.version}`), empty('Telegram, Discord, OCR, manual processing, tag clean-up and several providers are not in the Blood version yet. To go back, run scripts/switch-version.sh node. Your data stays.')));
 }
 
 /* ---------- start ---------- */

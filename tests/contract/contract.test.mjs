@@ -20,7 +20,7 @@ async function call(method, path, body, { headers = {}, as = cookie, raw } = {})
   const response = await fetch(`${BASE}${path}`, {
     method,
     redirect: 'manual',
-    headers: { ...(as ? { cookie: as } : {}), ...(body !== undefined || raw !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
+    headers: { ...(as ? { cookie: as, origin: BASE } : {}), ...(body !== undefined || raw !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
     body: raw ?? (body === undefined ? undefined : JSON.stringify(body))
   });
   const text = await response.text();
@@ -35,6 +35,13 @@ function setupBody(change = {}) {
     provider: { instanceId: 'compatible', modelId: FAKE_MODEL, values: { baseUrl: APP_AI, apiKey: change.key ?? FAKE_KEY } },
     account: { username: OWNER.username, password: OWNER.password, confirmPassword: change.confirm ?? OWNER.password }
   };
+}
+
+/** The current version redirects some pages with a refresh tag after the first bytes are sent. */
+async function leadsTo(path, target) {
+  const { status, headers, text } = await call('GET', path);
+  const to = status === 307 ? new URL(headers.get('location'), BASE).pathname : text.match(/http-equiv="refresh" content="\d+;url=([^"]+)"/)?.[1];
+  assert.equal(to, target, `${path} answered ${status}`);
 }
 
 /** The Blood version locks writes until it knows it is alone; the current version has no such field. */
@@ -67,9 +74,7 @@ test('reports healthy but not configured', async () => {
 });
 
 test('sends visitors to setup', async () => {
-  const { status, headers } = await call('GET', '/companion');
-  assert.equal(status, 307);
-  assert.match(headers.get('location'), /\/setup$/);
+  await leadsTo('/companion', '/setup');
 });
 
 test('refuses a broken setup and stays open', async () => {
@@ -93,9 +98,7 @@ test('sets up once', async () => {
 /* ---------- sign-in ---------- */
 
 test('keeps strangers out', async () => {
-  const page = await call('GET', '/inbox');
-  assert.equal(page.status, 307);
-  assert.match(page.headers.get('location'), /\/login$/);
+  await leadsTo('/inbox', '/login');
   for (const path of ['/api/actions', '/api/approvals', '/api/review-queue', '/api/settings/v3', '/api/navigation/household', '/api/companion/sessions']) {
     assert.equal((await call('GET', path)).status, 401, path);
   }
@@ -137,6 +140,16 @@ test('rejects a changed session', async () => {
   for (const token of [`${head}.${forged}.${sign}`, `${Buffer.from('{"alg":"none"}').toString('base64url')}.${forged}.`]) {
     assert.equal((await call('GET', '/api/actions', undefined, { as: `jwt=${token}` })).status, 401);
   }
+});
+
+test('refuses signed-in changes from elsewhere', async () => {
+  for (const headers of [{ origin: 'https://elsewhere.example' }, { origin: 'null' }]) {
+    assert.equal((await call('POST', '/api/scan/now', {}, { headers })).status, 403);
+    // The current version answers 400 when the origin is not an address at all.
+    assert.ok([400, 403].includes((await call('POST', '/api/actions', { title: 'Never saved', paperlessDocumentId: docs.apply }, { headers })).status));
+  }
+  const silent = await fetch(`${BASE}/api/scan/now`, { method: 'POST', headers: { cookie } });
+  assert.equal(silent.status, 403, 'no origin at all');
 });
 
 test('stops guessing after ten tries', async () => {

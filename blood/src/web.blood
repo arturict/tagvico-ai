@@ -178,7 +178,11 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
     let c = tagvico.conf.load()
     let who = session(a)?
     let writes = !(a.method == "GET" || a.method == "HEAD")
-    if writes { a.same_origin()? }
+    if writes {
+        a.same_origin()?
+        // A browser always says where a change comes from; without that a signed-in change is refused.
+        if a.origin.is_empty() && !a.cookie.is_empty() { fail tagvico.Fault.new(403, "Cross-site request rejected") }
+    }
     let keyed = who.is_none() && has_key(a, c)
     let user: tagvico.crypt.Session = if who is .Some(u) { u.clone() } else {
         if !keyed { fail tagvico.Fault.new(401, "Authentication required") }
@@ -589,7 +593,7 @@ pub fn ask(req: http.Request) -> Option<Ask> {
     .Some(Ask {
         method: match req.method() { .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", _ => "OTHER" }
         path: path.clone(), seg, query: query.clone(), body: body.clone()
-        host: header(req, "host"), origin: header(req, "origin")
+        host: header(req, "host"), origin: req.header("origin") ?? header(req, "referer")
         cookie: http.Cookie.get(header(req, "cookie"), "jwt") ?? ""
         bearer: if auth.starts_with("Bearer ") { auth[7..].clone() } else { "" }
         api_key: header(req, "x-api-key")

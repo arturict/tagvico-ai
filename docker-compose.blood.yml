@@ -1,0 +1,11 @@
+# Runs the Blood version (pre-alpha) in place of the current one: same service, data, port and
+# settings. Add it next to your own Compose file; scripts/switch-version.sh does that for you.
+# See blood/README.md.
+services:
+  tagvico-ai:
+    image: tagvico-ai:local-blood
+    build:
+      # A checkout of this repository, or its Git address.
+      context: ${TAGVICO_SOURCE:-.}
+      dockerfile: blood/Dockerfile
+    pull_policy: never
