@@ -62,13 +62,18 @@ normal case, where you change between the versions with one folder. Releases up 
 know the lock. The Blood version notices them when it starts, because they keep the database open;
 if you start such a release later on the same folder, nothing stops it.
 
+**One data folder belongs to one Paperless.** What Tagvico stores names documents by number, and the
+same number is another document in another archive. If you change the Paperless address, the Blood
+version stops all work with documents until the old address is back. Taking over a new address needs
+the current version from pull request #85 or later, which asks whether it is the same archive.
+
 **Paperless** can be shared by installations with different folders. Here the rules are:
 
 - The current version does nothing about this. It never creates, renames or deletes anything in
   Paperless for it, and it starts as it always did.
 - **The Blood version cannot see a current version with another folder.** Nobody can from the
-  outside. That is why it asks you once, and only reads until you confirm. It asks again when the
-  Paperless address changes or the folder is copied. If your answer is wrong, or you start another
+  outside. That is why it asks you once, and only reads until you confirm. It asks again when
+  the folder is copied. If your answer is wrong, or you start another
   Tagvico later, both will write.
 - Blood versions can see each other. Before it writes, each one creates an empty tag in Paperless,
   `tagvico-blood-lease <32 characters> <time>`, waits 75 seconds, and writes only if no other such

@@ -14,8 +14,8 @@ pages.
 | Settings: tag groups, custom fields, system prompt | respected and accepted by the API, no form in the page | partly |
 | Scan now, review queue, apply, reject | works | both |
 | Scheduled scans | works, schedule in UTC | Blood unit test only |
-| Automatic mode (apply without review) | works | both |
-| Lost answers, incomplete lists, unreadable model answers, a change to Review first or to another Paperless during the analysis, unclear amounts and dates, sign-ins at the same time | handled as described below | Blood; the same checks wait for #85 in the current version |
+| Automatic mode; what the model is not sure of waits for review | works | both for sure values; Blood for the rest |
+| Lost answers, incomplete lists, unreadable model answers, a change to Review first or to another Paperless during the analysis, unclear amounts and dates, edits by a person at the same moment, sign-ins at the same time | handled as described below | Blood; the same checks wait for #85 in the current version |
 | History, details, undo, rescan, failed and ignored documents | works | both |
 | Actions with steps, assignment, sync with Paperless fields | works | both |
 | Household profiles, roles, own Paperless tokens | works | both |
@@ -24,6 +24,7 @@ pages.
 | OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services |
 | Health, thumbnails, scripts with `x-api-key` | works | both (key: Blood by hand) |
 | One version at a time per data folder | works | both, in both directions |
+| One Paperless per data folder: with another address everything stops | works; only the current version (#85) can take over a new address | Blood |
 | One Blood version at a time per Paperless; reads only until confirmed | works; a current version with another folder cannot be seen | two Blood versions on one Paperless |
 | Changing between versions with the same data | works | node to Blood to node, and the script on real containers with failures |
 | Anthropic, Azure, ChatGPT, Codex, Copilot, TypeSafe | missing | |
@@ -40,24 +41,37 @@ pages.
 Rules that the pull request for the current version, #85, also brings. The same checks run against
 both; until #85 is merged they do not count for the current version.
 
+- One data folder belongs to one Paperless, written down in the table `paperless_identity` of
+  `documents.db`. With another address in Settings nothing is read from Paperless, sent to a model
+  or changed; the API answers 409. If the entry cannot be read, it answers 503.
 - A change is sent to Paperless once. Without a clear answer the document is read again: the change
-  is there, or the document is marked as failed and a person looks at it.
-- The connection, the write mode and the ignore list are read again after the model has answered.
+  is there, or the suggestion waits for a person.
+- The address, the write mode and the ignore tags are read again after the model has answered.
+- Names are looked up and created first. Then the document is read again, and the change goes out at
+  once. What a person changed since the analysis stays; tags and fields are added to what is there.
+- In automatic mode, fields the model is not sure of wait in the inbox. No confidence, an empty one
+  and zero mean the same, also for the date. If nothing is sure, the document counts as waiting,
+  not as filed.
+- Values that can be read in two ways are shown to a person as text and never stored: `1.234`,
+  ranges, two currencies, `125 kWh`, `03/04/2026`, a month without a day.
+- If the provider refuses the key or the model, the scan stops with a message and the document stays
+  open. If it is away for three documents in a row, the scan stops too.
+- Documents with an ignore tag never go to a model, neither from a scan nor from the chat, and no
+  suggestion or approval changes them.
 - Error messages say what went wrong in Tagvico's own words, never the text of the provider.
 - A list that Paperless returned only in part stops the scan.
-- Only fields with a confidence between the threshold and 1 are written in automatic mode.
-- Amounts and dates are stored only when the whole text is one amount or one date.
 - `RESTRICT_TO_…` settings hold for every value except empty, `no`, `false`, `0` and `off`. An old
   `DRY_RUN` means automatic mode only with `false`, `0`, `no` or `off`.
 
-Where the Blood version still behaves differently:
+Where the Blood version still behaves differently from #85:
 
-- Suggestions, approvals, actions and undo from before belong to the Paperless they were made with.
-  After a change to a different archive they answer 409.
-- Ignore tags also hold for documents a person asked to analyse again.
-- Dates with a month name or with slashes are not stored; `31.12.2026` and `2026-12-31` are.
-- API requests without a sign-in always get 401 as JSON, never a redirect to the sign-in page.
-- `/api/scan/now` always waits until the scan is finished.
+- It cannot answer whether a new address is the same Paperless; `POST /api/paperless-connection`
+  answers 501. Set the old address again, or answer in the current version.
+- After an uncertain change the suggestion always waits for a person, also when Paperless shows
+  that nothing arrived.
+- `/api/scan/now` always waits until the scan is finished; there is no `wait=false`, and
+  `/api/processing-status` has no `scan`. Settings have no `ai.modelNotice`.
+- The history filters are not sorted.
 - At most eight passwords are checked at the same time; further sign-ins get 429.
 - While writing to Paperless is paused, a scan answers 503 and nothing is analysed, so nothing is
   paid for.
