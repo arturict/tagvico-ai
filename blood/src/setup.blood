@@ -8,7 +8,7 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     let db = tagvico.db.open(path, true)?
     defer db.close()
     let version = db.count("PRAGMA user_version")?
-    if version == tagvico.db.SCHEMA_VERSION { return }
+    if version == tagvico.db.SCHEMA_VERSION { late_column(db)?; return }
     let tables = db.count("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")?
     if there && (tables > 0 || version > 0) {
         fail tagvico.Fault.new(409, "This database has version $version, and the Blood version only works with version ${tagvico.db.SCHEMA_VERSION}. Nothing was changed. Start the current Tagvico version once so it can upgrade the database, then switch again.")
@@ -19,6 +19,14 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     db.script(tagvico.db.SCHEMA_SQL)?
     db.script("PRAGMA user_version = ${tagvico.db.SCHEMA_VERSION}")?
     db.script("COMMIT")?
+    late_column(db)?
+}
+
+/// The current version adds this column when it first writes history, not with its schema version.
+fn late_column(db: tagvico.db.Conn) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    if db.count("SELECT COUNT(*) FROM pragma_table_info('history_documents') WHERE name = 'diff'")? == 0 {
+        db.script("ALTER TABLE history_documents ADD COLUMN diff TEXT")?
+    }
 }
 
 fn loopback(raw: str) -> bool { raw == "127.0.0.1" || raw == "::1" || raw == "::ffff:127.0.0.1" }

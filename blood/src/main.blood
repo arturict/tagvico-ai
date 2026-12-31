@@ -16,9 +16,12 @@ const WORKERS: u64 = 16
 layer Exchange.Site: http.Exchange needs { tagvico.conf.Boot, tagvico.state.State, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/health", HEALTH, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Get, "/", SITE, http.BodyPlan.Worker {})?
+        // Every registration needs its own number.
+        let id = SITE
+        b.add_with_plan(http.Method.Get, "/", id, http.BodyPlan.Worker {})?
         for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
-            b.add_with_plan(m, "/*rest", SITE, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+            id += 1
+            b.add_with_plan(m, "/*rest", id, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
         }
     }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -94,10 +97,10 @@ fn pick(vars: Vec<(str, str)>, name: str, fallback: str) -> str {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots } {
     let vars = tagvico.conf.process_env()
-    let port = (try std.text.parse_i64(pick(vars, "PORT", "3000"))).ok() ?? 0
+    let port = (try std.text.parse_i64(pick(vars, "TAGVICO_AI_PORT", pick(vars, "PORT", "3000")))).ok() ?? 0
     log("Tagvico $VERSION. This is the Blood version: a pre-alpha for testing, not for your only copy of anything.")
     log("Go back any time: set TAGVICO_ENGINE=node and start again.")
-    if port < 1 || port > 65535 { log("PORT must be 1 to 65535"); return 2 }
+    if port < 1 || port > 65535 { log("TAGVICO_AI_PORT or PORT must be 1 to 65535"); return 2 }
     let data = pick(vars, "TAGVICO_DATA_DIR", "data")
     let web = pick(vars, "TAGVICO_WEB_DIR", "web")
     provide { http.DnsLookup, std.tasks.PoolTasks, tagvico.db.Sqlite, tagvico.crypt.Bcrypt } {
