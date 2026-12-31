@@ -12,14 +12,17 @@ the database schema are unchanged.
 Measured with `scripts/benchmark-runtime.mjs` (in-memory Paperless and AI
 endpoint, 5,000 documents), against the previous version on the same machine:
 
-- **Scans file about three times as many documents per minute**, with half the
-  requests to Paperless for each document.
-- **About half the memory when idle** (roughly 270 MB down to 145 MB). The
-  OpenAI, Copilot, Codex and Discord libraries load when they are used.
+- **Scans need half the requests to Paperless for each document**, and
+  Tagvico's own part of a scan is about three times as fast. With a real model
+  most of the time is still the wait for its answer.
+- **About half the memory when idle** (245 MB down to 133 MB) and a start that
+  is about a quarter faster. The OpenAI, Copilot, Codex and Discord libraries
+  load when they are used.
 - **History opens at once.** The page data took about 330 ms because every
-  request read all tags from Paperless; it now takes under 15 ms.
-- The Docker image no longer carries build tools, source maps, type
-  definitions and unused parts of the Codex and Copilot programs.
+  request read all tags from Paperless; it now takes about 3 ms.
+- The Docker image is 523 MB to download instead of 680 MB. It no longer
+  carries build tools, source maps, type definitions and unused parts of the
+  Codex and Copilot programs.
 
 ### Models
 
