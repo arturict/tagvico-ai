@@ -1330,7 +1330,7 @@ const documentModel = {
           strftime('%H', processed_at, 'localtime') as hour,
           COUNT(*) as count
         FROM processed_documents 
-        WHERE date(processed_at, 'localtime') = date('now', 'localtime')
+        WHERE processed_at >= datetime('now', 'localtime', 'start of day', 'utc')
         GROUP BY hour
         ORDER BY hour
       `).all();
@@ -1411,7 +1411,7 @@ async getCurrentProcessingStatus() {
       const processedToday = db.prepare(`
           SELECT COUNT(*) as count 
           FROM processed_documents 
-          WHERE date(processed_at) = date('now', 'localtime')`
+          WHERE processed_at >= datetime('now', 'localtime', 'start of day', 'utc')`
       ).get();
 
       return {

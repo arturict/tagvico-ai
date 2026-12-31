@@ -60,3 +60,23 @@ test('the dashboard averages come from all requests', async () => {
   const dashboard = await get('/api/dashboard');
   assert.match(JSON.stringify(dashboard.summary), /342/);
 });
+
+test('"processed today" starts at local midnight', async () => {
+  const zone = process.env.TZ;
+  // A time zone in which it is now between one and two in the morning.
+  process.env.TZ = `TST${new Date().getUTCHours() - 1}`;
+  try {
+    const db = new (require('better-sqlite3'))(require('node:path').join(runtime.dataDirectory, 'documents.db'));
+    const add = db.prepare("INSERT INTO processed_documents (document_id, title, processed_at) VALUES (?, 'x', datetime('now', ?))");
+    add.run(9001, '-30 minutes');
+    add.run(9002, '-3 hours');
+    db.close();
+    const status = await get('/api/processing-status');
+    assert.equal(status.processedToday, 1);
+    const hours = await runtime.documents.getProcessingTimeStats();
+    assert.deepEqual(hours.map((row) => row.count), [1]);
+    assert.match(hours[0].hour, /^0[01]$/);
+  } finally {
+    if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+  }
+});

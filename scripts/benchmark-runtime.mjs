@@ -238,6 +238,7 @@ try {
   await sleep(3000);
   result.scanAutomatic = await scan('SELECT COUNT(*) AS n FROM processed_documents WHERE document_id <= ?');
   const busy = memory();
+  result.memoryAfterScan = Object.fromEntries(Object.entries(busy).map(([name, value]) => [name, round(value)]));
   result.memoryAfterScanMb = round(Object.values(busy).reduce((sum, value) => sum + value, 0));
   await stop();
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
