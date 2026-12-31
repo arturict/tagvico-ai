@@ -1,0 +1,19 @@
+/// The one failure type handlers use: an HTTP status and a message a person can read.
+namespace tagvico
+
+@derive(Show)
+pub struct Fault {
+    pub status: u16
+    pub message: str
+}
+
+pub fn Fault.new(status: u16, message: str) -> Fault { Fault { status, message: message.clone() } }
+pub fn Fault.bad(message: str) -> Fault { Fault.new(400, message) }
+pub fn Fault.missing(message: str) -> Fault { Fault.new(404, message) }
+
+/// A part of Tagvico this version does not have. Never pretend it worked.
+pub fn Fault.not_ported(what: str) -> Fault {
+    Fault.new(501, "$what is not available in the Blood version yet. Switch back to the current version to use it.")
+}
+
+pub fn Fault.of_db(e: tagvico.db.DbError) -> Fault { Fault.new(500, "Database error: ${e.message}") }

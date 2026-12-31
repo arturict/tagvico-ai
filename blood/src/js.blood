@@ -1,0 +1,146 @@
+/// Small helpers over `std.json.Value`: rows, request bodies and replies all travel as JSON
+/// values, so handlers read and build them with these instead of one struct per shape.
+namespace tagvico.js
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn num(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn yes(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for x in xs { items.push(x.clone()) }
+    .List { items }
+}
+pub fn strings(xs: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in xs { out.push(text(x)) }
+    list(out)
+}
+pub fn numbers(xs: Vec<i64>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in xs { out.push(num(x)) }
+    list(out)
+}
+
+/// An object from its members, in order.
+pub fn obj(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in members { o.push(k, v) }
+    o.finish()
+}
+
+pub fn parse(s: str) -> Option<std.json.Value> {
+    if (try std.json.Value.parse(s)) is .Ok(v) { .Some(v.clone()) } else { .None }
+}
+
+/// The member `key`, or `null` when it is absent.
+pub fn get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+pub fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+pub fn is_null(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.is_null() } else { true }
+}
+
+/// `v` as text: strings as they are, numbers and booleans spelled out, `null` as `""`.
+pub fn to_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "",
+        .List { .. } | .Object { .. } => v.encode(),
+    }
+}
+
+pub fn s(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { to_text(x) } else { "" }
+}
+
+pub fn opt(v: std.json.Value, key: str) -> Option<str> {
+    if is_null(v, key) { .None } else { .Some(s(v, key)) }
+}
+
+/// The member as a whole number: JSON integers and decimal text; anything else is `0`.
+pub fn n(v: std.json.Value, key: str) -> i64 { opt_n(v, key) ?? 0 }
+
+pub fn opt_n(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    to_int(x)
+}
+
+pub fn to_int(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(i) { return .Some(i) }
+    match v {
+        .Str { value } => (try std.text.parse_i64(value.trim())).ok(),
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+pub fn b(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    match x {
+        .Bool { value } => value,
+        .Number { value } => !(value.text == "0"),
+        .Str { value } => !value.is_empty(),
+        .Null => false,
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+/// The elements of a list; empty for anything else.
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => { for i in 0..items.len() { out.push(items.get(i).clone()) } },
+        _ => {},
+    }
+    out
+}
+
+pub fn arr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if v.get_view(key) is .Some(x) { items(x) } else { [] }
+}
+
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => { for i in 0..keys.len() { out.push(keys.get(i).clone()) } },
+        _ => {},
+    }
+    out
+}
+
+/// A copy of `v` with `key` set, replacing an earlier value in place.
+pub fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let seen = false
+    for k in keys(v) {
+        if k == key { o.push(k, value); seen = true } else { o.push(k, get(v, k)) }
+    }
+    if !seen { o.push(key, value) }
+    o.finish()
+}
+
+pub fn ints(xs: Vec<std.json.Value>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in xs { if to_int(x) is .Some(i) { out.push(i) } }
+    out
+}
+
+pub fn texts(xs: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs { out.push(to_text(x)) }
+    out
+}
+
+test "reads loose shapes the way the current version does" {
+    let v = parse(r#"{"a":"7","b":true,"c":null,"d":[1,"2"],"e":1.5}"#) ?? .Null
+    assert n(v, "a") == 7
+    assert b(v, "b") && !b(v, "c") && !b(v, "zz")
+    assert opt(v, "c").is_none()
+    assert ints(arr(v, "d")).len() == 2
+    assert with(v, "a", num(8)).encode() == r#"{"a":8,"b":true,"c":null,"d":[1,"2"],"e":1.5}"#
+}

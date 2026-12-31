@@ -1,0 +1,251 @@
+/// Storage: the same `documents.db` the current version uses, through the system `libsqlite3`.
+///
+/// Blood has its own SQLite engine (`bsqlite`), but it is days old and this file holds a
+/// household's data, so Tagvico talks to the C library every other SQLite user relies on.
+/// Pointers cross the boundary as `u64`; text is copied out with `memcpy` before the statement
+/// moves on, so no Blood value ever aliases memory owned by SQLite.
+namespace tagvico.db
+
+pub shareable extern service Sqlite {
+    priv fn open_v2(@ptr name: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2"
+    priv fn errmsg(db: u64) -> u64 = "sqlite3_errmsg"
+    priv fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode"
+    priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    priv fn exec_all(db: u64, @ptr sql: [u8], cb: u64, arg: u64, err: u64) -> i32 = "sqlite3_exec"
+    priv fn prepare_v2(db: u64, @ptr sql: [u8], n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    priv fn bind_int64(stmt: u64, at: i32, v: i64) -> i32 = "sqlite3_bind_int64"
+    priv fn bind_double(stmt: u64, at: i32, v: f64) -> i32 = "sqlite3_bind_double"
+    priv fn bind_null(stmt: u64, at: i32) -> i32 = "sqlite3_bind_null"
+    priv fn bind_text(stmt: u64, at: i32, @ptr text: [u8], n: i32, destructor: i64) -> i32 = "sqlite3_bind_text"
+    priv fn step(stmt: u64) -> i32 = "sqlite3_step"
+    priv fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    priv fn column_name(stmt: u64, at: i32) -> u64 = "sqlite3_column_name"
+    priv fn column_type(stmt: u64, at: i32) -> i32 = "sqlite3_column_type"
+    priv fn column_int64(stmt: u64, at: i32) -> i64 = "sqlite3_column_int64"
+    priv fn column_double(stmt: u64, at: i32) -> f64 = "sqlite3_column_double"
+    priv fn column_text(stmt: u64, at: i32) -> u64 = "sqlite3_column_text"
+    priv fn column_bytes(stmt: u64, at: i32) -> i32 = "sqlite3_column_bytes"
+    priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    priv fn changes(db: u64) -> i32 = "sqlite3_changes"
+    priv fn last_insert_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    priv fn strlen(p: u64) -> u64 = "strlen"
+    priv fn copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const OPEN_READWRITE: i32 = 2
+const OPEN_CREATE: i32 = 4
+const OPEN_FULLMUTEX: i32 = 65536
+/// `SQLITE_TRANSIENT`: SQLite copies bound text before `bind_text` returns.
+const TRANSIENT: i64 = -1
+
+/// The schema version of `documents.db` this program reads and writes. The current version owns
+/// migrations: any other number is refused rather than converted.
+pub const SCHEMA_VERSION: i64 = 7
+
+@derive(Show)
+pub struct DbError {
+    pub code: i32
+    pub message: str
+}
+
+/// `true` when a statement broke a `UNIQUE` or primary key rule.
+pub fn DbError.is_unique(e: DbError) -> bool { e.code == 2067 || e.code == 1555 }
+
+/// One bound parameter.
+pub enum P {
+    Null
+    I(i64)
+    F(f64)
+    T(str)
+}
+
+pub fn text_or_null(v: Option<str>) -> P {
+    if v is .Some(s) { P.T(s.clone()) } else { P.Null }
+}
+
+pub fn int_or_null(v: Option<i64>) -> P {
+    if v is .Some(n) { P.I(n) } else { P.Null }
+}
+
+/// One open connection. A request opens its own and closes it when it ends, so a transaction
+/// never shares a connection with another thread.
+@derive(Copy)
+pub struct Conn { priv raw: u64 }
+
+priv fn c_text(ptr: u64, len: u64) -> str needs { Sqlite } {
+    if ptr == 0 || len == 0 { return "" }
+    let out: Vec<u8> = Vec.filled<u8>(len, 0)
+    let _ = Sqlite.copy(mut out, ptr, len)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn c_string(ptr: u64) -> str needs { Sqlite } {
+    if ptr == 0 { "" } else { c_text(ptr, Sqlite.strlen(ptr)) }
+}
+
+priv fn with_nul(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    b
+}
+
+priv fn Conn.error(db: Conn) -> DbError needs { Sqlite } {
+    DbError { code: Sqlite.extended_errcode(db.raw), message: c_string(Sqlite.errmsg(db.raw)) }
+}
+
+/// Opens `path`. `create` makes the file when it is missing.
+pub fn open(path: str, create: bool = false) -> Conn needs { Sqlite } fails { DbError } {
+    let raw: u64 = 0
+    let name = with_nul(path)
+    let flags = OPEN_READWRITE | OPEN_FULLMUTEX | (if create { OPEN_CREATE } else { 0 })
+    let rc = Sqlite.open_v2(name.view_of(), mut raw, flags, 0)
+    let db = Conn { raw }
+    if rc != 0 {
+        let e = if raw == 0 { DbError { code: rc, message: "out of memory" } } else { db.error() }
+        if raw != 0 { let _ = Sqlite.close_v2(raw) }
+        fail e
+    }
+    let _ = Sqlite.busy_timeout(raw, 5000)
+    // Foreign keys are per connection in SQLite; the current version turns them on too.
+    db.script("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;") catch {
+        e => {
+            let _ = Sqlite.close_v2(raw)
+            fail e
+        }
+    }
+    db
+}
+
+pub fn Conn.close(db: Conn) needs { Sqlite } { let _ = Sqlite.close_v2(db.raw) }
+
+/// Runs several statements without parameters or rows.
+pub fn Conn.script(db: Conn, sql: str) needs { Sqlite } fails { DbError } {
+    let text = with_nul(sql)
+    if Sqlite.exec_all(db.raw, text.view_of(), 0, 0, 0) != 0 { fail db.error() }
+}
+
+priv fn Conn.prepare(db: Conn, sql: str, params: Vec<P>) -> u64 needs { Sqlite } fails { DbError } {
+    let stmt: u64 = 0
+    let text = with_nul(sql)
+    if Sqlite.prepare_v2(db.raw, text.view_of(), -1, mut stmt, 0) != 0 { fail db.error() }
+    let at: i32 = 1
+    for p in params {
+        let rc: i32 = match p {
+            .Null => Sqlite.bind_null(stmt, at),
+            .I(n) => Sqlite.bind_int64(stmt, at, n),
+            .F(x) => Sqlite.bind_double(stmt, at, x),
+            .T(s) => {
+                // An empty slice may carry a null pointer, which SQLite would store as NULL.
+                let bytes = with_nul(s)
+                Sqlite.bind_text(stmt, at, bytes.view_of(), s.len().to_i32(), TRANSIENT)
+            },
+        }
+        if rc != 0 {
+            let e = db.error()
+            let _ = Sqlite.finalize(stmt)
+            fail e
+        }
+        at += 1
+    }
+    stmt
+}
+
+priv fn read_column(stmt: u64, at: i32) -> std.json.Value needs { Sqlite } {
+    let kind = Sqlite.column_type(stmt, at)
+    if kind == 1 { return std.json.Value.from_i64(Sqlite.column_int64(stmt, at)) }
+    if kind == 2 { return std.json.Value.from_f64(Sqlite.column_double(stmt, at)) }
+    if kind == 5 { return .Null }
+    let ptr = Sqlite.column_text(stmt, at)
+    .Str { value: c_text(ptr, Sqlite.column_bytes(stmt, at).to_u64()) }
+}
+
+/// Every row of `sql`, each as a JSON object keyed by column name.
+pub fn Conn.rows(db: Conn, sql: str, params: Vec<P> = []) -> Vec<std.json.Value> needs { Sqlite } fails { DbError } {
+    let stmt = db.prepare(sql, params)?
+    let count = Sqlite.column_count(stmt)
+    let names: Vec<str> = []
+    let i: i32 = 0
+    while i < count {
+        names.push(c_string(Sqlite.column_name(stmt, i)))
+        i += 1
+    }
+    let out: Vec<std.json.Value> = []
+    while true {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            let row = std.json.object()
+            for c in 0..names.len() { row.push(names[c], read_column(stmt, c.to_i32())) }
+            out.push(row.finish())
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let e = db.error()
+            let _ = Sqlite.finalize(stmt)
+            fail e
+        }
+    }
+    let _ = Sqlite.finalize(stmt)
+    out
+}
+
+/// The first row, or `.None`.
+pub fn Conn.row(db: Conn, sql: str, params: Vec<P> = []) -> Option<std.json.Value> needs { Sqlite } fails { DbError } {
+    let all = db.rows(sql, params)?
+    all.get_cloned(0)
+}
+
+/// The first column of the first row as a number, or `0`.
+pub fn Conn.count(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite } fails { DbError } {
+    let stmt = db.prepare(sql, params)?
+    let rc = Sqlite.step(stmt)
+    let n: i64 = if rc == SQLITE_ROW { Sqlite.column_int64(stmt, 0) } else { 0 }
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
+        let e = db.error()
+        let _ = Sqlite.finalize(stmt)
+        fail e
+    }
+    let _ = Sqlite.finalize(stmt)
+    n
+}
+
+/// Runs one writing statement and answers how many rows it changed.
+pub fn Conn.run(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite } fails { DbError } {
+    let stmt = db.prepare(sql, params)?
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
+        let e = db.error()
+        let _ = Sqlite.finalize(stmt)
+        fail e
+    }
+    let _ = Sqlite.finalize(stmt)
+    Sqlite.changes(db.raw).to_i64()
+}
+
+pub fn Conn.last_id(db: Conn) -> i64 needs { Sqlite } { Sqlite.last_insert_rowid(db.raw) }
+
+/// Undoes an open transaction; used from `errdefer`, so it swallows its own failure.
+pub fn Conn.rollback(db: Conn) needs { Sqlite } { let _ = try db.script("ROLLBACK") }
+
+test "rows, parameters and transactions round-trip" {
+    provide { Sqlite } {
+        let db = open(":memory:", true)?
+        defer db.close()
+        db.script("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL); CREATE UNIQUE INDEX u ON t(name) WHERE score > 1;")?
+        assert db.run("INSERT INTO t (name, score) VALUES (?, ?)", [P.T("Müller 🧾"), P.F(1.5)])? == 1
+        assert db.run("INSERT INTO t (name, score) VALUES (?, ?)", [P.T(""), P.Null])? == 1
+        assert db.last_id() == 2
+        let rows = db.rows("SELECT * FROM t ORDER BY id")?
+        assert std.json.encode(rows) == r#"[{"id":1,"name":"Müller 🧾","score":1.5},{"id":2,"name":"","score":null}]"#
+        let dup = try db.run("INSERT INTO t (name, score) VALUES (?, 2)", [P.T("Müller 🧾")])
+        assert dup.is_err()
+        if dup is .Err(e) { assert e.is_unique() }
+        db.script("BEGIN IMMEDIATE")?
+        let _ = db.run("DELETE FROM t")?
+        db.rollback()
+        assert db.count("SELECT COUNT(*) FROM t")? == 2
+    }
+}

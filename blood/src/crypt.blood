@@ -1,0 +1,211 @@
+/// Passwords, sessions, MFA codes and stored secrets, byte-compatible with the current version.
+///
+/// bcrypt comes from the system `libcrypt` (libxcrypt); Blood has no bcrypt yet. HMAC, HKDF and
+/// AES-GCM come from Blood's standard library, which its authors describe as unaudited.
+namespace tagvico.crypt
+
+pub shareable extern service Bcrypt {
+    priv fn crypt_r(@ptr key: [u8], @ptr setting: [u8], @ptr mut data: [u8]) -> u64 = "crypt_r"
+}
+
+/// `sizeof(struct crypt_data)` in libxcrypt.
+const CRYPT_DATA: u64 = 32768
+const SALT_ALPHABET: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Checked when the account does not exist, so a wrong name takes as long as a wrong password.
+const DUMMY_HASH: str = "$$2b$$10$$abcdefghijklmnopqrstuuK5bG3BkWq2T0V8r1qzXn6mYcJd4eLhS"
+
+priv fn nul(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    b
+}
+
+/// The bcrypt hash of `password` under `setting` (an earlier hash or a fresh salt), or `.None`.
+priv fn bcrypt(password: str, setting: str) -> Option<str> needs { Bcrypt } {
+    // C stops at a NUL, so a password containing one would match its own prefix.
+    if password.contains("\0") { return .None }
+    let state: Vec<u8> = Vec.filled<u8>(CRYPT_DATA, 0)
+    let key = nul(password)
+    let salt = nul(setting)
+    if Bcrypt.crypt_r(key.view_of(), salt.view_of(), mut state) == 0 { return .None }
+    // The answer is `state`'s first member. Read it from our own buffer: the pointer C returned
+    // points into `state`, which Blood is free to release after its last use.
+    let end: u64 = 0
+    while end < 384 && state[end] != 0 { end += 1 }
+    let text = std.text.from_utf8_lossy(state.view_of()[0..end])
+    if text.starts_with("*") { .None } else { .Some(text) }
+}
+
+pub fn verify_password(password: str, stored: Option<str>) -> bool needs { Bcrypt } {
+    let known: str = stored ?? DUMMY_HASH
+    if !known.starts_with("$$2") { return false }
+    let got = bcrypt(password, known) ?? return false
+    stored.is_some() && std.crypto.ct_eq(got, known)
+}
+
+/// A `$2b$` hash with cost 10, the format and cost the current version writes.
+pub fn hash_password(password: str) -> str needs { Bcrypt, std.sys.Random } fails { tagvico.Fault } {
+    let raw = random(16)?
+    let setting = "$$2b$$10$$"
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for byte in raw {
+        acc = ((acc << 8) | byte.to_u64()) & 0xffffff
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            let at = (acc >> bits) & 63
+            setting.push(SALT_ALPHABET[at..at + 1])
+        }
+    }
+    let last = (acc << (6 - bits)) & 63
+    setting.push(SALT_ALPHABET[last..last + 1])
+    bcrypt(password, setting) ?? fail tagvico.Fault.new(500, "Could not hash the password")
+}
+
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { tagvico.Fault } {
+    std.sys.Random.bytes(n) catch { _ => fail tagvico.Fault.new(500, "The system gave no random bytes") }
+}
+
+/// A random version 4 UUID, the id format of cases, sessions and approvals.
+pub fn uuid() -> str needs { std.sys.Random } fails { tagvico.Fault } {
+    let b = random(16)?
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+priv fn unb64(s: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(s, .UrlNoPad)).ok() }
+
+/// Signs the 24-hour session cookie the current version also accepts.
+pub fn sign_session(secret: str, id: i64, username: str, now: i64) -> str {
+    let head = b64(r#"{"alg":"HS256","typ":"JWT"}"#)
+    let claims = tagvico.js.obj([("id", tagvico.js.num(id)), ("username", tagvico.js.text(username)), ("iat", tagvico.js.num(now)), ("exp", tagvico.js.num(now + 86400))])
+    let body = b64(claims.encode())
+    let signed = "$head.$body"
+    let tag = std.crypto.hmac_sha256(secret, signed)
+    "$signed.${b64(tag)}"
+}
+
+pub struct Session { pub id: i64, pub username: str }
+
+/// The user a session cookie names, or `.None` when it is forged, expired or malformed.
+pub fn verify_session(secret: str, token: str, now: i64) -> Option<Session> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let head_bytes = unb64(parts[0]) ?? return .None
+    let head = tagvico.js.parse(std.text.from_utf8_lossy(head_bytes)) ?? return .None
+    if !(tagvico.js.s(head, "alg") == "HS256") { return .None }
+    let tag = unb64(parts[2]) ?? return .None
+    if !std.crypto.hmac_sha256_verify(secret, "${parts[0]}.${parts[1]}", tag) { return .None }
+    let body_bytes = unb64(parts[1]) ?? return .None
+    let body = tagvico.js.parse(std.text.from_utf8_lossy(body_bytes)) ?? return .None
+    // Every session either version issues has an expiry; one without it is not ours.
+    if tagvico.js.n(body, "exp") <= now { return .None }
+    let id = tagvico.js.n(body, "id")
+    let username = tagvico.js.s(body, "username").trim()
+    if id <= 0 || username.is_empty() { .None } else { .Some(Session { id, username }) }
+}
+
+priv fn totp_at(key: [u8], step: i64) -> str {
+    let msg = std.bytes.Bytes.new()
+    msg.push_u64_be(step.to_u64())
+    let d = std.crypto.hmac_sha1(key, msg.view_of())
+    let o: u64 = (d[19] & 0x0f).to_u64()
+    let code = (((d[o] & 0x7f).to_u64() << 24) | (d[o + 1].to_u64() << 16) | (d[o + 2].to_u64() << 8) | d[o + 3].to_u64()) % 1_000_000
+    let out = ""
+    std.text.push_u64_pad_start(mut out, code, 6, std.text.Char(48))
+    out
+}
+
+/// Whether `code` is the six-digit MFA code for `secret` now, one step earlier or one step later.
+pub fn verify_totp(secret: str, code: str, now: i64) -> bool {
+    if code.len() != 6 { return false }
+    for i in 0..6u64 { if !std.text.is_ascii_digit(code.byte(i)) { return false } }
+    let clean = std.text.ascii_upper_str(std.text.trim_matches(secret, "="))
+    let key = (try std.enc.base32_decode_vec(clean, .StandardNoPad)).ok() ?? return false
+    if key.is_empty() { return false }
+    let step = now / 30
+    let ok = false
+    for d in [-1i64, 0i64, 1i64] { if std.crypto.ct_eq(totp_at(key, step + d), code) { ok = true } }
+    ok
+}
+
+priv fn box_key(secret: str) -> Vec<u8> fails { tagvico.Fault } {
+    let prk = std.crypto.hkdf_sha256_extract("tagvico-secret-box", secret)
+    std.crypto.hkdf_sha256_expand(prk, "paperless-member-token", 32) catch { _ => fail tagvico.Fault.new(500, "Key derivation failed") }
+}
+
+/// Encrypts a stored secret in the current version's `v1.iv.tag.ciphertext` format.
+pub fn seal(secret: str, plain: str) -> str needs { std.sys.Random } fails { tagvico.Fault } {
+    let iv = random(12)?
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(box_key(secret)?, iv, "", plain.trim(), mut out) catch { _ => fail tagvico.Fault.new(500, "Could not encrypt the secret") }
+    let all: [u8] = out.view_of()
+    let cut = all.len() - 16
+    "v1.${b64(iv)}.${b64(all[cut..])}.${b64(all[..cut])}"
+}
+
+pub fn unseal(secret: str, sealed: str) -> str fails { tagvico.Fault } {
+    let broken = tagvico.Fault.new(500, "Unsupported encrypted secret")
+    let parts = sealed.split(".")
+    if parts.len() != 4 || !(parts[0] == "v1") { fail broken }
+    let iv = unb64(parts[1]) ?? fail broken
+    let tag = unb64(parts[2]) ?? fail broken
+    let body = unb64(parts[3]) ?? fail broken
+    let joined = std.bytes.Bytes.from_vec(move body)
+    joined.push_bytes(tag)
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(box_key(secret)?, iv, "", joined.view_of(), mut out) catch { _ => fail broken }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Every constant below was produced by the current version's own libraries.
+const T_SECRET: str = "0123456789abcdef0123456789abcdef"
+
+test "accepts bcryptjs hashes and writes ones of the same kind" {
+    provide { Bcrypt, std.sys.Random.Live } {
+        let node = "$$2b$$10$$tq7Vk8Uk4aTkJ7ei7MGjJuefOArv45IZFHA4TJNwvzvjiSUpYGpjq"
+        assert verify_password("correct horse ü", .Some(node.clone()))
+        assert !verify_password("correct horse", .Some(node.clone()))
+        assert !verify_password("correct horse ü", .None)
+        assert !verify_password("x", .Some("plaintext"))
+        // The dummy must be a hash libcrypt really computes, or unknown names would answer faster.
+        assert bcrypt("x", DUMMY_HASH).is_some()
+        let ours = hash_password("s3cret")?
+        assert ours.starts_with("$$2b$$10$$") && ours.len() == 60
+        assert verify_password("s3cret", .Some(ours.clone()))
+        assert !verify_password("s3cret\0x", .Some(ours.clone()))
+    }
+}
+
+test "sessions from the current version verify, and forged or expired ones do not" {
+    let node = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6NywidXNlcm5hbWUiOiJhcnR1ciIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjo0MDAwMDAwMDAwfQ.GLAXg8H6Cy2_jDuB_Zpo725qq4sq2cxHuL9AwSrmTQI"
+    let who = verify_session(T_SECRET, node, 1_800_000_000)
+    assert who.is_some()
+    if who is .Some(u) { assert u.id == 7 && u.username == "artur" }
+    assert verify_session(T_SECRET, node, 4_000_000_000).is_none()
+    assert verify_session("another-secret-another-secret-00", node, 1_800_000_000).is_none()
+    let unsigned = "${b64(r#"{"alg":"none"}"#)}.${b64(r#"{"id":7,"username":"artur","exp":4000000000}"#)}."
+    assert verify_session(T_SECRET, unsigned, 1_800_000_000).is_none()
+    let ours = sign_session(T_SECRET, 7, "artur", 1_800_000_000)
+    assert verify_session(T_SECRET, ours, 1_800_000_010).is_some()
+}
+
+test "MFA codes and sealed secrets match the current version" {
+    assert verify_totp("JBSWY3DPEHPK3PXP", "324550", 1_700_000_000)
+    assert verify_totp("JBSWY3DPEHPK3PXP", "324550", 1_700_000_030)
+    assert !verify_totp("JBSWY3DPEHPK3PXP", "324550", 1_700_000_090)
+    assert !verify_totp("JBSWY3DPEHPK3PXP", "32455a", 1_700_000_000)
+    assert !verify_totp("", "324550", 1_700_000_000)
+    let node = "v1.vKC3OPpM7Pr76l20.N9vd1Uc8atAk_aeO1yp_BQ.FI5DThXS_e0Zc6nyMI_ZNNE"
+    assert unseal(T_SECRET, node)? == "paperless-token-1"
+    assert (try unseal("another-secret-another-secret-00", node)).is_err()
+    provide { std.sys.Random.Live } {
+        assert unseal(T_SECRET, seal(T_SECRET, "abc")?)? == "abc"
+    }
+}
