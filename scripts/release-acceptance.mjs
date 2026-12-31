@@ -367,7 +367,7 @@ await setFiling(true);
 const refusedScan = await scan();
 assert.equal(refusedScan.stopped, true);
 assert.equal(refusedScan.failed, 1, 'a refused key stops the scan at the first document');
-assert.match(String(refusedScan.error), /Incorrect API key/);
+assert.match(String(refusedScan.error), /refused the sign-in \(HTTP 401\)/);
 const failures = await responseJson(await request('/api/failures', { headers: { cookie } }));
 assert.equal(failures.body.total, 0, 'the document is not to blame for a refused key');
 await setFiling(false);
@@ -428,6 +428,13 @@ const named = await paperless(`/documents/${announcedId}/`);
 assert.equal(named.title, 'Named by a person');
 assert.deepEqual(named.tags, [inboxTag.id]);
 assert.equal(named.owner, (await paperless(`/documents/${invoiceId}/`)).owner);
+const titleOnly = await responseJson(await request('/api/manual/update-document', {
+  method: 'POST', headers: authenticatedHeaders, body: JSON.stringify({ documentId: announcedId, title: 'Only the title' })
+}));
+assert.equal(titleOnly.response.status, 200, JSON.stringify(titleOnly.body));
+const renamed = await paperless(`/documents/${announcedId}/`);
+assert.equal(renamed.title, 'Only the title');
+assert.deepEqual([renamed.tags, renamed.correspondent], [named.tags, named.correspondent], 'a title-only save keeps the rest');
 
 for (const page of ['/actions', `/actions/${actionId}`, '/companion', '/settings']) {
   const response = await request(page, { headers: { cookie } });
