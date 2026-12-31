@@ -456,7 +456,7 @@ export function markSynced(householdId: string, caseId: string, fingerprint: str
 
 export function listSyncTargets(limit = 250) {
   return db.prepare(`
-    SELECT ac.id AS case_id, ac.household_id, ac.sync_status,
+    SELECT ac.id AS case_id, ac.household_id, ac.sync_status, ac.created_at,
       COALESCE(ac.assignee_member_id, (
         SELECT hm.id FROM household_members hm WHERE hm.household_id=ac.household_id AND hm.active=1
         ORDER BY CASE WHEN hm.paperless_token_encrypted IS NOT NULL THEN 0 ELSE 1 END,
@@ -465,5 +465,5 @@ export function listSyncTargets(limit = 250) {
     FROM action_cases ac
     WHERE ac.status NOT IN ('dismissed')
     ORDER BY COALESCE(ac.last_synced_at, '1970-01-01') ASC LIMIT ?
-  `).all(Math.max(1, Math.min(Number(limit) || 250, 1000))) as Array<{ case_id: string; household_id: string; member_id: string | null; sync_status: string }>;
+  `).all(Math.max(1, Math.min(Number(limit) || 250, 1000))) as Array<{ case_id: string; household_id: string; member_id: string | null; sync_status: string; created_at: string }>;
 }

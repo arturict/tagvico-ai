@@ -426,6 +426,7 @@ async function startServer() {
       console.log(`[SECURITY] Removed ${removedLegacyThumbnails} legacy public thumbnail cache file(s)`);
     }
     await initializeDataDirectory();
+    require('./services/paperlessConnection').noteConnection();
     // Idempotent schema migration for the history.diff JSON column.
     historyService.migrate();
     const recoveredReviews = await documentModel.recoverApplyingReviewSuggestions();

@@ -11,4 +11,10 @@ async function processSuggestions(documentId: number, suggestions: unknown) {
   return { ...processed, unknown: result.unknown };
 }
 
-export = { processSuggestions };
+/** Keeps names outside the controlled vocabulary for a person to decide about. */
+function reportUnknown(documentId: number, suggestions: unknown) {
+  const { policy, unknown } = tagGroups.enforceSuggestions(suggestions);
+  if (policy.enabled && unknown.length) exceptions.enqueue(documentId, unknown);
+}
+
+export = { reportUnknown, processSuggestions };

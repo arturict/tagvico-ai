@@ -66,6 +66,7 @@ export async function saveManualUpdate(input: ManualUpdate) {
   if (!Object.keys(updates).length) throw new ManualUpdateError(400, 'No changes provided');
 
   const document = await paperlessService.updateDocument(documentId, updates, { replace: true, throwOnError: true });
+  if (!document) throw new ManualUpdateError(502, 'Paperless did not confirm the change.');
   await documentModel.addProcessedDocument(documentId, document.title);
   return document;
 }

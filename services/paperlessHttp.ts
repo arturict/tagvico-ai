@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { describeRefusedHost } from './connectionHint';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
+import { assertMaySend, boundToken } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 
 type AxiosClient = ReturnType<typeof axios.create>;
@@ -20,15 +21,33 @@ const DROPPED_CONNECTION = new Set(['ECONNRESET', 'EPIPE', 'EAI_AGAIN']);
 const TEMPORARY_STATUS = new Set([429, 502, 503, 504]);
 
 /**
- * True when the same request may work a moment later. Creating something is
- * repeated only if Paperless said it did not handle the request, so a lost
- * answer can never create a second object.
+ * True when the same request may be sent again. Reading always may. A change
+ * may already have happened when its answer got lost, and sending it again
+ * could undo what somebody did in between. So only creating something that
+ * Paperless certainly refused to handle is repeated here; whoever changes a
+ * document reads it again first (see PaperlessService.writeDocument).
  */
-function isTemporary(error: RequestFailure): boolean {
-  const creates = String(error.config?.method || 'get').toLowerCase() === 'post';
+function mayRepeat(error: RequestFailure): boolean {
+  const method = String(error.config?.method || 'get').toLowerCase();
   const status = error.response?.status;
-  if (status) return creates ? status === 429 || status === 503 : TEMPORARY_STATUS.has(status);
-  return !creates && DROPPED_CONNECTION.has(String(error.code));
+  if (method === 'post') return status === 429;
+  if (method !== 'get') return false;
+  return status ? TEMPORARY_STATUS.has(status) : DROPPED_CONNECTION.has(String(error.code));
+}
+
+/** True when a change may or may not have happened: no answer, or one that says nothing about it. */
+export function outcomeUnknown(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  return !error.response || error.response.status >= 500;
+}
+
+/** The HTTP status Paperless answered with, also when another error wraps it. AI providers are not meant. */
+export function paperlessStatus(error: unknown): number | null {
+  for (let current = error as { fromPaperless?: boolean; response?: { status?: number }; cause?: unknown } | null, depth = 0; current && depth < 6; depth += 1) {
+    if (current.fromPaperless) return current.response?.status || null;
+    current = current.cause as typeof current;
+  }
+  return null;
 }
 
 function waitBefore(attempt: number, error: RequestFailure): number {
@@ -52,19 +71,26 @@ function hideCredentials(error: unknown): void {
   }
 }
 
-export function createPaperlessClient(baseURL: string, token: string, timeout: number): AxiosClient {
+export function createPaperlessClient(baseURL: string, token: string, timeout: number, options: { maxContentLength?: number } = {}): AxiosClient {
   const client = axios.create({
     baseURL,
     timeout,
-    headers: {
-      Authorization: `Token ${token}`,
-      Accept: PAPERLESS_ACCEPT,
-      'Content-Type': 'application/json'
-    }
+    ...options,
+    headers: { Authorization: `Token ${token}`, Accept: PAPERLESS_ACCEPT }
   });
-  client.interceptors.response.use(undefined, async (error: RequestFailure) => {
+  client.interceptors.request.use((request) => {
+    assertMaySend(baseURL, request.method);
+    const memberToken = boundToken();
+    if (memberToken) request.headers.set('Authorization', `Token ${memberToken}`);
+    return request;
+  });
+  client.interceptors.response.use((response) => {
+    // What was read from the old Paperless must not be used or cached for the new one.
+    if (response.config.method === 'get') assertMaySend(baseURL, 'get');
+    return response;
+  }, async (error: RequestFailure) => {
     const attempt = error.config?.paperlessAttempt || 1;
-    if (error.config && attempt < MAX_ATTEMPTS && isTemporary(error)) {
+    if (error.config && attempt < MAX_ATTEMPTS && mayRepeat(error)) {
       await new Promise((resolve) => setTimeout(resolve, waitBefore(attempt, error)));
       error.config.paperlessAttempt = attempt + 1;
       return client.request(error.config as Parameters<AxiosClient['request']>[0]);
@@ -72,6 +98,7 @@ export function createPaperlessClient(baseURL: string, token: string, timeout: n
     const refusedHost = describeRefusedHost(error.response?.status, error.response?.data, baseURL);
     if (refusedHost) error.message = refusedHost;
     hideCredentials(error);
+    if (axios.isAxiosError(error)) Object.defineProperty(error, 'fromPaperless', { value: true });
     throw error;
   });
   return client;

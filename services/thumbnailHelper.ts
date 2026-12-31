@@ -13,9 +13,7 @@ const { createHash, randomUUID } = require('crypto');
 const { resolveDataDirectory } = require('./dataDirectory') as {
   resolveDataDirectory: () => string;
 };
-const config = require('../config/config') as {
-  paperless?: { apiUrl?: string; apiToken?: string };
-};
+const { currentConnection } = require('./paperlessConnection');
 // paperlessService is still JS — treat it as untyped until it is migrated.
  
 const paperlessService = require('./paperlessService') as {
@@ -43,9 +41,10 @@ declare namespace thumbnailHelper {
  * `public/`. Keep the cache in the application data directory instead.
  */
 const THUMBNAIL_CACHE_ROOT = path.join(resolveDataDirectory(), 'thumb-cache');
-function getThumbnailCacheNamespace(paperlessConfig = config.paperless): string {
+function getThumbnailCacheNamespace(paperlessConfig?: { apiUrl?: string; apiToken?: string }): string {
+  const { url, token } = currentConnection();
   return createHash('sha256')
-    .update(`${paperlessConfig?.apiUrl || ''}\0${paperlessConfig?.apiToken || ''}`)
+    .update(`${paperlessConfig?.apiUrl ?? url ?? ''}\0${paperlessConfig?.apiToken ?? token ?? ''}`)
     .digest('hex')
     .slice(0, 32);
 }

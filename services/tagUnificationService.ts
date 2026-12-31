@@ -9,6 +9,7 @@ import {
   tagUnificationDecisionSchema,
   tagUnificationExecuteSchema
 } from '../contracts/tagUnification';
+import { assertMadeHere, assertStillConnected, bindPaperless } from './paperlessConnection';
 import paperlessService from './paperlessService';
 import tagUnificationInference from './tagUnificationInference';
 import tagUnificationStore from './tagUnificationStore';
@@ -18,11 +19,11 @@ type PaperlessDocument = { id: number; tags?: number[]; title?: string };
 type PaperlessTag = { id: number; name: string; document_count?: number };
 
 interface PaperlessDependency {
-  getTags(): Promise<PaperlessTag[]>;
+  getTags(options?: { throwOnError?: boolean }): Promise<PaperlessTag[]>;
   getTag(id: number): Promise<PaperlessTag | null>;
   getDocumentsByTag(id: number): Promise<PaperlessDocument[]>;
   getDocument(id: number): Promise<PaperlessDocument>;
-  patchDocument(id: number, patch: { tags: number[] }): Promise<{ ok: boolean; error?: string }>;
+  patchDocument(id: number, patch: { tags: number[] }, options: { current: PaperlessDocument }): Promise<{ ok: boolean; error?: string; after?: { tags?: number[] } }>;
   deleteUnusedTag(id: number): Promise<PaperlessTag>;
 }
 
@@ -152,9 +153,11 @@ export function createTagUnificationService(dependencies: {
   const inference = dependencies.inference || tagUnificationInference;
   const store = dependencies.store || tagUnificationStore;
 
-  async function analyze(input: unknown) {
+  const analyze = (input: unknown) => bindPaperless({}, () => runAnalysis(input));
+
+  async function runAnalysis(input: unknown) {
     const parsed = tagUnificationAnalyzeSchema.parse(input);
-    const tags = snapshotTags(await paperless.getTags());
+    const tags = snapshotTags(await paperless.getTags({ throwOnError: true }));
     if (tags.length > 2000) {
       throw new Error('This installation has more than 2,000 tags. Tag analysis is capped to prevent an unexpectedly large AI request.');
     }
@@ -175,6 +178,7 @@ export function createTagUnificationService(dependencies: {
       if (result.snapshotHash !== snapshotHash) {
         throw new Error('The AI analysis did not use the current tag snapshot.');
       }
+      assertStillConnected();
       const suggestions = store.completeRun(runId, safeSuggestions(tags, result.output));
       return { runId, suggestions, tagsAnalyzed: tags.length };
     } catch (error) {
@@ -249,7 +253,7 @@ export function createTagUnificationService(dependencies: {
       const nextTags = [...new Set(
         currentTags.filter((tagId) => tagId !== source.id).concat(target.id)
       )];
-      const result = await paperless.patchDocument(document.id, { tags: nextTags });
+      const result = await paperless.patchDocument(document.id, { tags: nextTags }, { current: document });
       if (!result.ok) {
         store.audit({
           suggestionId: suggestion.id,
@@ -263,8 +267,8 @@ export function createTagUnificationService(dependencies: {
         });
         throw new Error(`Document ${document.id} could not be updated: ${result.error || 'Paperless rejected the update.'}`);
       }
-      const verified = await paperless.getDocument(document.id);
-      const verifiedTags = Array.isArray(verified.tags) ? verified.tags.map(Number) : [];
+      // Paperless answers a change with the document as it is now.
+      const verifiedTags = (result.after?.tags || []).map(Number);
       if (verifiedTags.includes(source.id) || !verifiedTags.includes(target.id)) {
         const verificationError = 'Paperless did not persist the exact source-to-target tag replacement.';
         store.audit({
@@ -337,8 +341,12 @@ export function createTagUnificationService(dependencies: {
     return { deleted: true, alreadyDeleted: false };
   }
 
-  async function execute(id: string, input: unknown, actor: string) {
+  const execute = (id: string, input: unknown, actor: string) => bindPaperless({}, () => runPhase(id, input, actor));
+
+  async function runPhase(id: string, input: unknown, actor: string) {
     const { phase } = tagUnificationExecuteSchema.parse(input);
+    const stored = store.get(id);
+    if (stored) assertMadeHere(stored.createdAt, 'This suggestion', 'Analyze the tags again.');
     if (activePhases.has(id)) throw new Error('This unification phase is already running.');
     // Only this process runs phases. One the database still calls running was
     // cut off by a restart, and both phases are safe to run again.

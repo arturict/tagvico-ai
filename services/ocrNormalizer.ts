@@ -118,50 +118,56 @@ function normalizeForLocale(value: unknown, locale?: string): string {
   return base;
 }
 
-/**
- * Parse a Swiss / French / German formatted currency string into a
- * Number. Returns null when the input can't be parsed.
- *
- *   "CHF 1'234.50" -> 1234.5
- *   "EUR 12,34"    -> 12.34
- *   "1.234,56"     -> 1234.56
- *   "12.34"        -> 12.34
- */
-function parseCurrencyAmount(value: unknown): number | null {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value !== 'string') return null;
-  // Strip currency letters and the apostrophe-style thousand separator.
-  const cleaned = value
-    .replace(/[A-Za-z₠-⃏]/g, '')
-    .replace(/[\s']/g, '');
-  if (cleaned === '') return null;
+const CURRENCY = String.raw`(?:[A-Z]{3}|[€£$]|s?fr\.?|euros?|franken|francs?)`;
+const MONEY = new RegExp(`^(?:(${CURRENCY})\\s*)?([-+]?)\\s*(\\d[\\d.,'’\\s]*?)(?:[.,][-–—]{1,2})?\\s*(${CURRENCY})?$`, 'iu');
 
-  // If the cleaned string has both "." and "," the last one is the
-  // decimal mark; the other is the thousand separator.
-  const lastDot = cleaned.lastIndexOf('.');
-  const lastComma = cleaned.lastIndexOf(',');
-  let normalized;
-  if (lastDot !== -1 && lastComma !== -1) {
-    normalized = lastDot > lastComma ? cleaned.replace(/,/g, '') : cleaned.replace(/\./g, '').replace(',', '.');
-  } else {
-    // Only one kind of mark. Money has no third decimal, so "1.234" and
-    // "1,234,567" are thousands and "12,34" is a decimal.
-    normalized = /^[-+]?[1-9]\d{0,2}([.,]\d{3})+$/.test(cleaned)
-      ? cleaned.replace(/[.,]/g, '')
-      : cleaned.replace(',', '.');
-  }
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
+/**
+ * The value of a number written with separators, or null when it can be read
+ * in two ways. A lone separator before three digits is such a case: "1.234" is
+ * a thousand in Zurich and a fuel price in Berlin.
+ */
+function parseNumber(text: string): number | null {
+  if (/^\d+([.,]\d{1,2})?$/.test(text)) return Number(text.replace(',', '.'));
+  // Groups of three, all with the same separator, then at most two decimals
+  // behind another one.
+  const grouped = /^(\d{1,3})((['’\s.,])\d{3}(?:\3\d{3})*)(?:([.,])(\d{1,2}))?$/u.exec(text);
+  if (!grouped) return null;
+  const [, first, groups, separator, mark, decimals = '0'] = grouped;
+  if (mark === separator || first.startsWith('0')) return null;
+  if (!mark && '.,'.includes(separator) && groups.length === 4) return null;
+  return Number(`${first}${groups.replace(/\D/g, '')}.${decimals}`);
 }
 
 /**
+ * Parse one amount of money in the Swiss, German, French or English form.
+ * The whole text has to be that amount: a range, two amounts or anything else
+ * around it gives null, because picking a number out of it would be a guess.
+ *
+ *   "CHF 1'234.50" -> 1234.5     "EUR 12,34" -> 12.34
+ *   "1.234,56"     -> 1234.56    "CHF 50.-"  -> 50
+ */
+function parseCurrencyAmount(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) && Number(value.toFixed(2)) === value ? value : null;
+  if (typeof value !== 'string') return null;
+  const match = MONEY.exec(value.trim());
+  // "USD 10 EUR" names two currencies.
+  if (!match || (match[1] && match[4])) return null;
+  const amount = parseNumber(match[3].trim());
+  return amount === null ? null : match[2] === '-' ? -amount : amount;
+}
+
+const TIME = String.raw`\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s?(?:Z|[+-]\d{2}:?\d{2})?`;
+const ISO_DATE = new RegExp(`^(\\d{4})-(\\d{2})-(\\d{2})(?:[T ]${TIME})?$`);
+
+/**
  * Parse a German, French or English date string. Recognised formats:
- *   - "12. März 2026", "12 mars 2026", "31st August 2026"
- *   - "March 12, 2026", and "August 2026" as the first of that month
- *   - "12.03.2026", "12/03/2026" (day first)
+ *   - "12. März 2026", "12 mars 2026", "31st August 2026", "March 12, 2026"
+ *   - "12.03.2026" (dots are only used with the day first)
+ *   - "31/03/2026" and "03/31/2026", where only one reading is possible
  *   - "2026-03-12", with or without a time
- * Returns an ISO 8601 date string (YYYY-MM-DD), or null for anything else. It
- * never guesses: a wrong date in the archive is worse than none.
+ * Returns an ISO 8601 date string (YYYY-MM-DD), or null for anything else, such
+ * as a range, "03/04/2026", or a month without a day. It never guesses: a
+ * wrong date in the archive is worse than none.
  */
 function parseLocalizedDate(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -170,18 +176,21 @@ function parseLocalizedDate(value: unknown): string | null {
   const dayFirst = /^(\d{1,2})(?:\.|st|nd|rd|th|er)?\s+(\p{L}+)\.?,?\s+(\d{4})$/u.exec(text);
   if (dayFirst) return formatIsoDate(Number(dayFirst[3]), monthNumber(dayFirst[2]), Number(dayFirst[1]));
 
-  const monthFirst = /^(\p{L}+)\.?(?:\s+(\d{1,2})(?:st|nd|rd|th)?,?)?\s+(\d{4})$/u.exec(text);
-  if (monthFirst) return formatIsoDate(Number(monthFirst[3]), monthNumber(monthFirst[1]), Number(monthFirst[2] || 1));
+  const monthFirst = /^(\p{L}+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/u.exec(text);
+  if (monthFirst) return formatIsoDate(Number(monthFirst[3]), monthNumber(monthFirst[1]), Number(monthFirst[2]));
 
-  const numeric = /^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})$/.exec(text);
+  const dotted = /^(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})$/.exec(text);
+  if (dotted) return formatIsoDate(Number(dotted[3]), Number(dotted[2]), Number(dotted[1]));
+
+  const numeric = /^(\d{1,2})([-/])(\d{1,2})\2(\d{4})$/.exec(text);
   if (numeric) {
-    const [first, second, year] = numeric.slice(1).map(Number);
-    // Only an American date has a second number above twelve.
+    const [first, second, year] = [numeric[1], numeric[3], numeric[4]].map(Number);
+    if (first !== second && first <= 12 && second <= 12) return null;
     return second > 12 ? formatIsoDate(year, first, second) : formatIsoDate(year, second, first);
   }
 
   // The written day counts, whatever the time zone of this machine.
-  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(text);
+  const iso = ISO_DATE.exec(text);
   return iso ? formatIsoDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) : null;
 }
 
@@ -216,5 +225,6 @@ module.exports = {
   unaccent,
   normalizeGerman,
   parseCurrencyAmount,
+  parseNumber,
   parseLocalizedDate
 };

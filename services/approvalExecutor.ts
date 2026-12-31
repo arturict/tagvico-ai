@@ -1,11 +1,17 @@
 import * as actionCenter from '../models/actionCenter';
 import * as sync from './actionSyncService';
+import { assertMadeHere, bindPaperless } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 
-export async function executeApproval(householdId: string, approvalId: string, memberId: string) {
+export function executeApproval(householdId: string, approvalId: string, memberId: string) {
+  return bindPaperless({}, () => execute(householdId, approvalId, memberId));
+}
+
+async function execute(householdId: string, approvalId: string, memberId: string) {
   const approval = actionCenter.getApproval(householdId, approvalId);
   if (!approval || approval.status !== 'approved') throw new Error('Approval must be approved before execution');
   try {
+    assertMadeHere(approval.created_at, 'This proposal', 'Ask for it again.');
     let result: unknown;
     switch (approval.action_type) {
       case 'action.create': {

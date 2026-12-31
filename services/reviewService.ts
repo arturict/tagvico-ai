@@ -3,30 +3,18 @@
 // Durable, SQLite-backed review-first queue. Operators can instead choose
 // automatic mode, which keeps Tagvico's original direct-write workflow.
 
-import fs from 'fs';
-import path from 'path';
-import { resolveDataDirectory } from './dataDirectory';
-import { errorText as errorMessage } from './safeError';
+import { loadReviewConfig, getWriteMode, isReviewModeEnabled, normalizeWriteMode, REVIEW_PATH, WRITE_MODES, writeReviewConfig } from './writeMode';
+import { applyProposal } from './documentUpdateService';
+import { assertMadeHere } from './paperlessConnection';
+import { errorText as errorMessage, PublicError } from './safeError';
  
 const documentModel = require('../models/document');
  
 const paperlessService = require('./paperlessService');
  
 const historyService = require('./historyService');
-const config = require('../config/config');
-const controlledTaggingService = require('./controlledTaggingService');
-const tagGroupService = require('./tagGroupService');
-const customFieldsService = require('./customFieldsService');
-const ownerProfileService = require('./ownerProfileService');
 const { compareMetadata } = require('./metadataDiff');
 
-const REVIEW_PATH = path.join(resolveDataDirectory(), '.review');
-const WRITE_MODES = {
-  REVIEW: 'review',
-  AUTOMATIC: 'automatic'
-} as const;
-type WriteMode = typeof WRITE_MODES[keyof typeof WRITE_MODES];
-type ReviewConfig = Record<string, string>;
 type JsonRecord = Record<string, unknown>;
 interface Metadata extends JsonRecord {
   title?: string | null;
@@ -38,20 +26,10 @@ interface Metadata extends JsonRecord {
   created?: string | null;
   language?: string | null;
 }
-interface PatchResult {
-  ok: boolean;
-  error?: string;
-  after?: { title?: string | null; correspondent?: string | number | null; tags?: number[] };
-  diff?: object[];
-}
 interface AnalysisMetrics {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
-}
-interface AnalysisRecord extends JsonRecord {
-  document?: JsonRecord;
-  metrics?: AnalysisMetrics;
 }
 interface DocumentRecord extends JsonRecord {
   id?: number;
@@ -80,97 +58,10 @@ interface ParsedSuggestion extends JsonRecord {
   analysis_metrics: AnalysisMetrics | null;
 }
 interface StageSuggestionOptions {
+  /** The document as the analysis saw it. */
   doc?: DocumentRecord;
-  analysis?: AnalysisRecord;
-  originalData?: JsonRecord;
-  content?: string;
-}
-
-/**
- * The write mode a legacy DRY_RUN value asks for, or null when it says nothing.
- * Only a clear "no" switches on automatic writing: an empty or misspelt value
- * must never do that.
- */
-function legacyWriteMode(value: unknown): WriteMode | null {
-  const text = String(value || '').trim().toLowerCase();
-  if (!text) return null;
-  return ['false', '0', 'no', 'off'].includes(text) ? WRITE_MODES.AUTOMATIC : WRITE_MODES.REVIEW;
-}
-
-function normalizeWriteMode(value: unknown, fallback: WriteMode = WRITE_MODES.REVIEW): WriteMode {
-  const normalized = String(value || '').trim().toLowerCase();
-  if (['review', 'review-first', 'review_first', 'queue', 'dry-run', 'dry_run'].includes(normalized)) {
-    return WRITE_MODES.REVIEW;
-  }
-  if (['automatic', 'auto', 'direct', 'full-access', 'full_access'].includes(normalized)) {
-    return WRITE_MODES.AUTOMATIC;
-  }
-  return fallback;
-}
-
-function normalizeReviewConfig(values: ReviewConfig = {}): ReviewConfig {
-  const hasMode = Object.prototype.hasOwnProperty.call(values, 'WRITE_MODE');
-  const mode = hasMode
-    ? normalizeWriteMode(values.WRITE_MODE)
-    : legacyWriteMode(values.DRY_RUN) || WRITE_MODES.REVIEW;
-  return {
-    ...values,
-    WRITE_MODE: mode,
-    DRY_RUN: mode === WRITE_MODES.REVIEW ? 'true' : 'false'
-  };
-}
-
-function loadReviewConfig(): ReviewConfig {
-  if (!fs.existsSync(REVIEW_PATH)) return normalizeReviewConfig();
-  const values: ReviewConfig = {};
-  String(fs.readFileSync(REVIEW_PATH, 'utf8') || '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'))
-    .forEach((line) => {
-      const idx = line.indexOf('=');
-      if (idx === -1) return;
-      const key = line.slice(0, idx).trim();
-      const value = line.slice(idx + 1).trim();
-      if (key) values[key] = value;
-    });
-  return normalizeReviewConfig(values);
-}
-
-function writeReviewConfig(payload: ReviewConfig = {}) {
-  fs.mkdirSync(path.dirname(REVIEW_PATH), { recursive: true });
-  const normalizedPayload = { ...payload };
-  if (Object.prototype.hasOwnProperty.call(normalizedPayload, 'WRITE_MODE')) {
-    normalizedPayload.WRITE_MODE = normalizeWriteMode(normalizedPayload.WRITE_MODE);
-    normalizedPayload.DRY_RUN = normalizedPayload.WRITE_MODE === WRITE_MODES.REVIEW ? 'true' : 'false';
-  } else if (Object.prototype.hasOwnProperty.call(normalizedPayload, 'DRY_RUN')) {
-    normalizedPayload.WRITE_MODE = legacyWriteMode(normalizedPayload.DRY_RUN) || WRITE_MODES.REVIEW;
-  }
-  const merged = normalizeReviewConfig({ ...loadReviewConfig(), ...normalizedPayload });
-  const body = [
-    '# Tagvico AI write behavior',
-    '# WRITE_MODE=review queues suggestions for approval.',
-    '# WRITE_MODE=automatic writes validated metadata directly to Paperless-ngx.',
-    '# DRY_RUN is retained for backwards compatibility.'
-  ];
-  for (const [key, value] of Object.entries(merged)) body.push(`${key}=${value}`);
-  fs.writeFileSync(REVIEW_PATH, `${body.join('\n')}\n`);
-  return merged;
-}
-
-function getWriteMode() {
-  if (Object.prototype.hasOwnProperty.call(process.env, 'TAGVICO_WRITE_MODE')) {
-    return normalizeWriteMode(process.env.TAGVICO_WRITE_MODE);
-  }
-  return legacyWriteMode(process.env.DRY_RUN) || loadReviewConfig().WRITE_MODE;
-}
-
-function isReviewModeEnabled() {
-  return getWriteMode() === WRITE_MODES.REVIEW;
-}
-
-function isDryRunEnabled() {
-  return isReviewModeEnabled();
+  proposal?: JsonRecord;
+  metrics?: AnalysisMetrics | null;
 }
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -198,72 +89,6 @@ function cleanText(value: unknown): string | null {
   return text || null;
 }
 
-function hasOwn(object: unknown, key: string): boolean {
-  return Boolean(object) && Object.prototype.hasOwnProperty.call(object, key);
-}
-
-/**
- * Return the update a human will review without resolving AI-generated names
- * into Paperless ids. Resolution can create Paperless tags, correspondents,
- * and document types, so it intentionally happens only in applySuggestion.
- */
-async function buildSuggestionProposal(analysis: AnalysisRecord = {}, doc: DocumentRecord = {}, content = ''): Promise<JsonRecord> {
-  const suggested = analysis?.document || {};
-  const proposal: JsonRecord = {};
-
-  if (config.limitFunctions?.activateTagging !== 'no') {
-    // Keep the same controlled-tag vocabulary as the automatic write path,
-    // but do not create/resolve anything while staging.
-    proposal.tags = tagGroupService.enforceSuggestions(suggested.tags).valid;
-  } else if (config.addAIProcessedTag === 'yes') {
-    proposal.tags = tagGroupService.cleanTags(config.addAIProcessedTags.split(','));
-  }
-
-  if (config.limitFunctions?.activateTitle !== 'no') {
-    proposal.title = cleanText(suggested.title) || cleanText(doc.title);
-  }
-
-  const proposedDate = cleanText(suggested.document_date) || cleanText(doc.created);
-  if (proposedDate) proposal.created = proposedDate;
-
-  if (config.limitFunctions?.activateDocumentType !== 'no') {
-    const documentType = cleanText(suggested.document_type);
-    if (documentType) proposal.document_type = documentType;
-  }
-
-  if (config.limitFunctions?.activateCustomFields !== 'no' && suggested.custom_fields) {
-    proposal.custom_fields = suggested.custom_fields;
-  }
-
-  if (config.limitFunctions?.activateCorrespondents !== 'no') {
-    const correspondent = cleanText(suggested.correspondent);
-    if (correspondent) proposal.correspondent = correspondent;
-  }
-
-  const language = cleanText(suggested.language);
-  if (language) proposal.language = language;
-
-  if (config.activateOwnerAssignment !== 'no' && !doc.owner) {
-    try {
-      const users = await paperlessService.getUsers();
-      const ownerMatch = ownerProfileService.findOwnerMatch({
-        content,
-        analysis,
-        doc,
-        users,
-        rawProfiles: config.ownerProfiles
-      });
-      if (ownerMatch) proposal.owner = ownerMatch.id;
-    } catch (error) {
-      // Owner prediction is optional. A read failure must not discard an
-      // otherwise useful suggestion.
-      console.warn('[WARN] Could not prepare owner suggestion:', errorMessage(error));
-    }
-  }
-
-  return proposal;
-}
-
 function previewMetadata(snapshot: JsonRecord = {}, proposal: JsonRecord = {}): JsonRecord {
   const before: JsonRecord = {};
   for (const key of Object.keys(proposal || {})) before[key] = snapshot[key];
@@ -281,26 +106,26 @@ async function reserveSuggestion(document: DocumentRecord | number, source = 'au
   return documentModel.reserveReviewSuggestion(documentId, record?.title || null, source);
 }
 
-async function stageSuggestion(reservationId: number, { doc = {}, analysis = {}, originalData = {}, content = '' }: StageSuggestionOptions = {}) {
-  const proposal = await buildSuggestionProposal(analysis, doc, content);
-  const diff = compareMetadata(previewMetadata(originalData, proposal), proposal);
+async function stageSuggestion(reservationId: number, { doc = {}, proposal = {}, metrics = null }: StageSuggestionOptions) {
+  const { unclear: _unclear, ...changes } = proposal;
+  const diff = compareMetadata(previewMetadata(doc, changes), changes);
   const staged = await documentModel.stageReviewSuggestion(reservationId, {
     title: cleanText(proposal.title) || doc.title || null,
     proposedMetadata: proposal,
-    originalMetadata: originalData || {},
+    originalMetadata: doc,
     diff,
-    metrics: analysis.metrics || null
+    metrics
   });
   if (!staged) return null;
 
   // Cost accounting is local-only and remains useful even though no Paperless
   // document was changed in dry-run mode.
-  if (analysis.metrics) {
+  if (metrics) {
     await documentModel.addOpenAIMetrics(
       staged.document_id,
-      analysis.metrics.promptTokens || 0,
-      analysis.metrics.completionTokens || 0,
-      analysis.metrics.totalTokens || 0
+      metrics.promptTokens || 0,
+      metrics.completionTokens || 0,
+      metrics.totalTokens || 0
     );
   }
   return parseSuggestion(staged);
@@ -316,85 +141,24 @@ async function listPendingSuggestions(limit = 50) {
   return rows.map(parseSuggestion);
 }
 
-/**
- * Convert a stored, name-oriented proposal into the Paperless PATCH payload.
- * This is deliberately called only after a reviewer presses Apply.
- */
-async function materializeProposal(documentId: number, proposal: JsonRecord = {}): Promise<Metadata> {
-  const updateData: Metadata = {};
-
-  if (hasOwn(proposal, 'tags')) {
-    const processed = await controlledTaggingService.processSuggestions(documentId, proposal.tags);
-    updateData.tags = processed.tagIds || [];
-  }
-
-  const title = cleanText(proposal.title);
-  if (hasOwn(proposal, 'title') && title) {
-    updateData.title = title.length > 128 ? `${title.slice(0, 124)}…` : title;
-  }
-
-  if (hasOwn(proposal, 'created') && cleanText(proposal.created)) {
-    const created = paperlessService.normalizeDocumentDate(cleanText(proposal.created));
-    if (created) updateData.created = created;
-  }
-
-  if (hasOwn(proposal, 'document_type') && cleanText(proposal.document_type)) {
-    const documentType = await paperlessService.getOrCreateDocumentType(cleanText(proposal.document_type));
-    if (documentType?.id) updateData.document_type = documentType.id;
-  }
-
-  if (hasOwn(proposal, 'custom_fields')) {
-    const customFields = await customFieldsService.mergeSuggestions(
-      await customFieldsService.listFields(),
-      proposal.custom_fields,
-      await paperlessService.getExistingCustomFields(documentId),
-      (name: string) => paperlessService.findExistingCustomField(name)
-    );
-    if (customFields.length > 0) updateData.custom_fields = customFields;
-  }
-
-  if (hasOwn(proposal, 'correspondent') && cleanText(proposal.correspondent)) {
-    const correspondent = await paperlessService.getOrCreateCorrespondent(
-      cleanText(proposal.correspondent),
-      { restrictToExistingCorrespondents: config.restrictToExistingCorrespondents === 'yes' }
-    );
-    if (correspondent?.id) updateData.correspondent = correspondent.id;
-  }
-
-  if (hasOwn(proposal, 'language') && cleanText(proposal.language)) {
-    updateData.language = cleanText(proposal.language);
-  }
-
-  if (hasOwn(proposal, 'owner') && typeof proposal.owner === 'number') {
-    updateData.owner = proposal.owner;
-  }
-
-  return updateData;
-}
-
-async function mergeWithCurrentDocument(documentId: number, updateData: Metadata = {}): Promise<Metadata> {
-  const current = await paperlessService.getDocument(documentId);
-  const patch = { ...updateData };
-
-  // Match the existing automatic write semantics: add proposed tags instead
-  // of clobbering the user's current tags, and retain an existing correspondent.
-  if (Array.isArray(patch.tags)) {
-    patch.tags = [...new Set([...(current?.tags || []), ...patch.tags])];
-  }
-  if (current?.correspondent && patch.correspondent) delete patch.correspondent;
-  if (current?.owner !== null && current?.owner !== undefined && patch.owner !== undefined) {
-    delete patch.owner;
-  }
-  return patch;
-}
-
-async function correspondentDisplayName(patch: Metadata, after: PatchResult['after'], proposal: JsonRecord = {}) {
+async function correspondentDisplayName(before: DocumentRecord, after: DocumentRecord, proposal: JsonRecord) {
+  if (!after.correspondent) return null;
   const proposedName = cleanText(proposal.correspondent);
-  if (patch.correspondent && proposedName) return proposedName;
-  const correspondentId = after?.correspondent;
-  if (correspondentId === null || correspondentId === undefined) return null;
-  const correspondent = await paperlessService.getCorrespondentNameById(correspondentId);
-  return cleanText(correspondent?.name) || null;
+  if (after.correspondent !== before.correspondent && proposedName) return proposedName;
+  return cleanText((await paperlessService.getCorrespondentNameById(after.correspondent))?.name);
+}
+
+/**
+ * What the reviewer approved. Suggestions from before 3.2 also carry the title
+ * and date the document had; those are no changes and must not overwrite newer ones.
+ */
+function approvedChanges({ proposed_metadata: proposal, original_metadata: original }: ParsedSuggestion): JsonRecord {
+  const { unclear: _unclear, ...changes } = proposal;
+  for (const field of ['title', 'created']) {
+    if (cleanText(changes[field]) === cleanText(original[field])) delete changes[field];
+  }
+  if (changes.created) changes.created = paperlessService.normalizeDocumentDate(changes.created);
+  return changes;
 }
 
 /**
@@ -411,36 +175,28 @@ async function applySuggestion(id: number, reviewedBy: string | null = null) {
     // Preserve the exact Paperless snapshot captured before inference. This is
     // local-only and makes rollback/history useful even if the process exits
     // immediately after Paperless accepts the patch.
-    if (!parsed) throw new Error('Stored review suggestion is invalid');
+    if (!parsed) throw new PublicError('Stored review suggestion is invalid');
+    assertMadeHere(parsed.created_at, 'This suggestion', 'Reject it and scan the document again.');
     await documentModel.saveOriginalSnapshot(parsed.document_id, parsed.original_metadata || {});
-    const resolved = await materializeProposal(parsed.document_id, parsed.proposed_metadata);
-    const patch = await mergeWithCurrentDocument(parsed.document_id, resolved);
-    const result = await paperlessService.patchDocument(parsed.document_id, patch);
-    if (!result.ok) throw new Error(result.error || 'Paperless patch failed');
+    const { before, after } = await applyProposal(parsed.document_id, approvedChanges(parsed));
     paperlessApplied = true;
 
-    const historyTags = Array.isArray(patch.tags) ? patch.tags : (result.after?.tags || []);
-    const historyTitle = patch.title || result.after?.title || parsed.title || null;
-    const historyCorrespondent = await correspondentDisplayName(
-      patch,
-      result.after,
-      parsed.proposed_metadata
-    );
+    const diff = compareMetadata(before, after);
     historyService.addToHistory(
       parsed.document_id,
-      historyTags,
-      historyTitle,
-      historyCorrespondent,
-      result.diff || [],
+      after.tags || [],
+      after.title || parsed.title || null,
+      await correspondentDisplayName(before, after, parsed.proposed_metadata),
+      diff,
       {
         eventType: 'processed',
         source: parsed.source || 'review',
-        metadata: result.after || patch,
+        metadata: after,
         metrics: parsed.analysis_metrics || {}
       }
     );
     const completed = await documentModel.completeReviewSuggestion(id, {
-      diff: result.diff || [],
+      diff,
       reviewedBy
     });
     if (!completed) {
@@ -454,8 +210,8 @@ async function applySuggestion(id: number, reviewedBy: string | null = null) {
     }
     return {
       ok: true,
-      suggestion: { ...parsed, status: 'applied', diff: result.diff || [] },
-      diff: result.diff || []
+      suggestion: { ...parsed, status: 'applied', diff },
+      diff
     };
   } catch (error: unknown) {
     if (!paperlessApplied) {
@@ -466,7 +222,7 @@ async function applySuggestion(id: number, reviewedBy: string | null = null) {
       reason: paperlessApplied
         ? `Paperless was updated, but local finalization failed: ${errorMessage(error)}`
         : errorMessage(error),
-      status: paperlessApplied ? 500 : 502
+      status: paperlessApplied ? 500 : (error as { status?: number })?.status === 409 ? 409 : 502
     };
   }
 }
@@ -480,12 +236,12 @@ async function rejectSuggestion(id: number, reviewedBy: string | null = null, no
 // Kept for compatibility with callers that explicitly submit a manual patch.
 // It is an explicit user action, so DRY_RUN does not block it.
 async function applyMetadata(documentId: number, metadata: Metadata = {}) {
-  if (!documentId) return { ok: false, reason: 'documentId is required', dryRun: isDryRunEnabled() };
+  if (!documentId) return { ok: false, reason: 'documentId is required', dryRun: isReviewModeEnabled() };
   if (typeof paperlessService.patchDocument !== 'function') {
-    return { ok: false, reason: 'paperlessService.patchDocument not implemented', dryRun: isDryRunEnabled() };
+    return { ok: false, reason: 'paperlessService.patchDocument not implemented', dryRun: isReviewModeEnabled() };
   }
   const result = await paperlessService.patchDocument(documentId, metadata);
-  if (!result.ok) return { ok: false, reason: result.error || 'patch failed', dryRun: isDryRunEnabled() };
+  if (!result.ok) return { ok: false, reason: result.error || 'patch failed', dryRun: isReviewModeEnabled() };
   historyService.addToHistory(
     documentId,
     metadata.tags || result.after?.tags || [],
@@ -498,7 +254,7 @@ async function applyMetadata(documentId: number, metadata: Metadata = {}) {
       metadata: result.after || metadata
     }
   );
-  return { ok: true, dryRun: isDryRunEnabled(), diff: result.diff || [] };
+  return { ok: true, dryRun: isReviewModeEnabled(), diff: result.diff || [] };
 }
 
 module.exports = {
@@ -509,7 +265,7 @@ module.exports = {
   writeReviewConfig,
   getWriteMode,
   isReviewModeEnabled,
-  isDryRunEnabled,
+  isDryRunEnabled: isReviewModeEnabled,
   parseSuggestion,
   reserveSuggestion,
   hasActiveSuggestion: documentModel.hasActiveReviewSuggestion,
@@ -519,8 +275,6 @@ module.exports = {
   // Older route code called this method; it now deliberately reads the real
   // queue rather than projecting unrelated history rows.
   listRecentAnalyses: listPendingSuggestions,
-  buildSuggestionProposal,
-  materializeProposal,
   applySuggestion,
   rejectSuggestion,
   applyMetadata

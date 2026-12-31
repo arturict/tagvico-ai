@@ -6,11 +6,11 @@
 // Paperless accepts. Paperless rejects a whole update when one custom field has
 // the wrong form, so a value that cannot be converted is left out.
 
+import { boundToken, currentConnection } from './paperlessConnection';
 import { createPaperlessClient } from './paperlessHttp';
 import { errorText as errorMessage } from './safeError';
 
-const config = require('../config/config');
-const { parseCurrencyAmount, parseLocalizedDate } = require('./ocrNormalizer');
+const { parseCurrencyAmount, parseLocalizedDate, parseNumber } = require('./ocrNormalizer');
 
 interface RawCustomField {
   id?: string | number;
@@ -97,8 +97,9 @@ function normalizeField(raw: unknown): CustomField | null {
  * @returns {Promise<Array<{id, name, type, allowed_values?, currency?}>>}
  */
 async function listFields(paperlessUrl?: string, token?: string): Promise<CustomField[]> {
-  const url = paperlessUrl || config.paperless?.apiUrl;
-  const tk = token || config.paperless?.apiToken;
+  const connection = currentConnection();
+  const url = paperlessUrl || connection.url;
+  const tk = token || boundToken() || connection.token;
   if (!url || !tk) return [];
 
   const now = Date.now();
@@ -193,13 +194,16 @@ function toPaperlessValue(field: CustomField | undefined, value: unknown): Conve
         : { reason: 'expected a whole number' };
 
     case 'float': {
-      const number = Number(text.replace(',', '.'));
-      return text && Number.isFinite(number) ? { value: number } : { reason: 'expected a number' };
+      // A number type or a plain decimal says what it is; "1,234" does not.
+      const [, sign, digits] = /^([-+]?)(.+)$/.exec(text) || [];
+      const plain = typeof value === 'number' || /^\d+(\.\d+)?$/.test(digits) ? Number(digits) : null;
+      const number = plain ?? parseNumber(digits || '') ?? (/^0,\d+$/.test(digits) ? Number(digits.replace(',', '.')) : null);
+      return number !== null && Number.isFinite(number) ? { value: sign === '-' ? -number : number } : { reason: 'expected one number that can be read in only one way' };
     }
 
     case 'monetary': {
-      const amount = parseCurrencyAmount(typeof value === 'number' ? value : text.replace(/\bfr\./i, '').replace(/\$/g, ''));
-      return amount === null ? { reason: 'expected an amount' } : { value: `${currencyCode(text)}${amount.toFixed(2)}` };
+      const amount = parseCurrencyAmount(typeof value === 'number' ? value : text);
+      return amount === null ? { reason: 'expected one amount that can be read in only one way' } : { value: `${currencyCode(text)}${amount.toFixed(2)}` };
     }
 
     case 'boolean': {
@@ -210,7 +214,7 @@ function toPaperlessValue(field: CustomField | undefined, value: unknown): Conve
 
     case 'date': {
       const date = parseLocalizedDate(text);
-      return date ? { value: date } : { reason: 'expected a date' };
+      return date ? { value: date } : { reason: 'expected one complete date that can be read in only one way' };
     }
 
     case 'url':
@@ -239,6 +243,36 @@ function toPaperlessValue(field: CustomField | undefined, value: unknown): Conve
   }
 }
 
+/** The suggested values that say something, each with its field name. */
+function filledIn(suggested: unknown): Array<{ key: string; name: string; value: unknown }> {
+  return Object.entries(suggested && typeof suggested === 'object' ? suggested : {}).flatMap(([key, raw]) => {
+    if (!raw || typeof raw !== 'object') return [];
+    const { field_name, name, value } = raw as ModelFieldValue;
+    // Models leave fields they found nothing for empty. That is not a request
+    // to clear a value somebody entered.
+    if (value === null || value === undefined || String(value).trim() === '') return [];
+    return [{ key, name: String(field_name || name || key).trim(), value }];
+  });
+}
+
+/**
+ * Parts the suggested values into those that fit their field and, as text for a
+ * person, those that do not. Fields Paperless does not have stay out of both.
+ */
+async function checkSuggestions(suggested: unknown): Promise<{ usable: Record<string, unknown>; unusable: string[] }> {
+  const known = new Map((await listFields()).map((field) => [field.name.toLowerCase(), field]));
+  const usable: Record<string, unknown> = {};
+  const unusable: string[] = [];
+  for (const { key, name, value } of filledIn(suggested)) {
+    const field = known.get(name.toLowerCase());
+    const converted = field ? toPaperlessValue(field, value) : null;
+    if (converted && 'reason' in converted) unusable.push(`${field?.name}: ${String(value).slice(0, 200)} (${converted.reason})`);
+    // An unknown name may be a field added since the list was read.
+    else usable[key] = { field_name: name, value };
+  }
+  return { usable, unusable };
+}
+
 /**
  * The complete custom-field list for a Paperless update: the suggested values
  * that fit their field, then every value the document already has. Paperless
@@ -252,15 +286,9 @@ async function mergeSuggestions(
 ): Promise<StoredField[]> {
   const fields = new Map(known.map((field) => [field.name.toLowerCase(), field]));
   const merged = new Map<number, StoredField>();
-  for (const [key, raw] of Object.entries(suggested && typeof suggested === 'object' ? suggested : {})) {
-    if (!raw || typeof raw !== 'object') continue;
-    const entry = raw as ModelFieldValue;
-    const name = String(entry.field_name || entry.name || key).trim();
-    // Models leave fields they found nothing for empty. That is not a request
-    // to clear a value somebody entered.
-    if (entry.value === null || entry.value === undefined || String(entry.value).trim() === '') continue;
+  for (const { name, value } of filledIn(suggested)) {
     const field = fields.get(name.toLowerCase()) || normalizeField(await findField(name));
-    const converted = toPaperlessValue(field || undefined, entry.value);
+    const converted = toPaperlessValue(field || undefined, value);
     if ('reason' in converted || !field?.id) {
       console.warn(`[WARN] ${field?.name ? `Custom field "${field.name}"` : 'A suggested custom field'} left out: ${'reason' in converted ? converted.reason : 'unknown field'}`);
       continue;
@@ -274,6 +302,7 @@ async function mergeSuggestions(
 }
 
 module.exports = {
+  checkSuggestions,
   listFields,
   invalidate,
   formatForPrompt,

@@ -49,6 +49,9 @@ const CONFIDENCE_SCHEMA = {
   additionalProperties: false
 };
 
+/** What waits for a person when an answer has no scores at all. The date has no score of its own. */
+const EVERYTHING = [...CONFIDENCE_FIELDS, 'document_date'] as const;
+
 function normaliseScore(score: unknown): number {
   const n = Number(score);
   if (!Number.isFinite(n)) return 0;
@@ -101,10 +104,8 @@ function extractConfidence(response: unknown): confidenceGuard.ConfidenceMap | n
  */
 function fieldsHeldForReview(
   confidence: confidenceGuard.ConfidenceMap | null
-): confidenceGuard.ConfidenceField[] {
-  if (!confidence || typeof confidence !== 'object') {
-    return [...CONFIDENCE_FIELDS];
-  }
+): Array<confidenceGuard.ConfidenceField | 'document_date'> {
+  if (!confidence || typeof confidence !== 'object') return [...EVERYTHING];
   const threshold = getThreshold();
   const held: confidenceGuard.ConfidenceField[] = [];
   for (const field of CONFIDENCE_FIELDS) {
@@ -128,7 +129,7 @@ function annotateHeldFields(
   response: Record<string, unknown> | null | undefined
 ): Record<string, unknown> {
   if (!response || typeof response !== 'object') {
-    return { held_for_review: [...CONFIDENCE_FIELDS] };
+    return { held_for_review: [...EVERYTHING] };
   }
   const confidence = extractConfidence(response);
   const held = fieldsHeldForReview(confidence);

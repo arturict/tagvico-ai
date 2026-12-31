@@ -51,14 +51,13 @@ import {
   sanitizedFilename,
   answerDocumentQuestion,
   buildActionApprovalPayload,
-  classifyPaperlessUpload,
+  fileUpload,
   createUserRateLimiter,
   collectDueReminders,
   formatReminderText,
   createDailyReminderTracker,
   redactSecrets,
   ReminderRecipient,
-  UploadFiling,
   DueReminder,
   ChatTurn,
   PaperlessDocument,
@@ -938,13 +937,12 @@ class DiscordBotService {
     }
 
     const documentId = consumed.documentId;
-    const filing: UploadFiling | null = await require('./documentPipeline').fileUploadedDocument(documentId, () => classifyPaperlessUpload(
+    const result = await fileUpload(
       this.ai(),
       paperless,
       documentId,
       (error) => console.warn(`[Discord] Document note was not added: ${errorMessage(error)}`)
-    ));
-    const result = filing?.message || 'Uploaded successfully. Tagvico is already filing this document.';
+    );
     await this.sendTextWithDocumentButtons(
       message.channel,
       message.author.id,

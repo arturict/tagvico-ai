@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { assertMayProcess } from './filingRules';
+import { assertMadeHere, ConnectionChangedError } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
@@ -128,10 +130,13 @@ class OcrService {
 
   async writeBack(documentId: number, text: string) {
     try {
-      paperlessService.initialize();
-      await paperlessService.client.patch(`/documents/${documentId}/`, { content: text });
+      const current = await paperlessService.getDocument(documentId, 'id,content,tags');
+      await assertMayProcess(current);
+      await paperlessService.writeDocument(documentId, current, { content: text });
       return true;
     } catch (error) {
+      if (error instanceof ConnectionChangedError) throw error;
+      console.warn(`[WARN] The OCR text of document ${documentId} could not be written back:`, errorMessage(error));
       return false;
     }
   }
@@ -140,9 +145,12 @@ class OcrService {
     if (!this.isEnabled()) throw new Error('OCR rescue is disabled');
     if (!Number.isInteger(documentId) || documentId <= 0) throw new Error('Invalid document ID');
     if (this.active.has(documentId)) throw new Error(`Document ${documentId} is already processing`);
-    this.active.add(documentId);
     const item = await documentModel.getOcrQueueItem(documentId);
     if (!item) throw new Error('Document is not in the OCR queue');
+    assertMadeHere(item.added_at, 'This queue entry', 'Remove it and scan again.');
+    await assertMayProcess(await paperlessService.getDocument(documentId, 'id,tags'));
+    if (this.active.has(documentId)) throw new Error(`Document ${documentId} is already processing`);
+    this.active.add(documentId);
     try {
       const maxAttempts = Math.max(1, Number(config.maxRetries) || 3);
       let lastError: unknown = null;
@@ -165,6 +173,10 @@ class OcrService {
         } catch (error) {
           lastError = error;
           const message = errorMessage(error);
+          if (error instanceof ConnectionChangedError) {
+            await documentModel.updateOcrQueueStatus(documentId, 'pending', { error: message });
+            throw error;
+          }
           if (attempt < maxAttempts) {
             await documentModel.updateOcrQueueStatus(documentId, 'pending', { error: message });
             progress('retry', `OCR attempt ${attempt} failed. Retrying automatically.`);

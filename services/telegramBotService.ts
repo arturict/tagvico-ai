@@ -13,14 +13,13 @@ import {
   sanitizedFilename,
   answerDocumentQuestion,
   buildActionApprovalPayload,
-  classifyPaperlessUpload,
+  fileUpload,
   createUserRateLimiter,
   redactSecrets,
   collectDueReminders,
   formatReminderText,
   createDailyReminderTracker,
   ReminderRecipient,
-  UploadFiling,
   DueReminder,
   ChatTurn as BotChatTurn,
 } from './companionBotInternals';
@@ -575,13 +574,12 @@ class TelegramBotService {
     paperless: TelegramPaperlessClient,
     documentId: number
   ): Promise<string> {
-    const filing: UploadFiling | null = await require('./documentPipeline').fileUploadedDocument(documentId, () => classifyPaperlessUpload(
+    return fileUpload(
       this.ai(),
       paperless,
       documentId,
       (error) => console.warn(`[Telegram] Document note was not added: ${this.safeError(error)}`)
-    ));
-    return filing?.message || 'Uploaded successfully. Tagvico is already filing this document.';
+    );
   }
 
   private async sendText(chatId: number, text: string, documents: TelegramPaperlessDocument[] = []): Promise<void> {
