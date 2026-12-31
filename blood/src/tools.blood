@@ -91,8 +91,19 @@ fn target(api: tagvico.paperless.Api, input: std.json.Value) -> std.json.Value n
 
 const BRIEF: str = "id,title,created,modified"
 
+const HIDDEN: str = "This document has an ignore tag, so its text does not go to the AI model."
+
+/// A search without the documents that have an ignore tag.
+fn visible(c: tagvico.conf.Conf, api: tagvico.paperless.Api, q: Vec<(str, str)>) -> Vec<(str, str)> needs { tagvico.conf.Boot, http.Client } fails { tagvico.Fault } {
+    let out = q.clone()
+    let ids = ""
+    for id in tagvico.tags.ignored(c, api)? { if !ids.is_empty() { ids.push(",") }; ids.push("$id") }
+    if !ids.is_empty() { out.push(("tags__id__none", ids)) }
+    out
+}
+
 /// Runs one tool for a member. A proposal only leaves a pending approval.
-pub fn run(db: tagvico.db.Conn, api: tagvico.paperless.Api, w: tagvico.household.Workspace, session: str, tool: str, raw: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, std.sys.Random } fails { tagvico.Fault } {
+pub fn run(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, w: tagvico.household.Workspace, session: str, tool: str, raw: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Random } fails { tagvico.Fault } {
     let input = dense(raw)
     match tool {
         "list_actions" => {
@@ -113,16 +124,17 @@ pub fn run(db: tagvico.db.Conn, api: tagvico.paperless.Api, w: tagvico.household
         "list_recent_documents" => {
             only(input, "limit")?
             let limit = std.num.max(1, std.num.min(20, tagvico.js.opt_n(input, "limit") ?? 8))
-            tagvico.js.get(api.get("/documents/", [("ordering", "-created"), ("page_size", "$limit"), ("fields", BRIEF.clone())])?, "results")
+            tagvico.js.get(api.get("/documents/", visible(c, api, [("ordering", "-created"), ("page_size", "$limit"), ("fields", BRIEF.clone())])?)?, "results")
         }
         "search_documents" => {
             only(input, "query")?
             let query = tagvico.actions.required(tagvico.js.s(input, "query"), "Query", 300)?
-            tagvico.js.get(api.get("/documents/", [("query", query), ("page_size", "8"), ("fields", BRIEF.clone())])?, "results")
+            tagvico.js.get(api.get("/documents/", visible(c, api, [("query", query), ("page_size", "8"), ("fields", BRIEF.clone())])?)?, "results")
         }
         "get_document" => {
             only(input, "documentId")?
             let d = api.document(id_in(input, "documentId")?, "id,title,created,modified,content,tags,correspondent,document_type,custom_fields")?
+            if (try tagvico.tags.refuse_ignored(tagvico.tags.ignored(c, api)?, d)) is .Err(_) { fail tagvico.Fault.new(409, HIDDEN) }
             let content = tagvico.js.s(d, "content")
             if tagvico.text.len16(content) > 12000 { tagvico.js.with(d, "content", tagvico.js.text("${tagvico.text.clip(content, 12000)}\n[truncated]")) } else { d }
         }
@@ -205,6 +217,7 @@ fn tag_facts(t: std.json.Value, reason: str) -> std.json.Value {
 
 /// A failure in one of a few sentences that are safe to show and store.
 pub fn safe_error(e: tagvico.Fault) -> str {
+    if e.status == 409 && e.message == HIDDEN { return HIDDEN.clone() }
     if e.code == 401 || e.code == 403 || e.message.contains("credentials are not configured") || e.message.contains("personal Paperless token") { "Paperless access is not set up for you. Ask an owner to add your Paperless token." }
     else if e.code == 404 { "Paperless has no document or tag with that ID." }
     else if e.status == 400 && e.code == 0 && e.message.contains("connect") { "Paperless could not be reached. Check that it is running." }

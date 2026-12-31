@@ -199,12 +199,18 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
     }
     let db = tagvico.db.open(tagvico.conf.db_path())?
     defer db.close()
+    // With an open question about the Paperless, only what helps to settle it goes on.
+    if (a.at(0) == "api" || a.at(0) == "thumb") && !stays_open(a) { tagvico.guard.at_home(db, c.paperless_url())? }
     if keyed { return operations(a, c, db)? ?? fail absent(a) }
     let w = tagvico.household.of_user(db, user)?
     if household(a, c, db, w, user)? is .Some(out) { return out.clone() }
     if owner(a, c, db, w)? is .Some(out) { return out.clone() }
     if writes { may_write(w)? }
     operations(a, c, db)? ?? fail absent(a)
+}
+
+fn stays_open(a: Ask) -> bool {
+    match a.at(1) { "settings" | "paperless" | "providers" | "paperless-connection" => true, _ => a.path == "/api/navigation/household" }
 }
 
 fn may_write(w: tagvico.household.Workspace) fails { tagvico.Fault } {
@@ -354,9 +360,8 @@ fn navigation(c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Wo
     let api = c.paperless_url()
     let gate = tagvico.state.State.gate(api)
     // The question only the owner can answer; see `guard.blood`.
-    let known = tagvico.guard.confirmed()
-    let question: std.json.Value = if known == api || !(w.role == "owner") { .Null } else {
-        tagvico.js.obj([("address", tagvico.js.text(address(api))), ("previous", if known.is_empty() { .Null } else { tagvico.js.text(address(known)) })])
+    let question: std.json.Value = if tagvico.guard.confirmed(api) || !(tagvico.guard.home(db, api).status == "ok") || !(w.role == "owner") { .Null } else {
+        tagvico.js.obj([("address", tagvico.js.text(address(api)))])
     }
     tagvico.js.obj([
         ("household", tagvico.js.obj([("name", tagvico.js.text(w.name)), ("kind", tagvico.js.text(w.kind))])), ("currentMemberId", tagvico.js.text(w.member)), ("role", tagvico.js.text(w.role)),
@@ -416,6 +421,12 @@ fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household
         if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can manage installation settings.") }
         return .Some(json(if a.method == "GET" { tagvico.settings.show(c) } else { tagvico.settings.change(a.json(262144)?)? }))
     }
+    if a.is("GET", "/api/paperless-connection") || a.is("POST", "/api/paperless-connection") {
+        if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can manage the Paperless connection.") }
+        if a.method == "POST" { fail tagvico.Fault.not_ported("Answering whether a new address is the same Paperless") }
+        let home = tagvico.guard.home(db, c.paperless_url())
+        return .Some(json(tagvico.js.obj([("status", tagvico.js.text(home.status)), ("stored", if home.stored.is_empty() { .Null } else { tagvico.js.text(home.stored) }), ("configured", if home.configured.is_empty() { .Null } else { tagvico.js.text(home.configured) })])))
+    }
     if a.is("POST", "/api/blood/only-writer") {
         if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can confirm this.") }
         let body = a.json(8192)?
@@ -423,10 +434,8 @@ fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household
         // The answer is about the address the person saw, and it has to be a clear yes.
         if !(tagvico.js.get(body, "noOtherTagvico") == std.json.Value.Bool { value: true }) { fail tagvico.Fault.on_field(400, "noOtherTagvico", "Confirm that no other Tagvico works on this Paperless.") }
         if url.is_empty() || !(tagvico.js.s(body, "address") == address(url)) { fail tagvico.Fault.new(409, "The Paperless address changed in the meantime. Reload the page and look again.") }
-        let known = tagvico.guard.confirmed()
-        let same = tagvico.js.get(body, "sameArchive")
-        if !known.is_empty() && !(known == url) && !same.is_bool() { fail tagvico.Fault.on_field(400, "sameArchive", "Say whether this is the same archive at a new address.") }
-        tagvico.guard.confirm(url, !known.is_empty() && !(known == url) && same == std.json.Value.Bool { value: false })?
+        tagvico.guard.at_home(db, url)?
+        tagvico.guard.confirm(url)?
         // The next look would say so too, up to a second later.
         tagvico.state.State.shut_gate(tagvico.guard.CHECKING)
         return .Some(json(tagvico.js.obj([("ok", tagvico.js.yes(true))])))
@@ -606,8 +615,7 @@ fn details(db: tagvico.db.Conn, id: i64) -> std.json.Value needs { tagvico.db.Sq
 fn restore(c: tagvico.conf.Conf, db: tagvico.db.Conn, id: i64) needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs } fails { tagvico.Fault } {
     let want = original(db, id)? ?? fail tagvico.Fault.missing("No original snapshot is available")
     let api = tagvico.paperless.of_conf(c)?
-    let snap = db.row("SELECT snapshot_json, created_at FROM original_documents WHERE document_id = ?", [.I(id)])? ?? .Null
-    tagvico.guard.belongs(tagvico.js.s(snap, "created_at"))?
+    let snap = db.row("SELECT snapshot_json FROM original_documents WHERE document_id = ?", [.I(id)])? ?? .Null
     let before = api.get("/documents/$id/")?
     let r = tagvico.sync.patch_document(api, id, want, tagvico.js.parse(tagvico.js.s(snap, "snapshot_json")) ?? .Null) catch { e => fail tagvico.Fault.new(if e.status == 503 || e.status == 409 { e.status } else { 502 }, e.message) }
     let after = tagvico.js.get(r, "after")

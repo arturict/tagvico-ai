@@ -74,7 +74,39 @@ priv fn is_time(rest: str) -> bool {
     true
 }
 
-/// A document date as `YYYY-MM-DD` from ISO text, `dd.mm.yyyy` or `dd-mm-yyyy`.
+const MONTHS: [str; 36] = [
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+    "januar", "februar", "marz", "april", "mai", "juni", "juli", "august", "september", "oktober", "november", "dezember",
+    "janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre", "octobre", "novembre", "decembre",
+]
+
+/// The month a word means in English, German or French, also when shortened, or `""`. A word that
+/// fits two months, such as `Jui`, means neither.
+fn month(word: str) -> str {
+    let w = std.text.lower(word)
+    for (a, b) in [("ä", "a"), ("é", "e"), ("û", "u")] { w = w.replace(a, b) }
+    if w.ends_with(".") { w = w[0..w.len() - 1].clone() }
+    if w == "maerz" { w = "marz" }
+    if w.len() < 3 { return "" }
+    let out = ""
+    for i in 0..36u64 {
+        if !MONTHS[i].starts_with(w) { continue }
+        let n = two("${i % 12 + 1}")
+        if !out.is_empty() && !(out == n) { return "" }
+        out = n
+    }
+    out
+}
+
+/// `12`, `12.`, `1st` or `1er` as a day.
+fn day(word: str) -> str {
+    let d = word.clone()
+    for end in [".", "st", "nd", "rd", "th", "er"] { if d.ends_with(end) && d.len() > end.len() { d = d[0..d.len() - end.len()].clone(); break } }
+    if d.len() > 2 { "" } else { two(d) }
+}
+
+/// A document date as `YYYY-MM-DD`, from the spellings the current version knows too: ISO text,
+/// `dd.mm.yyyy`, a named month, and slashes or dashes where only one reading is possible.
 ///
 /// The whole text has to be one date: a range or anything else answers `.None`, and the date in
 /// Paperless stays as it is.
@@ -83,14 +115,24 @@ pub fn document_date(raw: str) -> Option<str> {
     if s.len() >= 10 && is_date(s[0..std.text.floor_char_boundary(s, 10)]) {
         return if s.len() == 10 || is_time(s[10..]) { .Some(s[0..10].clone()) } else { .None }
     }
-    for sep in [".", "-"] {
-        let p = s.split(sep)
-        if p.len() == 3 && p[2].len() == 4 && !p[0].is_empty() && p[0].len() <= 2 && !p[1].is_empty() && p[1].len() <= 2 {
-            let iso = "${p[2]}-${two(p[1])}-${two(p[0])}"
-            if is_date(iso) { return .Some(iso) }
-        }
+    let words = squash(s).split(" ")
+    let found = ""
+    if words.len() == 3 && words[2].len() == 4 {
+        let (d, m) = if month(words[0]).is_empty() { (words[0].clone(), words[1].clone()) } else { (words[1].clone(), words[0].clone()) }
+        if d.ends_with(",") { d = d[0..d.len() - 1].clone() }
+        if m.ends_with(",") { m = m[0..m.len() - 1].clone() }
+        if !month(m).is_empty() { found = "${words[2]}-${month(m)}-${day(d)}" }
     }
-    .None
+    for sep in [".", "-", "/"] {
+        let p = if sep == "." { s.replace(". ", ".").split(sep) } else { s.split(sep) }
+        if p.len() != 3 || p[2].len() != 4 || p[0].is_empty() || p[0].len() > 2 || p[1].is_empty() || p[1].len() > 2 { continue }
+        let a = (try std.text.parse_i64(p[0])).ok() ?? return .None
+        let b = (try std.text.parse_i64(p[1])).ok() ?? return .None
+        // With dots the day always comes first; otherwise 03/04 could be either.
+        if !(sep == ".") && a != b && a <= 12 && b <= 12 { return .None }
+        found = if !(sep == ".") && b > 12 { "${p[2]}-${two(p[0])}-${two(p[1])}" } else { "${p[2]}-${two(p[1])}-${two(p[0])}" }
+    }
+    if is_date(found) { .Some(found) } else { .None }
 }
 
 /// Seconds since 1970 from an HTTP `Date` header, or 0.
@@ -122,6 +164,9 @@ test "reads the date spellings documents use and rejects the rest" {
     assert document_date("2026-02-28T10:00:00+01:00") == .Some("2026-02-28")
     assert document_date("28.2.2026") == .Some("2026-02-28")
     assert document_date("28-02-2026") == .Some("2026-02-28")
+    for (said, stored) in [("12. März 2026", "2026-03-12"), ("12 mars 2026", "2026-03-12"), ("31st August 2026", "2026-08-31"), ("March 12, 2026", "2026-03-12"), ("1er février 2026", "2026-02-01"), ("3 Dez. 2026", "2026-12-03"),
+        ("31/03/2026", "2026-03-31"), ("03/31/2026", "2026-03-31"), ("4/4/2026", "2026-04-04"), ("1. 2. 2026", "2026-02-01")] { assert document_date(said) == .Some(stored.clone()) }
+    for bad in ["03/04/2026", "03-04-2026", "August 2026", "3 Jui 2026", "31 February 2026", "3 Ma 2026", "+1/22/2026", "2026", "1 2 2026"] { assert document_date(bad).is_none() }
     assert document_date("30.02.2026").is_none()
     assert document_date("2026-02-28 10:00") == .Some("2026-02-28")
     for bad in ["soon", "2026-01-01 to 2026-02-01", "2026-01-01/2026-02-01", "2026-01-01 2026-02-01", "2026-01-01x", "03.13.2026", "1.1.2026 - 2.1.2026", "1990"] { assert document_date(bad).is_none() }

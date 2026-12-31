@@ -102,7 +102,6 @@ fn day(v: std.json.Value) -> std.json.Value {
 
 fn push_now(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> str needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let action = tagvico.actions.need(db, household, id)?
-    tagvico.guard.belongs(tagvico.js.s(action, "created_at"))?
     let doc = tagvico.js.n(action, "paperlessDocumentId")
     let api = api_for(db, c, household, member)?
     let s = schema(c)?
@@ -146,7 +145,6 @@ pub fn push(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, 
 /// Takes status and due date from the document when somebody changed them in Paperless.
 pub fn pull(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let action = tagvico.actions.need(db, household, id)?
-    tagvico.guard.belongs(tagvico.js.s(action, "created_at"))?
     let api = api_for(db, c, household, member)?
     let s = schema(c)?
     let doc = api.document(tagvico.js.n(action, "paperlessDocumentId"), "id,custom_fields,tags")?
@@ -170,6 +168,7 @@ pub fn pull(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, 
 }
 
 pub fn reconcile(db: tagvico.db.Conn, c: tagvico.conf.Conf) -> (i64, i64, i64) needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    tagvico.guard.at_home(db, c.paperless_url())?
     let checked: i64 = 0
     let changed: i64 = 0
     let failed: i64 = 0
@@ -178,8 +177,6 @@ pub fn reconcile(db: tagvico.db.Conn, c: tagvico.conf.Conf) -> (i64, i64, i64) n
         let id = tagvico.js.s(t, "case_id")
         let who = tagvico.js.s(t, "member_id")
         let how = tagvico.js.s(t, "sync_status")
-        // Cases of a Paperless connected earlier stay as they are.
-        if (try tagvico.guard.belongs(tagvico.js.s(t, "created_at"))).is_err() { continue }
         if how == "pending" || how == "error" {
             if (try push(db, c, house, id, who)).is_ok() { checked += 1; changed += 1 } else { failed += 1 }
         } else {

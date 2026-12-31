@@ -142,7 +142,7 @@ pub fn answer(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Wo
 
 fn use_tool(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Workspace, session: str, tool: str, input: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let api = tagvico.sync.api_for(db, c, w.household, w.member)?
-    tagvico.tools.run(db, api, w, session, tool, input)?
+    tagvico.tools.run(db, c, api, w, session, tool, input)?
 }
 
 fn cited(text: str) -> Vec<i64> {

@@ -48,7 +48,8 @@ fn lock_path() -> str needs { tagvico.conf.Boot } { std.path.join(tagvico.conf.B
 
 // What this folder remembers
 
-/// `.tagvico-blood.json`: the Paperless a person confirmed, and the claims made from here.
+/// `.tagvico-blood.json`: the Paperless for which a person confirmed that no other Tagvico works
+/// on it, and the claims made from here.
 fn note_path() -> str needs { tagvico.conf.Boot } { std.path.join(tagvico.conf.Boot.data_dir(), ".tagvico-blood.json") }
 
 /// The number the file system gave the lock file. A copy of the folder has another one, so a
@@ -63,32 +64,75 @@ fn note() -> std.json.Value needs { tagvico.conf.Boot, std.sys.Fs } {
     if !id.is_empty() && tagvico.js.s(v, "folder") == id { v } else { tagvico.js.obj([("folder", tagvico.js.text(id))]) }
 }
 
-/// The address a person confirmed for this folder, or `""`.
-pub fn confirmed() -> str needs { tagvico.conf.Boot, std.sys.Fs } { tagvico.js.s(note(), "paperless") }
-
-/// Records that no other Tagvico works on the Paperless at `url`. `other` says that this is not
-/// the archive that was connected before; what was stored until now then stays away from it.
-pub fn confirm(url: str, other: bool) needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
-    let v = tagvico.js.with(note(), "paperless", tagvico.js.text(url))
-    if other { v = tagvico.js.with(v, "since", tagvico.js.text(tagvico.text.iso_now())) }
-    tagvico.conf.write_private(note_path(), v.encode())?
+fn write_note(key: str, v: std.json.Value) needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    tagvico.conf.write_private(note_path(), tagvico.js.with(note(), key, v).encode())?
 }
 
-/// Refuses to use something stored at `made` when it belongs to a Paperless connected earlier:
-/// the same document number is another document there.
-pub fn belongs(made: str) needs { tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
-    if from_before(made, tagvico.js.s(note(), "since")) {
-        fail tagvico.Fault.new(409, "This belongs to the Paperless that was connected before, so nothing was changed.")
+/// Whether a person said that no other Tagvico works on the Paperless at `url`.
+pub fn confirmed(url: str) -> bool needs { tagvico.conf.Boot, std.sys.Fs } { tagvico.js.s(note(), "confirmed") == archive(url) }
+pub fn confirm(url: str) needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } { write_note("confirmed", tagvico.js.text(archive(url)))? }
+
+// One data folder belongs to one Paperless
+
+/// What identifies a Paperless: its address without the differences in spelling.
+pub fn archive(url: str) -> str {
+    let t = tagvico.text.slashless(url)
+    if std.text.ascii_lower_str(t).ends_with("/api") { t = tagvico.text.slashless(t[0..t.len() - 4]) }
+    let from = ((try t.find("://")).ok() ?? return t) + 3
+    let scheme = std.text.ascii_lower_str(t[0..from].clone())
+    let host = tagvico.text.before(t[from..], "/")
+    let name = std.text.ascii_lower_str(host)
+    let usual = if scheme == "https://" { ":443" } else if scheme == "http://" { ":80" } else { "none" }
+    if name.ends_with(usual) { name = name[0..name.len() - usual.len()].clone() }
+    "$scheme$name${t[from + host.len()..]}"
+}
+
+/// How the Paperless in Settings relates to the one whose documents are stored here.
+pub struct Home { pub status: str, pub stored: str, pub configured: str }
+
+/// Reads the one row of `paperless_identity`, which both versions share. The records in
+/// `documents.db` name documents by number, and the same number is another document in another
+/// archive. Without a row the folder is given to the configured address. Nothing else here ever
+/// changes it: only the current version asks what a new address means.
+pub fn home(db: tagvico.db.Conn, url: str) -> Home needs { tagvico.db.Sqlite } {
+    let configured = archive(url)
+    match (try identity(db, configured)) {
+        .Ok(.Null) => Home { status: "none", stored: "", configured }
+        .Ok(row) => {
+            let stored = tagvico.js.s(row, "address")
+            let whole = tagvico.js.s(row, "kinds") == "text integer" && tagvico.js.n(row, "generation") > 0
+            Home { status: if stored.is_empty() || !whole { "unreadable" } else if stored == configured { "ok" } else { "changed" }, stored, configured }
+        }
+        .Err(_) => Home { status: "unreadable", stored: "", configured }
     }
 }
 
-/// The clock counts whole seconds, so the same second counts as before.
-fn from_before(made: str, since: str) -> bool {
-    !since.is_empty() && !made.is_empty() && !(std.text.cmp(moment(made), moment(since)) is .Greater)
+fn identity(db: tagvico.db.Conn, configured: str) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let read = "SELECT address, generation, typeof(address) || ' ' || typeof(generation) AS kinds FROM paperless_identity WHERE id = 1"
+    if db.count("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'paperless_identity'")? > 0 {
+        if db.row(read, [])? is .Some(row) { return row.clone() }
+    }
+    if configured.is_empty() { return .Null }
+    db.script("CREATE TABLE IF NOT EXISTS paperless_identity (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  address TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  confirmed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)")?
+    let _ = db.run("INSERT OR IGNORE INTO paperless_identity (id, address, generation) VALUES (1, ?, 1)", [tagvico.db.t(configured)])?
+    db.row(read, [])? ?? .Null
 }
 
-/// SQLite and ISO spellings of a time, made comparable.
-fn moment(t: str) -> str { tagvico.text.clip(t.replace("T", " "), 19) }
+/// Refuses all work while the stored records may belong to another Paperless. The answer holds for
+/// as long as the caller stays with this `url`: while this program runs, nobody changes the row.
+pub fn at_home(db: tagvico.db.Conn, url: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let h = home(db, url)
+    match h.status {
+        "changed" => fail tagvico.Fault.new(409, "The records in this data folder belong to the Paperless at ${tagvico.providers.public_url(h.stored)}, but Settings name ${tagvico.providers.public_url(h.configured)}. Nothing is read, analysed or changed until that is settled. Set the old address again, or start the current version and answer there whether it is the same Paperless; the Blood version cannot ask that yet.")
+        "unreadable" => fail tagvico.Fault.new(503, "Tagvico cannot read which Paperless the records in this data folder belong to, so nothing is read, analysed or changed. Restore the data folder from a copy.")
+        _ => {}
+    }
+}
 
 // Claims
 
@@ -162,7 +206,7 @@ fn judge(claims: Vec<Claim>, now: i64, mine: str, settled: bool) -> Step {
 }
 
 /// What the guard knows between two looks.
-pub struct Watch { url: str = "", token: str = "", id: str = "", tag: i64 = 0, since: i64 = 0, settled: bool = false, next: i64 = 0, said: str = "" }
+pub struct Watch { url: str = "", home: str = "", token: str = "", id: str = "", tag: i64 = 0, since: i64 = 0, settled: bool = false, next: i64 = 0, said: str = "" }
 
 pub const CHECKING: str = "Tagvico is checking that no other Blood version writes to this Paperless. This takes a little over a minute after a start."
 const TAKEN: str = "Another Blood version of Tagvico uses this Paperless. Tagvico only reads until that one stops. If it crashed, or if this one did, the claim ends by itself within 5 minutes."
@@ -196,7 +240,7 @@ fn Watch.make(mut w: Watch, server: i64) needs { http.Client, tagvico.conf.Boot,
     let from = if known.len() > 19 { known.len() - 19 } else { 0 }
     known = known[from..].to_vec()
     known.push(id.clone())
-    tagvico.conf.write_private(note_path(), tagvico.js.with(note(), "claims", tagvico.js.strings(known)).encode())?
+    write_note("claims", tagvico.js.strings(known))?
     w.id = id.clone()
     // Without an owner, so that every Paperless user a Tagvico may work as can see it.
     let body = tagvico.js.obj([("name", tagvico.js.text(name_of(id, server + LEASE))), ("color", tagvico.js.text("#7a1f2b")), ("matching_algorithm", tagvico.js.num(0)), ("is_inbox_tag", tagvico.js.yes(false)), ("owner", .Null)])
@@ -215,8 +259,14 @@ fn tidy(api: tagvico.paperless.Api, claims: Vec<Claim>, server: i64, mine: str) 
     for c in claims { if !(c.id == mine) && c.ends < server && c.documents == 0 && known.contains(c.id) { drop_claim(api, c.tag, c.id) } }
 }
 
+fn settled(url: str) needs { tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    let db = tagvico.db.open(tagvico.conf.db_path())?
+    defer db.close()
+    at_home(db, url)?
+}
+
 /// One look. Opens or closes the write gate; a failure closes it too.
-pub fn Watch.look(mut w: Watch) needs { http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn Watch.look(mut w: Watch) needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let now = tagvico.text.now()
     let c = tagvico.conf.load()
     let api: Option<tagvico.paperless.Api> = if c.configured() { (try tagvico.paperless.of_conf(c)).ok() } else { .None }
@@ -231,7 +281,16 @@ pub fn Watch.look(mut w: Watch) needs { http.Client, tagvico.state.State, tagvic
         w = Watch { url: a.url.clone(), said: w.said.clone() }
     }
     w.token = a.token.clone()
-    if !(confirmed() == a.url) {
+    // The row cannot change while this program runs, so once it fits it is not read again.
+    if !(w.home == a.url) && now >= w.next {
+        w.next = now + LOOK
+        match (try settled(a.url)) {
+            .Ok(_) => { w.home = a.url.clone(); w.next = 0 }
+            .Err(e) => { w.shut(e.message); w.leave() }
+        }
+    }
+    if !(w.home == a.url) { return }
+    if !confirmed(a.url) {
         tagvico.state.State.shut_gate(ASK)
         if w.tag > 0 { w.leave() }
         w.shut(ASK)
@@ -323,10 +382,27 @@ test "only one claim counts" {
     assert judge([Claim { tag: 5, id: "a", ends: 1300, documents: 1 }], 1000, "a", true) == .GiveUp
 }
 
-test "times are comparable in both spellings" {
-    assert moment("2026-12-31T10:00:00Z") == "2026-12-31 10:00:00"
-    assert from_before("2026-12-31 09:59:59", "2026-12-31T10:00:00.000Z")
-    assert from_before("2026-12-31 10:00:00", "2026-12-31T10:00:00Z")
-    assert !from_before("2026-12-31 10:00:01", "2026-12-31T10:00:00Z")
-    assert !from_before("2026-12-31 10:00:01", "")
+test "knows a Paperless by its address" {
+    assert archive("http://Paperless:80/api/") == "http://paperless"
+    assert archive(" HTTPS://Host.example:443/Sub/api// ") == "https://host.example/Sub"
+    assert archive("http://paperless:8000") == "http://paperless:8000"
+}
+
+test "a data folder belongs to the first Paperless it worked with" {
+    provide { tagvico.db.Sqlite } {
+        let db = tagvico.db.open(":memory:", true)?
+        assert home(db, "").status == "none"
+        assert home(db, "http://a/api").status == "ok"
+        assert home(db, "http://A:80/").status == "ok"
+        let other = home(db, "http://b/api")
+        assert other.status == "changed" && other.stored == "http://a" && other.configured == "http://b"
+        assert (try at_home(db, "http://a/api")).is_ok() && (try at_home(db, "http://b/api")).is_err()
+        for bad in ["generation = 0", "generation = 'x'", "generation = 1.5", "address = ''", "address = x'00', generation = 1"] {
+            db.script("UPDATE paperless_identity SET $bad")?
+            assert home(db, "http://a/api").status == "unreadable"
+        }
+        db.script("DROP TABLE paperless_identity; CREATE TABLE paperless_identity (id INTEGER)")?
+        assert home(db, "http://a/api").status == "unreadable"
+        db.close()
+    }
 }

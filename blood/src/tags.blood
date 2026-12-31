@@ -137,12 +137,27 @@ pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless
         }
         if id > 0 && !ids.contains(id) { ids.push(id) }
     }
-    let mark = c.get("AI_PROCESSED_TAG_NAME")
+    let mark = c.or("AI_PROCESSED_TAG_NAME", "ai-processed")
     if c.on("ADD_AI_PROCESSED_TAG", false) && !mark.trim().is_empty() {
         let id = resolve(api, mark.trim(), true)?
         if id > 0 && !ids.contains(id) { ids.push(id) }
     }
     ids
+}
+
+/// The ids of the ignore tags from Settings, always fresh: a tag can be renamed and made anew.
+pub fn ignored(c: tagvico.conf.Conf, api: tagvico.paperless.Api) -> Vec<i64> needs { tagvico.conf.Boot, http.Client } fails { tagvico.Fault } {
+    let names = c.list("IGNORE_TAGS")
+    let out: Vec<i64> = []
+    if names.is_empty() { return out }
+    for t in api.all("/tags/")? { for name in names { if tagvico.text.same(tagvico.js.s(t, "name"), name) { out.push(tagvico.js.n(t, "id")) } } }
+    out
+}
+
+pub fn refuse_ignored(skip: Vec<i64>, document: std.json.Value) fails { tagvico.Fault } {
+    for t in tagvico.js.ints(tagvico.js.arr(document, "tags")) {
+        if skip.contains(t) { fail tagvico.Fault.new(409, "This document has an ignore tag, so nothing was changed. Remove the tag in Paperless first.") }
+    }
 }
 
 test "keeps to the vocabulary and the limit" {

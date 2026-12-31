@@ -6,7 +6,7 @@ fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 fn nap() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(1)) }
 fn stopping() -> bool needs { tagvico.state.State } { !tagvico.state.State.get("stop").is_empty() }
 /// Runs until the server stops: keeps the claim on Paperless and the write gate; see `guard.blood`.
-pub fn guard() needs { http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn guard() needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let w = tagvico.guard.Watch {}
     while !stopping() {
         w.look()

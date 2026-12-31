@@ -147,19 +147,16 @@ function login() {
 /* ---------- frame ---------- */
 
 /** What Tagvico cannot find out by itself. Until it is answered, nothing is written. */
-function onlyWriter({ address, previous }) {
-  const confirm = (sameArchive) => async () => {
-    await api('POST', '/api/blood/only-writer', { address, noOtherTagvico: true, sameArchive });
+function onlyWriter({ address }) {
+  const confirm = async () => {
+    await api('POST', '/api/blood/only-writer', { address, noOtherTagvico: true });
     say('Thank you. Tagvico checks for about a minute, then it can write.');
     await frame();
   };
   return h('div', { className: 'lock sole', role: 'status' },
     h('strong', {}, 'Tagvico only reads for now.'),
     h('p', {}, `Does another Tagvico work on the Paperless at ${address}? This version cannot see a current version that uses another data folder. Two at once could undo each other's changes, so stop the other one first.`),
-    previous && h('p', {}, `Before, this Tagvico worked with ${previous}. If ${address} is another archive, actions, suggestions and approvals from before stay away from it.`),
-    h('div', { className: 'row' }, previous
-      ? [button('No other Tagvico, same archive', confirm(true)), button('No other Tagvico, different archive', confirm(false))]
-      : button('No other Tagvico works on it', confirm())));
+    h('div', { className: 'row' }, button('No other Tagvico works on it', confirm)));
 }
 
 const PAGES = { companion: ['Chat', chat], inbox: ['Inbox', inbox], actions: ['Actions', actions], history: ['History', past], household: ['Household', household], settings: ['Settings', settings] };
@@ -284,12 +281,12 @@ async function inbox(main, reload) {
     h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Inbox'), nav.role !== 'viewer' && button('Scan now', async () => {
       say('Scanning. This can take a while.');
       const done = await api('POST', '/api/scan/now', {});
-      say(done.message || `${done.stagedForReview || 0} new suggestions, ${done.failed || 0} failed`);
+      say(done.error ? `The scan stopped: ${done.error}` : `${done.stagedForReview || 0} new suggestions, ${done.failed || 0} failed`);
       await reload();
     })),
     h('section', { className: 'stack' }, h('h2', {}, 'Filing suggestions'), queue.suggestions.length ? queue.suggestions.map((row) => h('article', { className: 'card' },
       h('div', { className: 'row' }, thumb(row.document_id), h('div', { className: 'grow' }, h('h2', {}, row.title || `Document ${row.document_id}`), docLink(row.document_id, 'Open in Paperless'))),
-      changes(readable(row.diff)), row.last_error && h('p', { className: 'bad' }, row.last_error),
+      changes(readable(row.diff)), row.proposed_metadata?.unclear?.length > 0 && h('p', { className: 'warn' }, `Check by hand, not saved: ${row.proposed_metadata.unclear.join('; ')}`), row.last_error && h('p', { className: 'bad' }, row.last_error),
       queue.canMutate ? h('div', { className: 'row' }, button('Apply', decide(row, 'apply', 'Applied in Paperless'), 'main'), button('Reject', decide(row, 'reject', 'Rejected. The document stays as it is.'))) : empty('An owner or adult decides this.')))
       : empty(queue.reviewMode ? 'Nothing waits for review.' : 'Automatic mode is on, so new filing is applied without a review.')),
     h('section', { className: 'stack' }, h('h2', {}, 'Proposed by the assistant'), approvals.length ? approvals.map((entry) => approval(entry, reload)) : empty('No open proposals.')));
