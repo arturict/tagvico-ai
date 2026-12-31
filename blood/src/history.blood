@@ -51,12 +51,12 @@ pub fn keep_original(db: tagvico.db.Conn, doc: i64, snap: std.json.Value) needs 
          or_null(tagvico.js.get(snap, "owner")), tagvico.db.t(snap.encode())])?
 }
 
-pub fn add(db: tagvico.db.Conn, doc: i64, tags: std.json.Value, title: str, correspondent: str, diff: std.json.Value, source: str, metadata: std.json.Value, metrics: std.json.Value) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+pub fn add(db: tagvico.db.Conn, doc: i64, tags: std.json.Value, title: str, correspondent: str, diff: std.json.Value, source: str, metadata: std.json.Value, metrics: std.json.Value, event: str = "processed") needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
     let _ = db.run("INSERT INTO history_documents
       (document_id, tags, title, correspondent, diff, event_type, source, metadata_json, metrics_json)
-      VALUES (?, ?, ?, ?, ?, 'processed', ?, ?, ?)",
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [.I(doc), tagvico.db.t(tags.encode()), or_null(tagvico.js.text(title)), or_null(tagvico.js.text(correspondent)), tagvico.db.t(diff.encode()),
-         tagvico.db.t(source), tagvico.db.t(metadata.encode()), tagvico.db.t((if metrics.is_null() { tagvico.js.obj([]) } else { metrics.clone() }).encode())])?
+         tagvico.db.t(event), tagvico.db.t(source), tagvico.db.t(metadata.encode()), tagvico.db.t((if metrics.is_null() { tagvico.js.obj([]) } else { metrics.clone() }).encode())])?
 }
 
 pub fn add_metrics(db: tagvico.db.Conn, doc: i64, m: std.json.Value) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {

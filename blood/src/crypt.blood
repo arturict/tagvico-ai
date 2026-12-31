@@ -13,7 +13,7 @@ const CRYPT_DATA: u64 = 32768
 const SALT_ALPHABET: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 /// Checked when the account does not exist, so a wrong name takes as long as a wrong password.
-const DUMMY_HASH: str = "$$2b$$10$$abcdefghijklmnopqrstuuK5bG3BkWq2T0V8r1qzXn6mYcJd4eLhS"
+const DUMMY_HASH: str = "$$2b$$15$$X0Ot96xlnEbfEzJqW53ib.we7dXC1U.dmhxPQUtrdlPK7a2cAMdDS"
 
 priv fn nul(s: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1)
@@ -45,10 +45,10 @@ pub fn verify_password(password: str, stored: Option<str>) -> bool needs { Bcryp
     stored.is_some() && std.crypto.ct_eq(got, known)
 }
 
-/// A `$2b$` hash with cost 10, the format and cost the current version writes.
-pub fn hash_password(password: str) -> str needs { Bcrypt, std.sys.Random } fails { tagvico.Fault } {
+/// A `$2b$` hash, by default with the cost 15 the current version uses for its owner account.
+pub fn hash_password(password: str, cost: u64 = 15) -> str needs { Bcrypt, std.sys.Random } fails { tagvico.Fault } {
     let raw = random(16)?
-    let setting = "$$2b$$10$$"
+    let setting = "$$2b$$$cost$$"
     let acc: u64 = 0
     let bits: u64 = 0
     for byte in raw {
@@ -176,7 +176,7 @@ test "accepts bcryptjs hashes and writes ones of the same kind" {
         assert !verify_password("x", .Some("plaintext"))
         // The dummy must be a hash libcrypt really computes, or unknown names would answer faster.
         assert bcrypt("x", DUMMY_HASH).is_some()
-        let ours = hash_password("s3cret")?
+        let ours = hash_password("s3cret", 10)?
         assert ours.starts_with("$$2b$$10$$") && ours.len() == 60
         assert verify_password("s3cret", .Some(ours.clone()))
         assert !verify_password("s3cret\0x", .Some(ours.clone()))

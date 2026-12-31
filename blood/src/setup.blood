@@ -1,0 +1,122 @@
+/// First setup, and the Paperless checks it shares with Settings.
+namespace tagvico.setup
+
+/// Opens the database, makes it when it is new, and refuses one this version does not know.
+pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+    let path = tagvico.conf.db_path()
+    let there = std.sys.Fs.exists(path) catch { _e => fail tagvico.Fault.new(500, "Cannot read $path") }
+    let db = tagvico.db.open(path, true)?
+    defer db.close()
+    let version = db.count("PRAGMA user_version")?
+    if version == tagvico.db.SCHEMA_VERSION { return }
+    let tables = db.count("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")?
+    if there && (tables > 0 || version > 0) {
+        fail tagvico.Fault.new(409, "This database has version $version, and the Blood version only works with version ${tagvico.db.SCHEMA_VERSION}. Nothing was changed. Start the current Tagvico version once so it can upgrade the database, then switch again.")
+    }
+    let _ = db.rows("PRAGMA journal_mode=WAL")?
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    db.script(tagvico.db.SCHEMA_SQL)?
+    db.script("PRAGMA user_version = ${tagvico.db.SCHEMA_VERSION}")?
+    db.script("COMMIT")?
+}
+
+fn loopback(raw: str) -> bool { raw == "127.0.0.1" || raw == "::1" || raw == "::ffff:127.0.0.1" }
+
+/// Setup from a browser needs an address only this machine reaches, or an explicit yes.
+pub fn allowed() -> bool needs { tagvico.conf.Boot, std.sys.Fs } {
+    let c = tagvico.conf.load()
+    c.get("ALLOW_REMOTE_SETUP") == "yes" || loopback(c.get("TAGVICO_AI_BIND_ADDRESS"))
+}
+
+pub struct Check { pub ok: bool, pub status: u16, pub message: str, pub user: i64, pub version: str }
+
+/// Whether Paperless accepts a token, and whose it is.
+pub fn token(url: str, token: str) -> Check needs { http.Client } {
+    if url.is_empty() { return Check { ok: false, status: 0, message: "Set the Paperless address under Settings, Paperless first.", user: 0, version: "" } }
+    let api = tagvico.paperless.Api { url: url.clone(), token: token.clone() }
+    let r = api.raw(.Get, "/documents/?page_size=1", .None, 8000)
+    if r.status == 401 || r.status == 403 { return Check { ok: false, status: r.status, message: "Paperless did not accept this token. Copy it again from your Paperless profile.", user: 0, version: "" } }
+    if r.status == 0 { return Check { ok: false, status: 0, message: "Could not reach Paperless to check this token. Check the Paperless address.", user: 0, version: "" } }
+    if !r.ok() || !tagvico.js.has(r.body, "results") { return Check { ok: false, status: r.status, message: "Paperless answered with status ${r.status}. Check the Paperless address.", user: 0, version: "" } }
+    let me = api.raw(.Get, "/ui_settings/", .None, 8000)
+    let version = tagvico.js.s(api.raw(.Get, "/status/", .None, 8000).body, "pngx_version")
+    Check { ok: true, status: 200, message: "", user: tagvico.js.n(tagvico.js.get(me.body, "user"), "id"), version }
+}
+
+/// Users of this Paperless, or `.None` when the token may not list them.
+pub fn users(url: str, token: str) -> Option<Vec<std.json.Value>> needs { http.Client } {
+    if url.is_empty() || token.is_empty() { return .None }
+    let r = (tagvico.paperless.Api { url: url.clone(), token: token.clone() }).raw(.Get, "/users/?page_size=200", .None, 8000)
+    if !r.ok() { return .None }
+    let out: Vec<std.json.Value> = []
+    for u in tagvico.js.arr(r.body, "results") { out.push(tagvico.js.obj([("id", tagvico.js.get(u, "id")), ("username", tagvico.js.get(u, "username"))])) }
+    .Some(out)
+}
+
+fn name_ok(name: str) -> bool {
+    if name.len() < 3 || name.len() > 80 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// The first setup: checks Paperless and the provider, saves both, creates the owner.
+pub fn run(body: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    if !allowed() { fail tagvico.Fault.new(403, "Setup through the web application is disabled. Use a loopback-only bind or set ALLOW_REMOTE_SETUP=yes temporarily to opt in.") }
+    if tagvico.conf.load().configured() { fail tagvico.Fault.new(409, "Initial setup is complete. Continue from Settings.") }
+    let paperless = tagvico.js.get(body, "paperless")
+    let provider = tagvico.js.get(body, "provider")
+    let account = tagvico.js.get(body, "account")
+    let url = tagvico.conf.api_url(tagvico.providers.checked_url(tagvico.js.s(paperless, "baseUrl"), "paperless.baseUrl")?)
+    let key = tagvico.js.s(paperless, "token").trim().clone()
+    if key.is_empty() || key.len() > 4096 { fail tagvico.Fault.on_field(400, "paperless.token", "Enter a Paperless API token.") }
+    let username = tagvico.js.s(account, "username").trim().clone()
+    let password = tagvico.js.s(account, "password")
+    if !name_ok(username) { fail tagvico.Fault.on_field(400, "account.username", "Use 3 to 80 letters, digits, dots, dashes or underscores.") }
+    if tagvico.text.len16(password) < 12 || tagvico.text.len16(password) > 200 { fail tagvico.Fault.on_field(400, "account.password", "Use 12 to 200 characters.") }
+    if !(password == tagvico.js.s(account, "confirmPassword")) { fail tagvico.Fault.on_field(400, "account.confirmPassword", "Passwords do not match") }
+    let id = tagvico.js.s(provider, "instanceId")
+    let p = tagvico.providers.need(id)?
+    let model = tagvico.js.s(provider, "modelId").trim().clone()
+    if model.is_empty() || model.len() > 200 { fail tagvico.Fault.on_field(400, "provider.modelId", "Choose a model.") }
+    let save: Vec<(str, str)> = tagvico.providers.to_env(id, tagvico.js.get(provider, "values"))?
+    // One setup at a time: two owners must never both be the first.
+    if !tagvico.state.State.begin("setup") { fail tagvico.Fault.new(409, "Initial setup is already running. Wait for it to finish.") }
+    defer { tagvico.state.State.drop("setup") }
+    let db = tagvico.db.open(tagvico.conf.db_path())?
+    defer db.close()
+    if db.count("SELECT COUNT(*) FROM users")? > 0 {
+        tagvico.conf.save([("TAGVICO_AI_INITIAL_SETUP", "yes")])?
+        fail tagvico.Fault.new(409, "Initial setup is complete. Continue from Settings.")
+    }
+    if !token(url, key).ok { fail tagvico.Fault.on_field(400, "paperless", "Paperless-ngx connection failed. Please check URL and Token.") }
+    for (k, v) in [
+        ("PAPERLESS_API_URL", url), ("PAPERLESS_API_TOKEN", key), ("PAPERLESS_USERNAME", tagvico.text.clip(tagvico.js.s(paperless, "username").trim(), 120)),
+        ("AI_PROVIDER", id.clone()), ("COMPANION_PROVIDER", id), ("AI_MODEL", model.clone()), (p.model_env.clone(), model), ("AI_REASONING_EFFORT", "auto"), ("TAGVICO_UI_MANAGED_AI_SELECTION", "yes"),
+        ("SCAN_INTERVAL", "*/30 * * * *"), ("DISABLE_AUTOMATIC_PROCESSING", "yes"), ("TAGVICO_WRITE_MODE", "review"),
+        ("CONTROLLED_TAGGING_ENABLED", "no"), ("TAG_GROUPS_JSON", "[]"), ("TAGS", ""), ("PROCESS_PREDEFINED_DOCUMENTS", "no"),
+        ("ACTIVATE_TAGGING", "yes"), ("ACTIVATE_CORRESPONDENTS", "yes"), ("ACTIVATE_DOCUMENT_TYPE", "yes"), ("ACTIVATE_TITLE", "yes"), ("ACTIVATE_CUSTOM_FIELDS", "no"), ("ACTIVATE_OWNER_ASSIGNMENT", "yes"),
+    ] { save.push((k.clone(), v.clone())) }
+    let c = tagvico.conf.of_pairs(save)
+    let m = tagvico.ai.of_conf(c)?
+    if !tagvico.providers.probe(m) {
+        fail tagvico.Fault.on_field(400, "provider", "${p.name} connection failed. Check the address, key and model. The model must support tool calls.")
+    }
+    if tagvico.conf.load().get("API_KEY").is_empty() { save.push(("API_KEY", std.enc.hex_str(tagvico.crypt.random(64)?))) }
+    save.push(("TAGVICO_AI_INITIAL_SETUP", "no"))
+    tagvico.conf.save(save)?
+    tagvico.conf.save_write_mode("review")?
+    let hash = tagvico.crypt.hash_password(password)?
+    let _ = db.run("INSERT INTO users (username, password) VALUES (?, ?)", [tagvico.db.t(username), tagvico.db.t(hash)])?
+    // Only now is the installation complete; a crash before this line leaves setup open.
+    tagvico.conf.save([("TAGVICO_AI_INITIAL_SETUP", "yes")])?
+    tagvico.js.obj([("success", tagvico.js.yes(true)), ("message", tagvico.js.text("Configuration saved successfully.")), ("restart", tagvico.js.yes(false))])
+}
+
+test "setup stays closed to the network unless allowed" {
+    assert loopback("127.0.0.1") && loopback("::1") && !loopback("0.0.0.0") && !loopback("")
+    assert name_ok("artur.f") && !name_ok("ab") && !name_ok("a b c")
+}

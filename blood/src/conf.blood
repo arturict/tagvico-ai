@@ -56,6 +56,9 @@ pub fn load() -> Conf needs { Boot, std.sys.Fs } {
     Conf { saved: parse_env(text) }
 }
 
+/// Settings that are not saved yet, to try them out.
+pub fn of_pairs(pairs: Vec<(str, str)>) -> Conf { Conf { saved: pairs.clone() } }
+
 pub fn Conf.saved_value(c: Conf, name: str) -> Option<str> {
     let out: Option<str> = .None
     for (k, v) in c.saved { if k == name { out = .Some(v.clone()) } }
@@ -238,7 +241,7 @@ pub fn save(patch: Vec<(str, str)>) needs { Boot, std.sys.Fs, std.sys.Random } f
 
 /// The secret that signs sessions and seals stored tokens; made on first start.
 pub fn session_secret() -> str needs { Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
-    let given = Boot.env("JWT_SECRET")
+    let given = load().get("JWT_SECRET")
     if !given.is_empty() {
         if given.len() < 32 { fail tagvico.Fault.new(500, "JWT_SECRET must contain at least 32 characters") }
         return given

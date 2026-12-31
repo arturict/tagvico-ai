@@ -1,0 +1,622 @@
+/// The web server: who may ask what, and which module answers.
+namespace tagvico.web
+
+/// One request, copied out of the server's types.
+pub struct Ask {
+    method: str
+    path: str
+    seg: Vec<str>
+    query: str
+    host: str
+    origin: str
+    cookie: str
+    bearer: str
+    api_key: str
+    secure: bool
+    body: str
+}
+
+pub struct Answer { status: u16, kind: str, text: str, raw: Vec<u8> = [], headers: Vec<(str, str)> = [] }
+
+const JSON: str = "application/json"
+
+fn json(v: std.json.Value, status: u16 = 200) -> Answer { Answer { status, kind: JSON.clone(), text: v.encode() } }
+fn error(status: u16, message: str) -> Answer { json(tagvico.js.obj([("error", tagvico.js.text(message))]), status) }
+fn go(to: str, status: u16 = 307) -> Answer { Answer { status, kind: "text/plain; charset=utf-8", text: "", headers: [("Location", to.clone())] } }
+fn refused(e: tagvico.Fault) -> Answer {
+    let o = std.json.object()
+    o.push("error", tagvico.js.text(e.message))
+    if !e.field.is_empty() { o.push("field", tagvico.js.text(e.field)) }
+    json(o.finish(), e.status)
+}
+
+/// Whether the request is `method` on `pattern`, where `*` stands for one segment.
+fn Ask.is(a: Ask, method: str, pattern: str) -> bool {
+    if !(a.method == method) { return false }
+    let want = pattern.split("/")
+    if want.len() != a.seg.len() + 1 { return false }
+    for i in 0..a.seg.len() { if !(want[i + 1] == "*" || want[i + 1] == a.seg[i]) { return false } }
+    true
+}
+
+fn Ask.at(a: Ask, i: u64) -> str { a.seg.get_cloned(i) ?? "" }
+fn Ask.id(a: Ask, i: u64) -> i64 { let n = (try std.text.parse_i64(a.at(i))).ok() ?? 0; if n > 0 { n } else { 0 } }
+fn Ask.param(a: Ask, name: str) -> str { std.url.query_param(a.query, name) ?? "" }
+fn Ask.number(a: Ask, name: str, fallback: i64) -> i64 { (try std.text.parse_i64(a.param(name))).ok() ?? fallback }
+
+fn Ask.json(a: Ask, limit: u64 = 131072) -> std.json.Value fails { tagvico.Fault } {
+    if a.body.len() > limit { fail tagvico.Fault.new(413, "Request body is too large") }
+    if a.body.is_empty() { fail tagvico.Fault.bad("A JSON request body is required") }
+    tagvico.js.parse(a.body) ?? fail tagvico.Fault.bad("Request body must contain valid JSON")
+}
+
+/// A page on another site must not act with this browser's session.
+fn Ask.same_origin(a: Ask) fails { tagvico.Fault } {
+    if a.origin.is_empty() { return }
+    let host = tagvico.text.before(a.origin.replace("https://", "").replace("http://", ""), "/")
+    if a.host.is_empty() || !(host == a.host) { fail tagvico.Fault.new(403, "Cross-origin request rejected") }
+}
+
+fn session(a: Ask) -> Option<tagvico.crypt.Session> needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    let token = if a.cookie.is_empty() { a.bearer.clone() } else { a.cookie.clone() }
+    if token.is_empty() { return .None }
+    tagvico.crypt.verify_session(tagvico.conf.session_secret()?, token, tagvico.text.now())
+}
+
+fn has_key(a: Ask, c: tagvico.conf.Conf) -> bool needs { tagvico.conf.Boot } {
+    let key = c.get("API_KEY")
+    !key.is_empty() && std.crypto.ct_eq(a.api_key, key)
+}
+
+fn cookie(value: str, seconds: u64, secure: bool) -> (str, str) {
+    ("Set-Cookie", http.Cookie.format("jwt", value, http.CookieOptions { secure, max_age: .Some(seconds) }) ?? "jwt=; Max-Age=0; Path=/")
+}
+
+fn secure_cookie(a: Ask) -> bool needs { tagvico.conf.Boot, std.sys.Fs } {
+    let mode = tagvico.conf.load().get("COOKIE_SECURE_MODE")
+    mode == "always" || (!(mode == "never") && a.secure)
+}
+
+const WINDOW: i64 = 900
+const TRIES: i64 = 10
+
+fn login(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    a.same_origin()?
+    let body = a.json()?
+    let username = tagvico.js.s(body, "username")
+    let password = tagvico.js.s(body, "password")
+    let otp = tagvico.js.s(body, "otp")
+    if username.is_empty() || password.is_empty() { fail tagvico.Fault.bad("Username and password are required") }
+    if tagvico.text.len16(username) > 100 || tagvico.text.len16(password) > 1024 || tagvico.text.len16(otp) > 20 { fail tagvico.Fault.bad("Sign-in fields are too long") }
+    let now = tagvico.text.now()
+    let key = "try:${tagvico.text.clip(std.text.lower(username.trim()), 100)}"
+    // Counted before the slow password check, so parallel guesses cannot slip past the limit.
+    if tagvico.state.State.tally(key, now, WINDOW, true) > TRIES { fail tagvico.Fault.new(429, "Too many failed sign-in attempts. Try again in 15 minutes") }
+    let db = tagvico.db.open(tagvico.conf.db_path())?
+    defer db.close()
+    let row = db.row("SELECT * FROM users WHERE username = ?", [tagvico.db.t(username)])? ?? .Null
+    if !tagvico.crypt.verify_password(password, tagvico.js.opt(row, "password")) { fail tagvico.Fault.new(401, "Invalid credentials") }
+    if tagvico.js.b(row, "mfa_enabled") && !tagvico.crypt.verify_totp(tagvico.js.s(row, "mfa_secret"), otp, now) { fail tagvico.Fault.new(401, "A valid six-digit MFA code is required") }
+    tagvico.state.State.drop(key)
+    let token = tagvico.crypt.sign_session(tagvico.conf.session_secret()?, tagvico.js.n(row, "id"), tagvico.js.s(row, "username"), now)
+    let out = json(tagvico.js.obj([("ok", tagvico.js.yes(true))]))
+    out.headers.push(cookie(token, 86400, secure_cookie(a)))
+    out
+}
+
+fn logout(a: Ask) -> Answer needs { tagvico.conf.Boot, std.sys.Fs } {
+    let out = go("/login", 303)
+    out.headers.push(cookie("", 0, secure_cookie(a)))
+    out
+}
+
+pub fn health() -> Answer needs { tagvico.conf.Boot, tagvico.state.State, std.sys.Fs } {
+    let gate = tagvico.state.State.get("gate")
+    json(tagvico.js.obj([
+        ("status", tagvico.js.text("healthy")), ("configured", tagvico.js.yes(tagvico.conf.load().configured())), ("version", tagvico.js.text(tagvico.VERSION)),
+        ("schemaVersion", tagvico.js.num(tagvico.db.SCHEMA_VERSION)), ("backend", tagvico.js.text("healthy")),
+        ("engine", tagvico.js.text("blood")), ("preAlpha", tagvico.js.yes(true)), ("bloodVersion", tagvico.js.text(tagvico.TOOLCHAIN)), ("paperlessWrites", tagvico.js.text(if gate == "open" { "open" } else { "locked" })),
+    ]))
+}
+
+// Files
+
+fn mime(name: str) -> str {
+    if name.ends_with(".js") { "text/javascript; charset=utf-8" } else if name.ends_with(".css") { "text/css; charset=utf-8" }
+    else if name.ends_with(".svg") { "image/svg+xml" } else if name.ends_with(".png") { "image/png" } else if name.ends_with(".ico") { "image/x-icon" }
+    else { "text/html; charset=utf-8" }
+}
+
+/// A file of the web folder. `name` comes from the list below or passed `plain_name`.
+fn file(name: str, cache: str) -> Answer needs { tagvico.conf.Boot, std.sys.Fs } {
+    let raw: Option<Vec<u8>> = (try std.sys.Fs.read(std.path.join(tagvico.conf.Boot.web_dir(), name))).ok()
+    if raw is .Some(b) { Answer { status: 200, kind: mime(name), text: "", raw: b.clone(), headers: [("Cache-Control", cache.clone())] } } else { error(404, "Not found") }
+}
+
+fn plain_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.') { return false } }
+    true
+}
+
+fn is_page(a: Ask) -> bool {
+    for p in ["companion", "inbox", "actions", "documents", "history", "settings", "household"] { if a.at(0) == p { return true } }
+    false
+}
+
+/// The interface is one page; the server only decides who gets it.
+fn page(a: Ask) -> Answer needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    let c = tagvico.conf.load()
+    let first = a.at(0)
+    if first == "setup" { return if c.configured() { go("/login") } else { file("index.html", "no-store") } }
+    if !c.configured() { return go("/setup") }
+    if first == "login" { return if session(a)?.is_some() { go("/companion") } else { file("index.html", "no-store") } }
+    if session(a)?.is_none() { return go("/login") }
+    if a.seg.is_empty() { return go("/companion") }
+    if a.path == "/automation/settings" { return go("/settings/automation") }
+    file("index.html", "no-store")
+}
+
+// Routes
+
+/// Everything that is not `/health`. Answers a failure as a fault; `respond` turns it into a reply.
+fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+    if a.is("POST", "/api/auth/login") { return login(a)? }
+    if a.is("POST", "/api/auth/logout") { a.same_origin()?; return logout(a) }
+    if a.is("GET", "/logout") { return logout(a) }
+    if a.is("POST", "/api/setup/v3") { a.same_origin()?; return json(tagvico.setup.run(a.json()?)?) }
+    if a.is("GET", "/api/setup/v3") {
+        if tagvico.conf.load().configured() { fail tagvico.Fault.new(409, "Initial setup is complete. Continue from Settings.") }
+        return json(tagvico.js.obj([("open", tagvico.js.yes(tagvico.setup.allowed())), ("providers", tagvico.js.get(tagvico.js.get(tagvico.settings.show(tagvico.conf.load()), "ai"), "providers"))]))
+    }
+    if a.method == "GET" {
+        if a.is("GET", "/favicon.ico") || a.is("GET", "/tagvico-icon.png") { return file(a.at(0), "public, max-age=86400") }
+        if a.is("GET", "/assets/*") && plain_name(a.at(1)) { return file(a.at(1), "no-cache") }
+        if a.is("GET", "/provider-icons/*") && plain_name(a.at(1)) { return file("provider-icons/${a.at(1)}", "public, max-age=86400") }
+        if a.seg.is_empty() || a.at(0) == "login" || a.at(0) == "setup" || a.path == "/automation/settings" || is_page(a) { return page(a)? }
+    }
+    let c = tagvico.conf.load()
+    let who = session(a)?
+    let writes = !(a.method == "GET" || a.method == "HEAD")
+    if writes { a.same_origin()? }
+    let keyed = who.is_none() && has_key(a, c)
+    let user: tagvico.crypt.Session = if who is .Some(u) { u.clone() } else {
+        if !keyed { fail tagvico.Fault.new(401, "Authentication required") }
+        tagvico.crypt.Session { id: 0, username: "api" }
+    }
+    let db = tagvico.db.open(tagvico.conf.db_path())?
+    defer db.close()
+    if keyed { return operations(a, c, db)? ?? fail absent(a) }
+    let w = tagvico.household.of_user(db, user)?
+    if household(a, c, db, w, user)? is .Some(out) { return out.clone() }
+    if owner(a, c, db, w)? is .Some(out) { return out.clone() }
+    if writes { may_write(w)? }
+    operations(a, c, db)? ?? fail absent(a)
+}
+
+fn may_write(w: tagvico.household.Workspace) fails { tagvico.Fault } {
+    if w.role == "viewer" { fail tagvico.Fault.new(403, "This household role has read-only access") }
+}
+
+/// What the current version has and this one does not, said plainly.
+fn absent(a: Ask) -> tagvico.Fault {
+    let parts: Vec<(str, str)> = [
+        ("api/chatgpt", "ChatGPT sign-in"), ("api/codex", "Codex sign-in"), ("api/manual", "Manual processing"), ("manual", "Manual processing"), ("api/ocr", "OCR processing"),
+        ("api/settings/channels", "Telegram and Discord"), ("api/telegram", "Telegram"), ("api/discord", "Discord"), ("api/channels", "Telegram and Discord"), ("api/tag-unification", "Tag clean-up"),
+        ("api/telemetry", "Telemetry"), ("api/webhook", "The Paperless webhook"), ("api/paperless/discovery", "Finding Paperless on the network"), ("api/provider-catalog", "The provider catalog"),
+        ("api/reset", "Resetting documents"), ("api/key-regenerate", "Making a new API key"), ("api/dashboard", "The dashboard data"), ("api-docs", "The API description"), ("docs", "The bundled documentation"), ("api/settings", "This settings page"), ("api/providers", "This provider check"),
+    ]
+    for (p, what) in parts { if a.path.starts_with("/$p") { return tagvico.Fault.not_ported(what) } }
+    tagvico.Fault.missing("Not found")
+}
+
+/// Actions, approvals, review, conversations and navigation: for every member, by role.
+fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace, user: tagvico.crypt.Session) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    let h = w.household.clone()
+    let me = w.member.clone()
+    if a.is("GET", "/api/actions") { return .Some(json(tagvico.js.obj([("cases", tagvico.js.list(tagvico.actions.all(db, h)?)), ("stats", tagvico.actions.stats(db, h)?)]))) }
+    if a.is("POST", "/api/actions") {
+        may_write(w)?
+        let item = tagvico.actions.create(db, h, me, a.json()?, "manual")?
+        let id = tagvico.js.s(item, "id")
+        // The case is saved either way; a failed sync is stored on it and shown.
+        let _ = try tagvico.sync.push(db, c, h, id, me)
+        return .Some(json(tagvico.actions.need(db, h, id)?, 201))
+    }
+    if a.is("GET", "/api/actions/*") { return .Some(json(tagvico.actions.need(db, h, a.at(2), 404)?)) }
+    if a.is("PATCH", "/api/actions/*") {
+        may_write(w)?
+        let _ = tagvico.actions.need(db, h, a.at(2), 404)?
+        let _ = tagvico.actions.update(db, h, a.at(2), me, a.json()?)?
+        let _ = try tagvico.sync.push(db, c, h, a.at(2), me)
+        return .Some(json(tagvico.actions.need(db, h, a.at(2), 404)?))
+    }
+    if a.is("POST", "/api/actions/*/steps") { may_write(w)?; return .Some(json(tagvico.actions.add_step(db, h, a.at(2), me, a.json()?)?, 201)) }
+    if a.is("PATCH", "/api/actions/*/steps/*") { may_write(w)?; return .Some(json(tagvico.actions.update_step(db, h, a.at(2), a.at(4), me, a.json()?)?)) }
+    if a.is("POST", "/api/actions/*/sync") {
+        may_write(w)?
+        return .Some(json(if a.param("direction") == "pull" { tagvico.sync.pull(db, c, h, a.at(2), me)? } else { tagvico.sync.push(db, c, h, a.at(2), me)? }))
+    }
+    if a.is("GET", "/api/approvals") { return .Some(json(tagvico.js.obj([("approvals", tagvico.js.list(tagvico.approvals.pending(db, h)?))]))) }
+    if a.is("POST", "/api/approvals/*") {
+        if !w.is_decider() { fail tagvico.Fault.new(403, "This household role cannot approve changes") }
+        let decision = tagvico.js.s(a.json()?, "decision")
+        if !(decision == "approved" || decision == "rejected") { fail tagvico.Fault.bad("Decision must be approved or rejected") }
+        // A locked gate must not use up the decision: the proposal stays pending until writes work.
+        let gate = tagvico.state.State.get("gate")
+        if decision == "approved" && !(gate == "open") { fail tagvico.Fault.new(503, gate) }
+        let decided = tagvico.approvals.decide(db, h, a.at(2), me, decision)?
+        if decision == "rejected" { return .Some(json(decided)) }
+        return .Some(match (try tagvico.approvals.execute(db, c, h, a.at(2), me)) {
+            .Ok(done) => json(done)
+            .Err(e) => json(tagvico.js.obj([("error", tagvico.js.text(e.message)), ("approval", tagvico.approvals.find(db, h, a.at(2))? ?? .Null)]), 502)
+        })
+    }
+    if a.is("GET", "/api/review-queue") {
+        return .Some(json(tagvico.js.obj([
+            ("suggestions", tagvico.js.list(tagvico.review.pending(db, 50)?)), ("reviewMode", tagvico.js.yes(tagvico.conf.write_mode(c) == "review")), ("canMutate", tagvico.js.yes(w.is_decider())),
+        ])))
+    }
+    if a.is("POST", "/api/review-queue/*") {
+        may_write(w)?
+        if !w.is_decider() { fail tagvico.Fault.new(403, "Only an owner or adult can apply or reject suggestions") }
+        let id = a.id(2)
+        if id == 0 { fail tagvico.Fault.bad("A valid suggestion id is required.") }
+        let body = a.json()?
+        let action = tagvico.js.s(body, "action")
+        if action == "apply" { return .Some(json(tagvico.review.apply(db, c, id, user.username)?)) }
+        if action == "reject" { return .Some(json(tagvico.review.reject(db, id, user.username, tagvico.js.s(body, "note").trim())?)) }
+        fail tagvico.Fault.bad("Action must be apply or reject.")
+    }
+    if a.is("GET", "/api/companion") { return .Some(json(tagvico.js.obj([("sessionId", tagvico.js.text(tagvico.sessions.latest(db, w)?))]))) }
+    if a.is("POST", "/api/companion") {
+        let body = a.json(524288)?
+        let id = tagvico.js.s(body, "sessionId")
+        if id.is_empty() { fail tagvico.Fault.missing("Companion session not found") }
+        tagvico.sessions.own(db, w, id)?
+        let q = tagvico.chat.question(body)?
+        return .Some(match (try tagvico.chat.answer(db, c, w, id, q)) {
+            .Ok(text) => Answer { status: 200, kind: "text/event-stream", text, headers: [("x-vercel-ai-ui-message-stream", "v1")] }
+            .Err(e) => json(tagvico.chat.describe(e), if e.status == 400 { 409 } else if e.status == 501 { 501 } else { 502 })
+        })
+    }
+    if a.is("GET", "/api/companion/sessions") { return .Some(json(tagvico.js.obj([("sessions", tagvico.sessions.all(db, w)?)]))) }
+    if a.is("POST", "/api/companion/sessions") { return .Some(json(tagvico.js.obj([("sessionId", tagvico.js.text(tagvico.sessions.create(db, w)?))]), 201)) }
+    if a.is("GET", "/api/companion/sessions/*") {
+        tagvico.sessions.own(db, w, a.at(3))?
+        return .Some(json(tagvico.js.obj([("id", tagvico.js.text(a.at(3))), ("messages", tagvico.js.list(tagvico.sessions.messages(db, a.at(3))?))])))
+    }
+    if a.is("PATCH", "/api/companion/sessions/*") {
+        let title = tagvico.sessions.rename(db, w, a.at(3), tagvico.js.s(a.json(8192)?, "title"))?
+        return .Some(json(tagvico.js.obj([("success", tagvico.js.yes(true)), ("title", tagvico.js.text(title))])))
+    }
+    if a.is("DELETE", "/api/companion/sessions/*") { tagvico.sessions.remove(db, w, a.at(3))?; return .Some(json(tagvico.js.obj([("success", tagvico.js.yes(true))]))) }
+    if a.is("GET", "/api/companion/approvals") {
+        tagvico.sessions.own(db, w, a.param("sessionId").trim())?
+        return .Some(json(tagvico.js.obj([("approvals", tagvico.js.list(tagvico.approvals.of_session(db, h, a.param("sessionId").trim())?))])))
+    }
+    if a.is("GET", "/api/companion/models") || a.is("PATCH", "/api/companion/models") { fail tagvico.Fault.not_ported("Choosing a model per conversation") }
+    if a.is("GET", "/api/navigation/household") { return .Some(json(navigation(c, db, w)?)) }
+    if a.is("POST", "/api/household/members") { return .Some(json(tagvico.household.add(db, w, a.json(8192)?)?, 201)) }
+    if a.is("PATCH", "/api/household/members/*") { return .Some(json(tagvico.household.update(db, w, a.at(3), a.json(8192)?)?)) }
+    if a.is("DELETE", "/api/household/members/*") {
+        // The Blood version cannot stop a bot, so it must not leave one open for a removed person.
+        let _ = tagvico.household.removable(db, w, a.at(3))?
+        return .Some(json(tagvico.household.remove(db, w, a.at(3))?))
+    }
+    if a.is("PUT", "/api/household/members/*/paperless") { return .Some(json(profile_token(a, c, db, w)?)) }
+    if a.is("GET", "/thumb/*") {
+        let api = tagvico.sync.api_for(db, c, h, me)?
+        let r = tagvico.net.send(tagvico.net.Call { method: .Get, url: "${api.url}/documents/${a.id(1)}/thumb/", auth: "Token ${api.token}", accept: "image/*", max_bytes: 5242880, binary: true })
+        if !r.ok() { fail tagvico.Fault.missing("Thumbnail not found") }
+        return .Some(Answer { status: 200, kind: if r.raw.len() > 1 && r.raw[0] == 0x89 { "image/png" } else { "image/webp" }, text: "", raw: r.raw.clone(), headers: [("Cache-Control", "private, max-age=300")] })
+    }
+    .None
+}
+
+fn navigation(c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, std.sys.Clock } fails { tagvico.Fault } {
+    let today = tagvico.cron.zurich_day(tagvico.text.now())
+    let open: i64 = 0
+    let overdue: i64 = 0
+    let owners: Vec<str> = []
+    for x in tagvico.actions.all(db, w.household)? {
+        let status = tagvico.js.s(x, "status")
+        if !(status == "suggested" || status == "open" || status == "waiting") { continue }
+        open += 1
+        let due = tagvico.text.clip(tagvico.js.s(x, "dueAt"), 10)
+        if !due.is_empty() && std.text.cmp(due, today) is .Less { overdue += 1 }
+        owners.push(tagvico.js.s(x, "assigneeMemberId"))
+    }
+    let members: Vec<std.json.Value> = []
+    for m in tagvico.household.members(db, w.household)? {
+        let n: i64 = 0
+        for o in owners { if o == tagvico.js.s(m, "id") { n += 1 } }
+        members.push(tagvico.js.obj([
+            ("id", tagvico.js.get(m, "id")), ("displayName", tagvico.js.get(m, "display_name")), ("role", tagvico.js.get(m, "role")), ("openCount", tagvico.js.num(n)),
+            ("paperlessConfigured", tagvico.js.get(m, "paperless_configured")), ("hasLogin", tagvico.js.get(m, "has_login")),
+        ]))
+    }
+    let link = c.get("PAPERLESS_PUBLIC_URL")
+    if link.is_empty() { link = c.paperless_url(); if link.ends_with("/api") { link = link[0..link.len() - 4].clone() } }
+    let gate = tagvico.state.State.get("gate")
+    tagvico.js.obj([
+        ("household", tagvico.js.obj([("name", tagvico.js.text(w.name)), ("kind", tagvico.js.text(w.kind))])), ("currentMemberId", tagvico.js.text(w.member)), ("role", tagvico.js.text(w.role)),
+        ("members", tagvico.js.list(members)), ("needsYouCount", tagvico.js.num(open + tagvico.approvals.pending(db, w.household)?.len().to_i64())), ("overdueCount", tagvico.js.num(overdue)),
+        ("paperlessUrl", tagvico.js.text(tagvico.providers.public_url(tagvico.text.slashless(link)))), ("writeLock", if gate == "open" { .Null } else { tagvico.js.text(gate) }),
+    ])
+}
+
+/// A profile's own Paperless token. A new one must be accepted by Paperless before it is stored.
+fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let id = a.at(3)
+    if !(id == w.member) && !(w.role == "owner") { fail tagvico.Fault.new(403, "You cannot change this profile's Paperless access.") }
+    if tagvico.actions.member(db, w.household, id)?.is_none() { fail tagvico.Fault.missing("This profile no longer exists.") }
+    let body = a.json(16384)?
+    let url = c.paperless_url()
+    let token = tagvico.js.s(body, "token").trim().clone()
+    let person: Option<i64> = .None
+    if !tagvico.js.s(body, "paperlessUserId").is_empty() {
+        let n = tagvico.js.n(body, "paperlessUserId")
+        if n <= 0 { fail tagvico.Fault.bad("Choose a Paperless user from the list or enter a positive number.") }
+        person = .Some(n)
+    }
+    let sealed: Option<str> = .None
+    if !token.is_empty() {
+        let check = tagvico.setup.token(url, token)
+        if !check.ok { fail tagvico.Fault.on_field(if check.status == 401 || check.status == 403 { 400 } else { 502 }, "token", check.message) }
+        sealed = .Some(tagvico.crypt.seal(tagvico.conf.session_secret()?, token)?)
+        if person.is_none() && !tagvico.js.has(body, "paperlessUserId") && check.user > 0 { person = .Some(check.user) }
+    }
+    if person is .Some(n) {
+        if tagvico.setup.users(url, c.get("PAPERLESS_API_TOKEN")) is .Some(known) {
+            let there = false
+            for u in known { if tagvico.js.n(u, "id") == n { there = true } }
+            if !there { fail tagvico.Fault.on_field(400, "paperlessUserId", "Paperless has no user with this ID.") }
+        }
+    }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    if sealed is .Some(x) { let _ = db.run("UPDATE household_members SET paperless_token_encrypted=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?", [tagvico.db.t(x), tagvico.db.t(id), tagvico.db.t(w.household)])? }
+    else if tagvico.js.b(body, "removeToken") { let _ = db.run("UPDATE household_members SET paperless_token_encrypted=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?", [tagvico.db.t(id), tagvico.db.t(w.household)])? }
+    if person.is_some() || (tagvico.js.has(body, "paperlessUserId") && tagvico.js.is_null(body, "paperlessUserId")) {
+        let _ = db.run("UPDATE household_members SET paperless_user_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?", [tagvico.db.int_or_null(person), tagvico.db.t(id), tagvico.db.t(w.household)])?
+    }
+    db.script("COMMIT")?
+    let member: std.json.Value = .Null
+    for m in tagvico.household.members(db, w.household)? { if tagvico.js.s(m, "id") == id { member = m.clone() } }
+    tagvico.js.obj([("ok", tagvico.js.yes(true)), ("member", member)])
+}
+
+/// Installation settings: for the owner only.
+fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let is_owner = w.role == "owner"
+    if a.is("GET", "/api/settings/v3") || a.is("PATCH", "/api/settings/v3") {
+        if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can manage installation settings.") }
+        return .Some(json(if a.method == "GET" { tagvico.settings.show(c) } else { tagvico.settings.change(a.json(262144)?)? }))
+    }
+    if a.is("GET", "/api/providers/*/models") {
+        if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can load provider models.") }
+        let p = tagvico.providers.need(a.at(2))?
+        let m = tagvico.ai.of_conf(tagvico.conf.of_pairs(chosen(c, p.id)))?
+        return .Some(json(tagvico.js.obj([("instanceId", tagvico.js.text(p.id)), ("source", tagvico.js.text("runtime")), ("manualModelInput", tagvico.js.yes(p.manual)), ("models", tagvico.providers.models(m)?)])))
+    }
+    if a.is("GET", "/api/paperless/users") {
+        if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can list Paperless users.") }
+        let found = tagvico.setup.users(c.paperless_url(), c.get("PAPERLESS_API_TOKEN"))
+        return .Some(json(tagvico.js.obj([("available", tagvico.js.yes(found.is_some())), ("users", tagvico.js.list(found ?? []))])))
+    }
+    if a.is("POST", "/api/paperless/test") {
+        if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can test the Paperless connection.") }
+        let body = a.json(16384)?
+        let typed = tagvico.js.s(body, "baseUrl").trim().clone()
+        let url = if typed.is_empty() { c.paperless_url() } else { tagvico.conf.api_url(tagvico.providers.checked_url(typed, "paperless.baseUrl")?) }
+        let token = tagvico.js.s(body, "token").trim().clone()
+        // The saved token goes only to the saved address, never to one that was just typed.
+        if token.is_empty() && std.text.lower(url) == std.text.lower(c.paperless_url()) { token = c.get("PAPERLESS_API_TOKEN") }
+        if token.is_empty() { return .Some(json(tagvico.js.obj([("ok", tagvico.js.yes(false)), ("message", tagvico.js.text("Enter an API token to test this address.")), ("field", tagvico.js.text("paperless.token"))]))) }
+        let t = tagvico.setup.token(url, token)
+        let message = if !t.ok { t.message } else if t.version.is_empty() { "Connected to Paperless-ngx." } else { "Connected to Paperless-ngx ${t.version}." }
+        return .Some(json(tagvico.js.obj([("ok", tagvico.js.yes(t.ok)), ("message", tagvico.js.text(message)), ("version", if t.version.is_empty() { .Null } else { tagvico.js.text(t.version) }), ("field", if t.ok { .Null } else { tagvico.js.text("paperless.token") })])))
+    }
+    .None
+}
+
+/// The settings in effect with `id` as the provider, to look at a provider before choosing it.
+fn chosen(c: tagvico.conf.Conf, id: str) -> Vec<(str, str)> needs { tagvico.conf.Boot } {
+    let out: Vec<(str, str)> = [("AI_PROVIDER", id.clone()), ("TAGVICO_UI_MANAGED_AI_SELECTION", "yes"), ("COMPATIBLE_MODEL", "any")]
+    for p in tagvico.providers.all() { for f in p.fields { out.push((f.env.clone(), tagvico.providers.value(c, f))) } }
+    out
+}
+
+fn doc_id(a: Ask, i: u64) -> i64 fails { tagvico.Fault } {
+    let id = a.id(i)
+    if id == 0 { fail tagvico.Fault.bad("Invalid document ID") }
+    id
+}
+
+/// Scanning, history and failed documents: for members, and for scripts with the API key.
+fn operations(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+    let done = tagvico.js.obj([("success", tagvico.js.yes(true))])
+    if a.is("POST", "/api/scan/now") { return .Some(json(tagvico.scan.run("manual")?.json())) }
+    if a.is("POST", "/api/scan/stop") {
+        if tagvico.state.State.get("scan").is_empty() { fail tagvico.Fault.new(409, "No scan is running") }
+        tagvico.state.State.put("scan:stop", "asked")
+        return .Some(json(tagvico.js.with(done, "message", tagvico.js.text("The scan will stop before the next document"))))
+    }
+    if a.is("GET", "/api/processing-status") {
+        let now = db.row("SELECT document_id, title, start_time, status FROM processing_status WHERE status = 'processing' ORDER BY start_time DESC LIMIT 1")?
+        let last = db.row("SELECT document_id, title, datetime(processed_at) AS processed_at FROM processed_documents ORDER BY processed_at DESC LIMIT 1")?
+        return .Some(json(tagvico.js.obj([
+            ("currentlyProcessing", if now is .Some(x) { tagvico.js.obj([("documentId", tagvico.js.get(x, "document_id")), ("title", tagvico.js.get(x, "title")), ("startTime", tagvico.js.get(x, "start_time")), ("status", tagvico.js.get(x, "status"))]) } else { .Null }),
+            ("lastProcessed", if last is .Some(x) { tagvico.js.obj([("documentId", tagvico.js.get(x, "document_id")), ("title", tagvico.js.get(x, "title")), ("processed_at", tagvico.js.get(x, "processed_at"))]) } else { .Null }),
+            ("processedToday", tagvico.js.num(db.count("SELECT COUNT(*) FROM processed_documents WHERE date(processed_at) = date('now', 'localtime')")?)),
+            ("isProcessing", tagvico.js.yes(!tagvico.state.State.get("scan").is_empty())),
+        ])))
+    }
+    if a.is("GET", "/api/operations/status") { return .Some(json(tagvico.js.obj([("ocrEnabled", tagvico.js.yes(false)), ("ocrProvider", .Null), ("version", tagvico.js.text(tagvico.VERSION)), ("engine", tagvico.js.text("blood"))]))) }
+    if a.is("GET", "/api/navigation/counts") {
+        return .Some(json(tagvico.js.obj([
+            ("failed", tagvico.js.num(db.count("SELECT COUNT(*) FROM failed_documents")?)), ("ignored", tagvico.js.num(db.count("SELECT COUNT(*) FROM ignored_documents")?)),
+            ("ocr", tagvico.js.num(db.count("SELECT COUNT(*) FROM ocr_queue WHERE status NOT IN ('done')")?)),
+        ])))
+    }
+    if a.is("GET", "/api/history") { return .Some(json(history(a, c, db)?)) }
+    if a.is("GET", "/api/history/filters") {
+        let people: Vec<str> = []
+        for r in db.rows("SELECT DISTINCT correspondent FROM history_documents WHERE COALESCE(correspondent, '') <> '' ORDER BY correspondent COLLATE NOCASE")? { people.push(tagvico.js.s(r, "correspondent")) }
+        let tags: Vec<std.json.Value> = []
+        for t in tagvico.paperless.of_conf(c)?.all("/tags/")? { if !tagvico.js.s(t, "name").starts_with(tagvico.guard.PREFIX) { tags.push(t.clone()) } }
+        return .Some(json(tagvico.js.obj([("tags", tagvico.js.list(tags)), ("correspondents", tagvico.js.strings(people))])))
+    }
+    if a.is("GET", "/api/history/*/diff") {
+        let r = db.row("SELECT * FROM history_documents WHERE document_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", [.I(doc_id(a, 2)?)])? ?? fail tagvico.Fault.missing("No history row for document")
+        return .Some(json(tagvico.js.obj([("document_id", tagvico.js.get(r, "document_id")), ("title", tagvico.js.get(r, "title")), ("created_at", tagvico.js.get(r, "created_at")), ("diff", tagvico.js.parse(tagvico.js.s(r, "diff")) ?? tagvico.js.list([]))])))
+    }
+    if a.is("GET", "/api/history/*/details") { return .Some(json(details(db, doc_id(a, 2)?)?)) }
+    if a.is("POST", "/api/history/*/rescan") {
+        if !tagvico.history.rescan(db, doc_id(a, 2)?, "history")? { fail tagvico.Fault.new(409, "Ignored documents must be un-ignored before rescanning") }
+        return .Some(json(tagvico.js.with(done, "message", tagvico.js.text("Document queued for the next scan and will bypass trigger-tag filters"))))
+    }
+    if a.is("POST", "/api/history/*/restore") { restore(c, db, doc_id(a, 2)?)?; return .Some(json(done)) }
+    if a.is("GET", "/api/failures") || a.is("GET", "/api/ignored") {
+        let p = tagvico.history.problems(db, if a.at(1) == "failures" { "failed_documents" } else { "ignored_documents" }, a.param("search"), a.number("limit", 20), a.number("offset", 0))?
+        return .Some(json(tagvico.js.obj([("rows", tagvico.js.list(p.rows)), ("total", tagvico.js.num(p.total))])))
+    }
+    if a.is("POST", "/api/failures/*/reset") {
+        let ok = tagvico.history.retry_failed(db, doc_id(a, 2)?)?
+        return .Some(json(tagvico.js.obj([("success", tagvico.js.yes(ok))]), if ok { 200 } else { 404 }))
+    }
+    if a.is("POST", "/api/failures/*/ignore") {
+        let id = doc_id(a, 2)?
+        let row = db.row("SELECT * FROM failed_documents WHERE document_id = ?", [.I(id)])? ?? .Null
+        let why = tagvico.js.s(tagvico.js.parse(a.body) ?? .Null, "reason")
+        for k in ["last_error", "failed_reason"] { if why.is_empty() { why = tagvico.js.s(row, k) } }
+        if why.is_empty() { why = "Ignored after repeated failure" }
+        let title = tagvico.js.s(row, "title")
+        tagvico.history.ignore(db, id, if title.is_empty() { "Document $id" } else { title }, tagvico.text.clip(why, 1000))?
+        return .Some(json(done))
+    }
+    if a.is("POST", "/api/ignored") {
+        let body = a.json()?
+        let id = tagvico.js.n(body, "documentId")
+        if id <= 0 { fail tagvico.Fault.bad("Invalid document ID") }
+        // A document Paperless cannot show right now can still be ignored.
+        let api = tagvico.paperless.of_conf(c)?
+        let title = tagvico.js.s((try api.document(id, "id,title")).ok() ?? .Null, "title")
+        tagvico.history.ignore(db, id, if title.is_empty() { "Document $id" } else { title }, tagvico.text.clip(tagvico.js.s(body, "reason"), 1000))?
+        return .Some(json(done, 201))
+    }
+    if a.is("DELETE", "/api/ignored/*") {
+        let ok = tagvico.history.unignore(db, doc_id(a, 2)?)?
+        return .Some(json(tagvico.js.obj([("success", tagvico.js.yes(ok)), ("queuedForRescan", tagvico.js.yes(ok))]), if ok { 200 } else { 404 }))
+    }
+    .None
+}
+
+fn history(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client } fails { tagvico.Fault } {
+    let column = a.param("order[0][column]")
+    let p = tagvico.history.page(db, a.param("search[value]"), a.param("tag"), a.param("correspondent"), a.param("columns[$column][data]"), std.text.lower(a.param("order[0][dir]")) == "asc", a.number("length", 10), a.number("start", 0))?
+    let tags = if p.rows.is_empty() { [] } else { tagvico.paperless.of_conf(c)?.all("/tags/")? }
+    let base = c.paperless_url()
+    if base.ends_with("/api") { base = base[0..base.len() - 4].clone() }
+    let out: Vec<std.json.Value> = []
+    for r in p.rows {
+        let ids = tagvico.js.ints(tagvico.js.items(tagvico.js.parse(tagvico.js.s(r, "tags")) ?? .Null))
+        let named: Vec<std.json.Value> = []
+        for t in tags { if ids.contains(tagvico.js.n(t, "id")) { named.push(t.clone()) } }
+        named.sort_by { x, y => std.text.cmp(std.text.lower(tagvico.js.s(x, "name")), std.text.lower(tagvico.js.s(y, "name"))) }
+        let sender = tagvico.js.s(r, "correspondent")
+        let title = tagvico.js.s(r, "title")
+        out.push(tagvico.js.obj([
+            ("history_id", tagvico.js.get(r, "id")), ("document_id", tagvico.js.get(r, "document_id")), ("title", tagvico.js.text(if title.is_empty() { "Modified: Invalid Date" } else { title })),
+            ("created_at", tagvico.js.get(r, "created_at")), ("tags", tagvico.js.list(named)), ("correspondent", tagvico.js.text(if sender.is_empty() { "Not assigned" } else { sender })),
+            ("link", tagvico.js.text("$base/documents/${tagvico.js.n(r, "document_id")}/")),
+        ]))
+    }
+    tagvico.js.obj([("draw", tagvico.js.num(a.number("draw", 0))), ("recordsTotal", tagvico.js.num(p.total)), ("recordsFiltered", tagvico.js.num(p.filtered)), ("data", tagvico.js.list(out))])
+}
+
+/// The metadata a document had before Tagvico first changed it.
+fn original(db: tagvico.db.Conn, id: i64) -> Option<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let row = db.row("SELECT * FROM original_documents WHERE document_id = ?", [.I(id)])? ?? return .None
+    let snap = tagvico.js.parse(tagvico.js.s(row, "snapshot_json")) ?? .Null
+    let out = std.json.object()
+    for (name, column) in [("title", "title"), ("tags", "tags"), ("correspondent", "correspondent"), ("document_type", "document_type"), ("created", "document_date"), ("language", "language"), ("custom_fields", "custom_fields"), ("owner", "owner")] {
+        if tagvico.js.has(snap, name) { out.push(name, tagvico.js.get(snap, name)); continue }
+        if !snap.is_null() && !tagvico.js.keys(snap).is_empty() { continue }
+        if name == "tags" || name == "custom_fields" { out.push(name, tagvico.js.parse(tagvico.js.s(row, column)) ?? tagvico.js.list([])) }
+        else if tagvico.js.has(row, column) { out.push(name, tagvico.js.get(row, column)) }
+    }
+    .Some(out.finish())
+}
+
+fn details(db: tagvico.db.Conn, id: i64) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let events: Vec<std.json.Value> = []
+    for r in db.rows("SELECT * FROM history_documents WHERE document_id = ? ORDER BY created_at DESC, id DESC", [.I(id)])? {
+        let e = r.clone()
+        for k in ["tags", "diff", "metadata", "metrics"] { e = tagvico.js.with(e, k, tagvico.js.parse(tagvico.js.s(r, k)) ?? .Null) }
+        events.push(e)
+    }
+    if events.is_empty() { fail tagvico.Fault.missing("No history row for document") }
+    let latest = events[0].clone()
+    tagvico.js.obj([
+        ("documentId", tagvico.js.num(id)), ("latest", latest.clone()), ("events", tagvico.js.list(events)), ("original", original(db, id)? ?? tagvico.js.obj([])),
+        ("metadata", tagvico.js.get(latest, "metadata")), ("metrics", tagvico.js.get(latest, "metrics")),
+    ])
+}
+
+/// Puts back exactly what was there before; values Tagvico added must not stay.
+fn restore(c: tagvico.conf.Conf, db: tagvico.db.Conn, id: i64) needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client } fails { tagvico.Fault } {
+    let want = original(db, id)? ?? fail tagvico.Fault.missing("No original snapshot is available")
+    let api = tagvico.paperless.of_conf(c)?
+    let before = api.get("/documents/$id/")?
+    let r = tagvico.sync.patch_document(api, id, want) catch { e => fail tagvico.Fault.new(if e.status == 503 { 503 } else { 502 }, e.message) }
+    let after = tagvico.js.get(r, "after")
+    tagvico.history.add(db, id, tagvico.js.get(after, "tags"), tagvico.js.s(after, "title"), tagvico.js.s(after, "correspondent"), tagvico.history.compare(before, after), "history", after, .Null, "restored")?
+}
+
+// From and to the server's own types
+
+fn header(req: http.Request, name: str) -> str { req.header(name) ?? "" }
+
+pub fn ask(req: http.Request) -> Option<Ask> {
+    let path = (try std.bytes.to_str(req.path())).ok() ?? return .None
+    let query = (try std.bytes.to_str(req.query())).ok() ?? return .None
+    let body = (try std.bytes.to_str(req.body_bytes())).ok() ?? return .None
+    let seg: Vec<str> = []
+    for s in path.split("/") { if !s.is_empty() { seg.push(s.clone()) } }
+    let auth = header(req, "authorization")
+    .Some(Ask {
+        method: match req.method() { .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", _ => "OTHER" }
+        path: path.clone(), seg, query: query.clone(), body: body.clone()
+        host: header(req, "host"), origin: header(req, "origin")
+        cookie: http.Cookie.get(header(req, "cookie"), "jwt") ?? ""
+        bearer: if auth.starts_with("Bearer ") { auth[7..].clone() } else { "" }
+        api_key: header(req, "x-api-key")
+        secure: header(req, "x-forwarded-proto").trim() == "https"
+    })
+}
+
+/// Handles one request, whatever happens in it.
+pub fn respond(req: http.Request) -> http.Outcome needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let .Some(a) = ask(req) else { return finish(error(400, "The request is not valid UTF-8")) }
+    finish(match (try route(a)) {
+        .Ok(out) => out.clone()
+        .Err(e) => {
+            if e.status >= 500 && e.status != 501 && e.status != 503 { std.sys.Stdio.eprintln("${a.method} ${a.path}: ${e.message}") }
+            refused(e)
+        }
+    })
+}
+
+const POLICY: str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+pub fn finish(a: Answer) -> http.Outcome {
+    let r = http.Response.bytes(a.status, if a.raw.is_empty() { std.bytes.of_str(a.text) } else { a.raw.clone() }).with_content_type(a.kind)
+    let cached = false
+    for (k, v) in a.headers { if k == "Cache-Control" { cached = true }; r = r.with_added_header(k, v) }
+    if !cached { r = r.with_header("Cache-Control", "no-store") }
+    r = r.with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()").with_header("Content-Security-Policy", POLICY).with_header("X-Tagvico-Engine", "blood; pre-alpha")
+    http.Outcome.Reply(r)
+}
