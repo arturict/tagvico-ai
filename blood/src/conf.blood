@@ -6,6 +6,8 @@ namespace tagvico.conf
 /// What the process was started with. Read once, shared by every worker.
 pub shareable service Boot {
     fn env(name: str) -> str;
+    /// Whether `name` is there at all, even empty.
+    fn has(name: str) -> bool;
     fn data_dir() -> str;
     fn web_dir() -> str;
 }
@@ -14,6 +16,10 @@ pub layer Boot.With(move vars: Vec<(str, str)>, move data: str, move web: str): 
     fn env(name: str) -> str {
         for (k, v) in vars { if k == name { return v.clone() } }
         ""
+    }
+    fn has(name: str) -> bool {
+        for (k, _v) in vars { if k == name { return true } }
+        false
     }
     fn data_dir() -> str { data.clone() }
     fn web_dir() -> str { web.clone() }
@@ -46,6 +52,11 @@ const AI_KEYS: [str; 13] = [
 pub fn is_on(v: str) -> bool {
     let s = std.text.ascii_lower_str(v.trim())
     s == "yes" || s == "true" || s == "1" || s == "on"
+}
+
+pub fn is_off(v: str) -> bool {
+    let s = std.text.ascii_lower_str(v.trim())
+    s == "no" || s == "false" || s == "0" || s == "off"
 }
 
 pub fn env_path() -> str needs { Boot } { std.path.join(Boot.data_dir(), ".env") }
@@ -89,6 +100,13 @@ pub fn injected(name: str) -> bool needs { Boot } { !Boot.env(name).trim().is_em
 pub fn Conf.on(c: Conf, name: str, fallback: bool) -> bool needs { Boot } {
     let v = c.get(name)
     if v.is_empty() { fallback } else { is_on(v) }
+}
+
+/// Whether a setting that limits Tagvico is in force. Only an empty value or a clear "no" turns
+/// it off: a misspelt limit still limits.
+pub fn Conf.limited(c: Conf, name: str) -> bool needs { Boot } {
+    let v = c.get(name)
+    !v.is_empty() && !is_off(v)
 }
 
 pub fn Conf.int(c: Conf, name: str, fallback: i64) -> i64 needs { Boot } {
@@ -275,6 +293,12 @@ priv fn mode_of(v: str) -> str {
     }
 }
 
+/// The mode an old `DRY_RUN` value asks for, or `.None` when it is empty. Only a clear "no"
+/// switches writing without a review on.
+priv fn mode_of_dry_run(v: str) -> Option<str> {
+    if v.trim().is_empty() { .None } else if is_off(v) { .Some("automatic") } else { .Some("review") }
+}
+
 fn saved_review_file() -> Vec<(str, str)> needs { Boot, std.sys.Fs } {
     let text: str = (try std.sys.Fs.read_text(std.path.join(Boot.data_dir(), ".review"))).ok() ?? ""
     let out: Vec<(str, str)> = []
@@ -289,10 +313,9 @@ fn saved_review_file() -> Vec<(str, str)> needs { Boot, std.sys.Fs } {
 
 /// `review` (suggestions wait for a person) or `automatic`. Anything unclear means `review`.
 pub fn write_mode(c: Conf) -> str needs { Boot, std.sys.Fs } {
-    let set = c.get("TAGVICO_WRITE_MODE")
-    if !set.is_empty() { return mode_of(set) }
-    let dry = c.get("DRY_RUN")
-    if !dry.is_empty() { return if is_on(dry) { "review" } else { "automatic" } }
+    // Set but empty is unclear too, so it does not fall through to an older setting.
+    if Boot.has("TAGVICO_WRITE_MODE") || c.saved_value("TAGVICO_WRITE_MODE").is_some() { return mode_of(c.get("TAGVICO_WRITE_MODE")) }
+    if mode_of_dry_run(c.get("DRY_RUN")) is .Some(m) { return m.clone() }
     let mode: Option<str> = .None
     let legacy: Option<str> = .None
     for (k, v) in saved_review_file() {
@@ -300,8 +323,7 @@ pub fn write_mode(c: Conf) -> str needs { Boot, std.sys.Fs } {
         if k == "DRY_RUN" { legacy = .Some(v.clone()) }
     }
     if mode is .Some(m) { return mode_of(m) }
-    if legacy is .Some(l) { return if is_on(l) { "review" } else { "automatic" } }
-    "review"
+    mode_of_dry_run(legacy ?? "") ?? "review"
 }
 
 pub fn save_write_mode(mode: str) needs { Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
@@ -338,5 +360,30 @@ test "injected values win, empty placeholders do not, and Settings can own the A
         assert c.get("AI_MODEL") == "env-model"
         let managed = Conf { saved: [("AI_MODEL", "saved-model"), ("TAGVICO_UI_MANAGED_AI_SELECTION", "yes")] }
         assert managed.get("AI_MODEL") == "saved-model"
+    }
+}
+
+test "writes without a review only after a clear yes" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/data")?
+        for (dry, mode) in [("", "review"), ("true", "review"), ("yes", "review"), ("1", "review"), ("maybe", "review"), ("flase", "review"), ("false", "automatic"), ("No", "automatic"), ("0", "automatic"), ("off", "automatic")] {
+            provide { Boot.With([("DRY_RUN", dry.clone())], "/data", "/web") } { assert write_mode(Conf { saved: [] }) == mode }
+            provide { Boot.With([], "/data", "/web") } {
+                assert write_mode(Conf { saved: [("DRY_RUN", dry.clone())] }) == mode
+                write_private("/data/.review", "DRY_RUN=$dry\n")?
+                assert write_mode(Conf { saved: [] }) == mode
+                write_private("/data/.review", "DRY_RUN=$dry\nWRITE_MODE=what\n")?
+                assert write_mode(Conf { saved: [] }) == "review"
+            }
+            provide { Boot.With([("TAGVICO_WRITE_MODE", ""), ("DRY_RUN", dry.clone())], "/data", "/web") } { assert write_mode(Conf { saved: [] }) == "review" }
+        }
+    }
+}
+
+test "a limit holds unless it is clearly off" {
+    provide { Boot.With([], "/data", "/web") } {
+        for (v, on) in [("", false), ("no", false), ("FALSE", false), ("0", false), ("off", false), ("yes", true), ("true", true), ("1", true), ("on", true), ("ja", true)] {
+            assert (Conf { saved: [("RESTRICT_TO_EXISTING_DOCUMENT_TYPES", v.clone())] }).limited("RESTRICT_TO_EXISTING_DOCUMENT_TYPES") == on
+        }
     }
 }

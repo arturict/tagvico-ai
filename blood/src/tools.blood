@@ -134,7 +134,7 @@ pub fn run(db: tagvico.db.Conn, api: tagvico.paperless.Api, w: tagvico.household
             if !query.is_empty() { q.push(("name__icontains", tagvico.text.clip(query, 200))) }
             let out: Vec<std.json.Value> = []
             for t in tagvico.js.arr(api.get("/tags/", q)?, "results") {
-                if !tagvico.js.s(t, "name").starts_with(tagvico.guard.PREFIX) { out.push(tagvico.sync.brief_tag(t)) }
+                if !tagvico.guard.is_claim(tagvico.js.s(t, "name")) { out.push(tagvico.sync.brief_tag(t)) }
             }
             tagvico.js.list(out)
         }
@@ -148,8 +148,9 @@ pub fn run(db: tagvico.db.Conn, api: tagvico.paperless.Api, w: tagvico.household
             for t in tagvico.js.arr(patch, "tags") { if (t.as_i64() ?? 0) <= 0 { fail tagvico.Fault.bad("Tags are given by their IDs") } }
             for k in ["correspondent", "document_type", "owner"] { if !tagvico.js.is_null(patch, k) { let _ = id_in(patch, k)? } }
             if tagvico.js.has(patch, "title") { let _ = tagvico.actions.required(tagvico.js.s(patch, "title"), "Title", 240)? }
-            let d = api.document(id, "id,title")?
+            let d = api.document(id, "id,title,added,tags")?
             tagvico.approvals.propose(db, w.household, session, w.member, "paperless.patch", tagvico.js.obj([
+                ("documentAdded", tagvico.js.get(d, "added")), ("tagsBefore", tagvico.js.list(tagvico.js.arr(d, "tags"))),
                 ("documentId", tagvico.js.num(id)), ("documentTitle", tagvico.js.text(tagvico.text.clip(tagvico.js.s(d, "title"), 240))), ("patch", patch), ("reason", tagvico.js.text(reason(input)?)),
             ]))?
         }

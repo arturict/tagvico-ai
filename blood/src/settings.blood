@@ -97,6 +97,7 @@ fn provider_view(c: tagvico.conf.Conf, p: tagvico.providers.Provider) -> std.jso
 
 fn configured(v: str) -> std.json.Value { tagvico.js.obj([("configured", tagvico.js.yes(!v.is_empty()))]) }
 fn on(c: tagvico.conf.Conf, name: str, fallback: bool = false) -> std.json.Value needs { tagvico.conf.Boot } { tagvico.js.yes(c.on(name, fallback)) }
+fn limited(c: tagvico.conf.Conf, name: str) -> std.json.Value needs { tagvico.conf.Boot } { tagvico.js.yes(c.limited(name)) }
 
 pub fn show(c: tagvico.conf.Conf) -> std.json.Value needs { tagvico.conf.Boot, std.sys.Fs } {
     let chosen = active(c)
@@ -120,7 +121,7 @@ pub fn show(c: tagvico.conf.Conf) -> std.json.Value needs { tagvico.conf.Boot, s
             ("modelOptions", tagvico.js.obj([("reasoningEffort", tagvico.js.text(c.or("AI_REASONING_EFFORT", "auto")))])), ("providers", tagvico.js.list(providers)),
         ]))
         ("automation", tagvico.js.obj([
-            ("scanInterval", tagvico.js.text(c.or("SCAN_INTERVAL", "*/30 * * * *"))), ("automaticProcessing", tagvico.js.yes(!c.on("DISABLE_AUTOMATIC_PROCESSING", false))),
+            ("scanInterval", tagvico.js.text(c.or("SCAN_INTERVAL", "*/30 * * * *"))), ("automaticProcessing", tagvico.js.yes(!c.limited("DISABLE_AUTOMATIC_PROCESSING"))),
             ("processPredefinedDocuments", tagvico.js.yes(c.on("PROCESS_PREDEFINED_DOCUMENTS", false) && !c.list("TAGS").is_empty())), ("processingMode", tagvico.js.text("standard")),
             ("writeMode", tagvico.js.text(tagvico.conf.write_mode(c))), ("useExistingData", on(c, "USE_EXISTING_DATA")), ("assignCustomFields", on(c, "ACTIVATE_CUSTOM_FIELDS", true)),
             ("assignOwner", tagvico.js.yes(false)), ("ownerProfiles", tagvico.js.text(c.get("OWNER_PROFILES"))),
@@ -130,8 +131,8 @@ pub fn show(c: tagvico.conf.Conf) -> std.json.Value needs { tagvico.conf.Boot, s
             ("controlled", tagvico.js.yes(policy.enabled)), ("maximumPerDocument", tagvico.js.num(policy.maximum.to_i64())), ("groups", tagvico.js.list(tagvico.tags.groups(c.get("TAG_GROUPS_JSON")))),
             ("vocabularySize", tagvico.js.num(policy.vocabulary.len().to_i64())), ("addProcessedTag", on(c, "ADD_AI_PROCESSED_TAG")), ("processedTagName", tagvico.js.text(c.or("AI_PROCESSED_TAG_NAME", "ai-processed"))),
             ("assignTags", on(c, "ACTIVATE_TAGGING", true)), ("assignCorrespondents", on(c, "ACTIVATE_CORRESPONDENTS", true)), ("assignDocumentType", on(c, "ACTIVATE_DOCUMENT_TYPE", true)), ("assignTitle", on(c, "ACTIVATE_TITLE", true)),
-            ("triggerTags", tagvico.js.strings(c.list("TAGS"))), ("restrictToExistingTags", on(c, "RESTRICT_TO_EXISTING_TAGS")),
-            ("restrictToExistingCorrespondents", on(c, "RESTRICT_TO_EXISTING_CORRESPONDENTS")), ("restrictToExistingDocumentTypes", on(c, "RESTRICT_TO_EXISTING_DOCUMENT_TYPES")),
+            ("triggerTags", tagvico.js.strings(c.list("TAGS"))), ("restrictToExistingTags", limited(c, "RESTRICT_TO_EXISTING_TAGS")),
+            ("restrictToExistingCorrespondents", limited(c, "RESTRICT_TO_EXISTING_CORRESPONDENTS")), ("restrictToExistingDocumentTypes", limited(c, "RESTRICT_TO_EXISTING_DOCUMENT_TYPES")),
         ]))
         ("security", tagvico.js.obj([
             ("externalApiEnabled", tagvico.js.yes(false)), ("apiKey", configured(c.get("API_KEY"))), ("customFields", tagvico.js.list(tagvico.js.arr(custom, "custom_fields"))),
@@ -291,7 +292,7 @@ pub fn change(input: std.json.Value) -> std.json.Value needs { tagvico.conf.Boot
 }
 
 test "saves checked settings once per revision" {
-    provide { std.sys.MemFs, std.sys.Random.Live } { provide { tagvico.conf.Boot.With([], "/data", "/web"), tagvico.state.State.Live(tagvico.state.cells()?) } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } { provide { tagvico.conf.Boot.With([], "/data", "/web"), tagvico.state.State.Live(tagvico.state.cells()?) } {
         std.sys.Fs.make_dir_all("/data")?
         tagvico.conf.write_private("/data/.env", "PAPERLESS_API_URL=http://p:8000/api\nOPENROUTER_API_KEY=secret-value\nUNKNOWN=kept\n")?
         let view = show(tagvico.conf.load())

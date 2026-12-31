@@ -6,7 +6,7 @@ fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 fn names_of(rows: Vec<std.json.Value>) -> Vec<str> {
     let out: Vec<str> = []
-    for r in rows { let n = tagvico.js.s(r, "name"); if !n.starts_with(tagvico.guard.PREFIX) { out.push(n.clone()) } }
+    for r in rows { let n = tagvico.js.s(r, "name"); if !tagvico.guard.is_claim(n) { out.push(n.clone()) } }
     out
 }
 
@@ -17,7 +17,7 @@ fn tag_ids(tags: Vec<std.json.Value>, wanted: Vec<str>) -> Vec<i64> {
 }
 
 /// The documents a scan looks at, after the trigger and ignore tags from Settings.
-fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.json.Value>) -> Vec<std.json.Value> needs { http.Client, tagvico.conf.Boot } fails { tagvico.Fault } {
+fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.json.Value>, skip: Vec<i64>) -> Vec<std.json.Value> needs { http.Client, tagvico.conf.Boot } fails { tagvico.Fault } {
     let q: Vec<(str, str)> = [("fields", "id,title,created,added,tags,correspondent")]
     let wanted = c.list("TAGS")
     if c.on("PROCESS_PREDEFINED_DOCUMENTS", false) && wanted.len() > 0 {
@@ -27,7 +27,6 @@ fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.js
         for id in ids { if !text.is_empty() { text.push(",") }; text.push("$id") }
         q.push(("tags__id__in", text))
     }
-    let skip = tag_ids(tags, c.list("IGNORE_TAGS"))
     let out: Vec<std.json.Value> = []
     for d in api.all("/documents/", q)? {
         let hidden = false
@@ -41,11 +40,11 @@ fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.js
 @derive(Copy, Eq)
 pub enum End { Skipped, Staged, Filed, Failed }
 
-/// Files one document.
-fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names, id: i64, title: str, source: str) -> End needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs, std.sys.Stdio } fails { tagvico.Fault } {
+/// Files one document. `skip` are the ignore tags; they hold for every way a document gets here.
+fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names, skip: Vec<i64>, id: i64, title: str, source: str) -> End needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs, std.sys.Stdio } fails { tagvico.Fault } {
     if !tagvico.history.is_open(db, id)? { return .Skipped }
     // Read again for each document, so a change to Review first stops automatic writes at once.
-    let c = tagvico.conf.load()
+    let c = same_connection(api)?
     let review = tagvico.conf.write_mode(c) == "review"
     let held: i64 = 0
     if review { held = tagvico.review.reserve(db, id, title, source)?; if held == 0 { return .Skipped } }
@@ -57,6 +56,13 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
         tagvico.history.status(db, id, title, "complete")?
         return .Skipped
     }
+    for t in tagvico.js.ints(tagvico.js.arr(doc, "tags")) {
+        if !skip.contains(t) { continue }
+        if held > 0 { tagvico.review.failed(db, held, "document has an ignore tag")? }
+        tagvico.history.status(db, id, title, "complete")?
+        log("Document $id has an ignore tag, so it is left alone")
+        return .Skipped
+    }
     let content = tagvico.js.s(doc, "content")
     if tagvico.text.len16(content).to_i64() < std.num.max(c.int("MIN_CONTENT_LENGTH", 10), 1) {
         if c.on("OCR_ENABLED", c.on("MISTRAL_OCR_ENABLED", false)) { tagvico.history.queue_ocr(db, id, title)? }
@@ -66,12 +72,23 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
         return .Failed
     }
     let found = tagvico.ai.analyze(c, names, id, tagvico.text.clip(content, 50000))?
+    // Everything may have changed while the model was thinking: the connection, the mode, and
+    // whether anybody still wants this document filed.
+    let c = same_connection(api)?
+    if db.count("SELECT COUNT(*) FROM ignored_documents WHERE document_id = ?", [.I(id)])? > 0 {
+        if held > 0 { tagvico.review.failed(db, held, "document is ignored")? }
+        tagvico.history.status(db, id, title, "complete")?
+        return .Skipped
+    }
+    if held == 0 && tagvico.conf.write_mode(c) == "review" {
+        held = tagvico.review.reserve(db, id, title, source)?
+        if held == 0 { tagvico.history.status(db, id, title, "complete")?; return .Skipped }
+    }
+    let review = held > 0
     if review {
         tagvico.review.stage(db, c, held, doc, found.document, found.metrics)?
         log("Document $id is waiting for review")
     } else {
-        // The mode may have changed while the model was thinking.
-        if tagvico.conf.write_mode(tagvico.conf.load()) == "review" { fail tagvico.Fault.bad("Writing changed to Review first; the next scan will queue this document") }
         let threshold = (try std.num.parse_f64(c.or("REVIEW_THRESHOLD", "0.6"))).ok() ?? 0.6
         let sure = std.json.object()
         let unsure = tagvico.ai.held(found.document, threshold)
@@ -84,6 +101,14 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
     }
     tagvico.history.status(db, id, title, "complete")?
     if review { .Staged } else { .Filed }
+}
+
+/// The settings now. Fails when Paperless is no longer the one this scan reads from: what is
+/// known about a document must never end up in another archive.
+fn same_connection(api: tagvico.paperless.Api) -> tagvico.conf.Conf needs { tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+    let c = tagvico.conf.load()
+    if !(c.paperless_url() == api.url && c.get("PAPERLESS_API_TOKEN") == api.token) { fail tagvico.Fault.new(503, "The Paperless connection changed during the scan, so the scan stopped") }
+    c
 }
 
 /// What a scan did, in the shape the current version answers.
@@ -110,17 +135,18 @@ fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http
     let c = tagvico.conf.load()
     if !c.configured() { fail tagvico.Fault.new(409, "Setup is not complete") }
     // Ask before the paid requests, not after them.
-    let gate = tagvico.state.State.get("gate")
-    if !(gate == "open") { fail tagvico.Fault.new(503, gate) }
+    let locked = tagvico.state.State.gate(c.paperless_url())
+    if !locked.is_empty() { fail tagvico.Fault.new(503, locked) }
     let _ = tagvico.ai.of_conf(c)?
     let api = tagvico.paperless.of_conf(c)?
     let db = tagvico.db.open(tagvico.conf.db_path())?
     defer db.close()
     let tags = api.all("/tags/")?
     let names = tagvico.ai.Names { tags: names_of(tags), senders: names_of(api.all("/correspondents/")?), kinds: names_of(api.all("/document_types/")?) }
+    let skip = tag_ids(tags, c.list("IGNORE_TAGS"))
     let queue: Vec<(i64, str)> = []
     let seen: Vec<i64> = []
-    for d in candidates(c, api, tags)? { seen.push(tagvico.js.n(d, "id")); queue.push((tagvico.js.n(d, "id"), tagvico.js.s(d, "title"))) }
+    for d in candidates(c, api, tags, skip)? { seen.push(tagvico.js.n(d, "id")); queue.push((tagvico.js.n(d, "id"), tagvico.js.s(d, "title"))) }
     for r in db.rows("SELECT document_id FROM rescan_requests ORDER BY requested_at ASC LIMIT 500")? {
         let id = tagvico.js.n(r, "document_id")
         if seen.contains(id) { continue }
@@ -139,7 +165,7 @@ fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http
         t.eligible += 1
         let attempt: i64 = 1
         while true {
-            match (try one(db, api, names, id, title, how)) {
+            match (try one(db, api, names, skip, id, title, how)) {
                 .Ok(end) => {
                     match end { .Skipped => { t.skipped += 1 }, .Staged => { t.staged += 1 }, .Filed => { t.processed += 1 }, .Failed => { t.failed += 1 } }
                     break
@@ -148,7 +174,10 @@ fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http
                     log("Document $id, attempt $attempt of $tries: ${e.message}")
                     // The write gate or the provider choice is wrong, not this document.
                     if e.status == 503 || e.status == 501 { fail e.clone() }
-                    if attempt >= tries {
+                    // Paperless has the change, or may have it. Trying again could undo what a
+                    // person did in the meantime.
+                    let sent = e.status == 500 || e.status == tagvico.paperless.UNSURE
+                    if sent || attempt >= tries {
                         tagvico.history.failed(db, id, title, "ai_failed", "ai", e.message)?
                         tagvico.history.status(db, id, title, "failed")?
                         t.failed += 1

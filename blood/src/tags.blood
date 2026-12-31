@@ -15,7 +15,7 @@ pub fn clean(names: Vec<str>) -> Vec<str> {
     for raw in names {
         let name = tagvico.text.squash(raw)
         let k = key(name)
-        if k.is_empty() || seen.contains(k) || name.starts_with(tagvico.guard.PREFIX) { continue }
+        if k.is_empty() || seen.contains(k) || tagvico.guard.is_claim(name) { continue }
         seen.push(k.clone())
         out.push(name.clone())
     }
@@ -70,7 +70,7 @@ pub fn policy(c: tagvico.conf.Conf) -> Policy needs { tagvico.conf.Boot } {
     }
     let max = c.int("TAG_MAX_PER_DOCUMENT", 4)
     Policy {
-        enabled: c.get("CONTROLLED_TAGGING_ENABLED") == "yes"
+        enabled: c.limited("CONTROLLED_TAGGING_ENABLED")
         maximum: (if max < 1 { 4 } else if max > 10 { 10 } else { max }).to_u64()
         vocabulary: clean(words)
     }
@@ -122,7 +122,7 @@ fn resolve(api: tagvico.paperless.Api, name: str, create: bool) -> i64 needs { h
 pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, suggestions: Vec<str>) -> Vec<i64> needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State } fails { tagvico.Fault } {
     let p = policy(c)
     let checked = enforce(p, suggestions)
-    let create = !p.enabled && !(c.get("RESTRICT_TO_EXISTING_TAGS") == "yes")
+    let create = !p.enabled && !c.limited("RESTRICT_TO_EXISTING_TAGS")
     let ids: Vec<i64> = []
     if p.enabled {
         tables(db)?
@@ -138,7 +138,7 @@ pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless
         if id > 0 && !ids.contains(id) { ids.push(id) }
     }
     let mark = c.get("AI_PROCESSED_TAG_NAME")
-    if c.get("ADD_AI_PROCESSED_TAG") == "yes" && !mark.trim().is_empty() {
+    if c.on("ADD_AI_PROCESSED_TAG", false) && !mark.trim().is_empty() {
         let id = resolve(api, mark.trim(), true)?
         if id > 0 && !ids.contains(id) { ids.push(id) }
     }

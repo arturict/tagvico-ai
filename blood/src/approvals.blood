@@ -62,6 +62,16 @@ fn complete(db: tagvico.db.Conn, household: str, id: str, status: str, result: s
         [tagvico.db.t(status), tagvico.db.t(result.encode()), tagvico.db.t(id), tagvico.db.t(household)])?
 }
 
+fn ids(v: std.json.Value, key: str) -> Vec<i64> { tagvico.js.ints(tagvico.js.arr(v, key)) }
+
+/// `live` with the difference between `before` and `wanted` applied.
+fn retag(before: Vec<i64>, wanted: Vec<i64>, live: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for t in live { if wanted.contains(t) || !before.contains(t) { out.push(t) } }
+    for t in wanted { if !before.contains(t) && !out.contains(t) { out.push(t) } }
+    out
+}
+
 fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str, kind: str, p: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     if kind == "action.create" || kind == "action.update" {
         let item = if kind == "action.create" { tagvico.actions.create(db, household, member, tagvico.js.with(p, "status", tagvico.js.text("open")), "ai")? }
@@ -75,9 +85,18 @@ fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member:
     }
     let api = tagvico.sync.api_for(db, c, household, member)?
     match kind {
-        "paperless.patch" => tagvico.sync.patch_document(api, tagvico.js.n(p, "documentId"), tagvico.js.get(p, "patch"))?
+        "paperless.patch" => {
+            let patch = tagvico.js.get(p, "patch")
+            // The assistant named all tags as it saw them. Tags somebody added since then stay.
+            if tagvico.js.has(patch, "tags") && tagvico.js.has(p, "tagsBefore") {
+                let live = api.document(tagvico.js.n(p, "documentId"), "id,tags")?
+                if !tagvico.js.has(live, "tags") { fail tagvico.Fault.bad("Paperless did not return the document's tags") }
+                patch = tagvico.js.with(patch, "tags", tagvico.js.numbers(retag(ids(p, "tagsBefore"), ids(patch, "tags"), ids(live, "tags"))))
+            }
+            tagvico.sync.patch_document(api, tagvico.js.n(p, "documentId"), patch, tagvico.js.obj([("added", tagvico.js.get(p, "documentAdded"))]))?
+        }
         "paperless.tag.create" => tagvico.sync.create_tag(api, p)?
-        "paperless.tag.update" => tagvico.sync.update_tag(api, tagvico.js.n(p, "tagId"), tagvico.js.get(p, "patch"))?
+        "paperless.tag.update" => tagvico.sync.update_tag(api, tagvico.js.n(p, "tagId"), tagvico.js.s(p, "tagName"), tagvico.js.get(p, "patch"))?
         "paperless.tag.delete" => {
             let raw = tagvico.js.s(p, "tagName")
             let count = tagvico.js.opt_n(p, "documentCount") ?? -1
@@ -92,6 +111,10 @@ fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member:
 pub fn execute(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let a = find(db, household, id)? ?? .Null
     if !(tagvico.js.s(a, "status") == "approved") { fail tagvico.Fault.bad("Approval must be approved before execution") }
+    tagvico.guard.belongs(tagvico.js.s(a, "created_at")) catch { e => {
+        complete(db, household, id, "failed", tagvico.js.obj([("error", tagvico.js.text(e.message))]))?
+        fail e
+    } }
     match (try run_change(db, c, household, member, tagvico.js.s(a, "action_type"), tagvico.js.get(a, "payload"))) {
         .Ok(r) => complete(db, household, id, "executed", r)?
         .Err(e) => {
@@ -100,4 +123,11 @@ pub fn execute(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: st
         }
     }
     find(db, household, id)? ?? .Null
+}
+
+test "keeps tags that were added while a proposal waited" {
+    // The assistant saw 1 and 2 and wants 2 and 3. Meanwhile somebody added 4 and removed 2.
+    assert retag([1, 2], [2, 3], [1, 4]) == [4, 3]
+    assert retag([1, 2], [2, 3], [1, 2]) == [2, 3]
+    assert retag([], [3], [3, 5]) == [3, 5]
 }

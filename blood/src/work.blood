@@ -5,83 +5,18 @@ namespace tagvico.work
 fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 fn nap() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(1)) }
 fn stopping() -> bool needs { tagvico.state.State } { !tagvico.state.State.get("stop").is_empty() }
-fn lock(why: str) needs { tagvico.state.State } { tagvico.state.State.put("gate", why) }
-
-const CHECKING: str = "Tagvico is checking that no other Tagvico writes to this Paperless. This takes a little over a minute after a start."
-const LOST: str = "Tagvico cannot reach Paperless right now, so it does not write to it."
-
-/// What the guard knows between two looks.
-struct Watch { url: str = "", token: str = "", tag: i64 = 0, until: i64 = 0, since: i64 = 0, open: bool = false, next: i64 = 0 }
-
-fn Watch.api(w: Watch) -> tagvico.paperless.Api { tagvico.paperless.Api { url: w.url.clone(), token: w.token.clone() } }
-
-fn Watch.unlock(mut w: Watch) needs { tagvico.state.State, std.sys.Stdio } {
-    w.open = true
-    tagvico.state.State.put("gate:url", w.url)
-    lock("open")
-    log("Paperless is free: this Tagvico may write to it now")
-}
-
-/// One look. Fails with 409 when another Tagvico uses this Paperless; then this one must stop.
-fn Watch.look(mut w: Watch, me: str, now: i64) needs { http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Stdio } fails { tagvico.Fault } {
-    let c = tagvico.conf.load()
-    if !c.configured() { lock("Setup is not complete"); return }
-    let api = tagvico.paperless.of_conf(c)?
-    if !(api.url == w.url) {
-        lock(CHECKING)
-        if w.tag > 0 { tagvico.guard.release(w.api(), w.tag) }
-        w = Watch { url: api.url.clone() }
-    }
-    w.token = api.token.clone()
-    if now < w.next { return }
-    w.next = now + 15
-    if w.tag == 0 || now >= w.until - tagvico.guard.LEASE_SECONDS + tagvico.guard.RENEW_SECONDS {
-        let fresh = w.tag == 0
-        let lease = tagvico.guard.claim(api, me)?
-        w.tag = lease.tag
-        // Our own clock from here on: the lease ends as many seconds after now as it was given.
-        w.until = now + tagvico.guard.LEASE_SECONDS
-        if fresh {
-            w.since = now
-            // A lease of our own that has not run out: nobody objected before, nobody else can have it.
-            if lease.mine { w.unlock() } else { lock(CHECKING); log(CHECKING) }
-        }
-        return
-    }
-    if !tagvico.guard.holds(api, me, tagvico.guard.Lease { tag: w.tag, mine: false, until: w.until })? {
-        fail tagvico.Fault.new(409, "Another Tagvico uses this Paperless. Stop it first; two versions must never write to the same Paperless.")
-    }
-    if !w.open && now - w.since >= tagvico.guard.CLAIM_SECONDS { w.unlock() }
-}
-
-/// Runs until the server stops. `stop` ends the server when another Tagvico is found.
-pub fn guard(me: str, stop: http.ServerHandle) needs { http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let w = Watch {}
-    let said = ""
+/// Runs until the server stops: keeps the claim on Paperless and the write gate; see `guard.blood`.
+pub fn guard() needs { http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let w = tagvico.guard.Watch {}
     while !stopping() {
-        let now = tagvico.text.now()
-        if (try w.look(me, now)) is .Err(e) {
-            if e.status == 409 {
-                lock(e.message)
-                log("Tagvico stops: ${e.message}")
-                tagvico.state.State.put("fatal", e.message)
-                stop.shutdown()
-                break
-            }
-            // Short trouble is fine while the lease still runs; then nobody may assume it is ours.
-            if !w.open || now > w.until - 120 {
-                if w.open { w.open = false; w.tag = 0 }
-                lock(LOST)
-            }
-            if !(said == e.message) { log("Paperless: ${e.message}"); said = e.message.clone() }
-        } else { said = "" }
+        w.look()
         nap()
     }
-    lock("Tagvico is stopping")
-    // A document being written right now may finish; the lease goes only after that.
+    tagvico.state.State.shut_gate("Tagvico is stopping")
+    // A document being written right now may finish; the claim goes only after that.
     let left: i64 = 6
     while left > 0 && !tagvico.state.State.get("scan").is_empty() { nap(); left -= 1 }
-    if w.tag > 0 && tagvico.state.State.get("fatal").is_empty() { tagvico.guard.release(w.api(), w.tag) }
+    w.leave()
     tagvico.state.State.put("released", "yes")
 }
 
@@ -92,11 +27,12 @@ pub fn schedule() needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, t
     while !stopping() {
         nap()
         let now = tagvico.text.now()
-        if now / 60 == minute || !(tagvico.state.State.get("gate") == "open") { continue }
+        if now / 60 == minute { continue }
         minute = now / 60
         let c = tagvico.conf.load()
+        if !tagvico.state.State.gate(c.paperless_url()).is_empty() { continue }
         let plan = tagvico.cron.parse(c.or("SCAN_INTERVAL", "*/30 * * * *"))
-        if !c.on("DISABLE_AUTOMATIC_PROCESSING", false) && plan is .Some(p) && tagvico.cron.due(p, now) {
+        if !c.limited("DISABLE_AUTOMATIC_PROCESSING") && plan is .Some(p) && tagvico.cron.due(p, now) {
             if (try tagvico.scan.run("schedule")) is .Err(e) { log("Scheduled scan: ${e.message}") }
         }
         if !stopping() && now - synced >= 600 {

@@ -12,12 +12,31 @@ pub shareable service State {
     fn begin(key: str) -> bool;
     /// How often `key` was counted since its window began; `add` counts once more.
     fn tally(key: str, now: i64, window: i64, add: bool) -> i64;
+    /// Opens the write gate for the Paperless at `url`, until the moment `until`.
+    fn open_gate(url: str, until: i64);
+    /// Closes the write gate. `why` is shown to people.
+    fn shut_gate(why: str);
+    /// `""` when Tagvico may write to the Paperless at `url` right now, or else the reason why not.
+    /// The end is checked here, so a guard that hangs cannot leave the gate open.
+    fn gate(url: str) -> str;
 }
 
 /// Keys come from sign-in attempts, so the table is keyed against collisions and bounded.
 const MAX_KEYS: u64 = 10000
 
-pub layer State.Live(move cells: std.sync.Mutex<std.SecureMap<str, str>>): State {
+const OPEN: str = "open "
+const STALE: str = "Tagvico is checking that it may still write to this Paperless."
+
+pub layer State.Live(move cells: std.sync.Mutex<std.SecureMap<str, str>>): State needs { std.sys.Clock } {
+    fn open_gate(url: str, until: i64) { cells.with(|mut m: std.SecureMap<str, str>| -> () { m.insert("gate", "$OPEN$until $url") }) }
+    fn shut_gate(why: str) { cells.with(|mut m: std.SecureMap<str, str>| -> () { m.insert("gate", why.clone()) }) }
+    fn gate(url: str) -> str {
+        let now = tagvico.text.now()
+        let v: str = cells.with(|mut m: std.SecureMap<str, str>| -> str { m.get_cloned_str("gate") ?? "Tagvico is starting" })
+        if !v.starts_with(OPEN) { return v }
+        let p = v.split(" ")
+        if p.len() == 3 && now < ((try std.text.parse_i64(p[1])).ok() ?? 0) && p[2] == url { "" } else { STALE.clone() }
+    }
     fn get(key: str) -> str { cells.with(|mut m: std.SecureMap<str, str>| -> str { m.get_cloned_str(key) ?? "" }) }
     fn put(key: str, value: str) { cells.with(|mut m: std.SecureMap<str, str>| -> () { m.insert(key.clone(), value.clone()) }) }
     fn drop(key: str) { cells.with(|mut m: std.SecureMap<str, str>| -> () { let _ = m.remove(key) }) }
@@ -55,7 +74,7 @@ pub fn cells() -> std.sync.Mutex<std.SecureMap<str, str>> needs { std.sys.Random
 }
 
 test "counts within a window and starts again after it" {
-    provide { std.sys.Random.Live } {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
         provide { State.Live(cells()?) } {
             assert State.tally("try:a", 100, 10, true) == 1
             assert State.tally("try:a", 105, 10, true) == 2
@@ -65,6 +84,24 @@ test "counts within a window and starts again after it" {
             assert State.begin("scan") && !State.begin("scan")
             State.drop("scan")
             assert State.begin("scan")
+        }
+    }
+}
+
+test "the write gate is open for one Paperless and for a limited time" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        provide { State.Live(cells()?) } {
+            let now = tagvico.text.now()
+            assert !State.gate("http://a/api").is_empty()
+            State.open_gate("http://a/api", now + 60)
+            assert State.gate("http://a/api").is_empty()
+            assert !State.gate("http://b/api").is_empty()
+            State.open_gate("http://a/api", now - 1)
+            assert State.gate("http://a/api") == STALE
+            State.shut_gate("open 9999999999 is only a sentence")
+            assert !State.gate("http://a/api").is_empty()
+            State.shut_gate("Because")
+            assert State.gate("http://a/api") == "Because"
         }
     }
 }

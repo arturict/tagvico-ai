@@ -8,7 +8,7 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     let db = tagvico.db.open(path, true)?
     defer db.close()
     let version = db.count("PRAGMA user_version")?
-    if version == tagvico.db.SCHEMA_VERSION { late_column(db)?; return }
+    if version == tagvico.db.SCHEMA_VERSION { alone(db)?; late_column(db)?; return }
     let tables = db.count("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")?
     if there && (tables > 0 || version > 0) {
         fail tagvico.Fault.new(409, "This database has version $version, and the Blood version only works with version ${tagvico.db.SCHEMA_VERSION}. Nothing was changed. Start the current Tagvico version once so it can upgrade the database, then switch again.")
@@ -20,6 +20,17 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     db.script("PRAGMA user_version = ${tagvico.db.SCHEMA_VERSION}")?
     db.script("COMMIT")?
     late_column(db)?
+}
+
+/// Refuses while another program has the database open. Releases up to 3.5.1 do not know the lock
+/// on the folder, but they keep the database open, and SQLite leaves its journal mode only for
+/// the last connection.
+fn alone(db: tagvico.db.Conn) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.script("PRAGMA busy_timeout = 3000")?
+    let left = try db.row("PRAGMA journal_mode=DELETE")
+    let ok = if left is .Ok(.Some(r)) { tagvico.js.s(r, "journal_mode") == "delete" } else { false }
+    if !ok { fail tagvico.Fault.new(409, "Another program has the database in this data folder open, probably another Tagvico. Stop it first; two versions must never write to the same data.") }
+    let _ = db.rows("PRAGMA journal_mode=WAL")?
 }
 
 /// The current version adds this column when it first writes history, not with its schema version.

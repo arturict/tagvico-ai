@@ -67,13 +67,22 @@ pub fn is_date(s: str) -> bool {
 
 priv fn two(s: str) -> str { if s.len() == 1 { "0$s" } else { s.clone() } }
 
+/// The rest of a timestamp after its date, such as `T10:00:00+01:00`.
+priv fn is_time(rest: str) -> bool {
+    if rest.len() < 6 || !(rest.byte(0) == 'T' || rest.byte(0) == ' ') || rest.byte(3) != ':' { return false }
+    for i in 1..rest.len() { if !"0123456789:.+-Z".contains(std.text.from_utf8_lossy([rest.byte(i)])) { return false } }
+    true
+}
+
 /// A document date as `YYYY-MM-DD` from ISO text, `dd.mm.yyyy` or `dd-mm-yyyy`.
 ///
-/// The current version writes 1990-01-01 when it cannot read the date. This one answers `.None`
-/// and leaves the date in Paperless alone.
+/// The whole text has to be one date: a range or anything else answers `.None`, and the date in
+/// Paperless stays as it is.
 pub fn document_date(raw: str) -> Option<str> {
     let s = raw.trim()
-    if s.len() >= 10 && is_date(s[0..std.text.floor_char_boundary(s, 10)]) { return .Some(s[0..10].clone()) }
+    if s.len() >= 10 && is_date(s[0..std.text.floor_char_boundary(s, 10)]) {
+        return if s.len() == 10 || is_time(s[10..]) { .Some(s[0..10].clone()) } else { .None }
+    }
     for sep in [".", "-"] {
         let p = s.split(sep)
         if p.len() == 3 && p[2].len() == 4 && !p[0].is_empty() && p[0].len() <= 2 && !p[1].is_empty() && p[1].len() <= 2 {
@@ -114,7 +123,8 @@ test "reads the date spellings documents use and rejects the rest" {
     assert document_date("28.2.2026") == .Some("2026-02-28")
     assert document_date("28-02-2026") == .Some("2026-02-28")
     assert document_date("30.02.2026").is_none()
-    assert document_date("soon").is_none()
+    assert document_date("2026-02-28 10:00") == .Some("2026-02-28")
+    for bad in ["soon", "2026-01-01 to 2026-02-01", "2026-01-01/2026-02-01", "2026-01-01 2026-02-01", "2026-01-01x", "03.13.2026", "1.1.2026 - 2.1.2026", "1990"] { assert document_date(bad).is_none() }
     assert document_date("éééééééééé").is_none()
     assert http_date("Thu, 31 Dec 2026 10:43:13 GMT") == 1798713793
     assert http_date("nonsense") == 0

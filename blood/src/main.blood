@@ -43,14 +43,12 @@ fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
     defer { std.sys.Fs.close(move folder) catch { _e => {} } }
     tagvico.setup.database()?
     let _ = tagvico.conf.session_secret()?
-    let me = tagvico.guard.instance()?
     // One connection stays open, so SQLite does not fold the journal away after every request.
     let keeper = tagvico.db.open(tagvico.conf.db_path())?
     defer keeper.close()
     let recovered = tagvico.review.recover(keeper)?
     if recovered > 0 { log("$recovered interrupted review decisions are back in the queue") }
     let _ = keeper.run("UPDATE processing_status SET status = 'failed' WHERE status = 'processing'")?
-    tagvico.state.State.put("gate", "Tagvico is starting")
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 256 }, workers: WORKERS }) catch { _e => fail tagvico.Fault.new(500, "This machine has too few threads") }
     defer pool.release()
     // Before the server, so a stop signal that comes early is not lost.
@@ -63,7 +61,7 @@ fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
     let ended: str = provide { http.SseHub.None, WorkerHandler.Site } {
         scope {
             let workers = fork { pool.run() }
-            let guard = fork { tagvico.work.guard(me, handle) }
+            let guard = fork { tagvico.work.guard() }
             let jobs = fork { tagvico.work.schedule() }
             let why: str = provide { http.WorkerLane.FromPool(pool), tls.Disabled, Exchange.Site, http.Ticker.None, http.PipeLane.None } {
                 try {
@@ -75,11 +73,10 @@ fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
             tagvico.state.State.put("scan:stop", "Tagvico is stopping")
             let left: i64 = 80
             while left > 0 && tagvico.state.State.get("released").is_empty() { std.sys.Clock.sleep(std.time.millis(100)); left -= 1 }
-            let fatal = tagvico.state.State.get("fatal")
             // An AI request can take two minutes. Nothing is written any more, so do not wait for it.
             if !why.is_empty() { log(why) }
             log("Tagvico stopped")
-            std.sys.Process.exit(if fatal.is_empty() && why.is_empty() { 0 } else { 1 })
+            std.sys.Process.exit(if why.is_empty() { 0 } else { 1 })
             pool.close()
             workers.join_ok()
             guard.join_ok()

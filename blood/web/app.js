@@ -146,6 +146,22 @@ function login() {
 
 /* ---------- frame ---------- */
 
+/** What Tagvico cannot find out by itself. Until it is answered, nothing is written. */
+function onlyWriter({ address, previous }) {
+  const confirm = (sameArchive) => async () => {
+    await api('POST', '/api/blood/only-writer', { address, noOtherTagvico: true, sameArchive });
+    say('Thank you. Tagvico checks for about a minute, then it can write.');
+    await frame();
+  };
+  return h('div', { className: 'lock ask', role: 'status' },
+    h('strong', {}, 'Tagvico only reads for now. '),
+    `Does another Tagvico work on the Paperless at ${address}? This version cannot see a current version that uses another data folder. Two at once could undo each other's changes, so stop the other one first.`,
+    previous && h('p', {}, `Before, this Tagvico worked with ${previous}. If ${address} is another archive, actions, suggestions and approvals from before stay away from it.`),
+    h('div', { className: 'row' }, previous
+      ? [button('No other Tagvico, same archive', confirm(true)), button('No other Tagvico, different archive', confirm(false))]
+      : button('No other Tagvico works on it', confirm())));
+}
+
 const PAGES = { companion: ['Chat', chat], inbox: ['Inbox', inbox], actions: ['Actions', actions], history: ['History', past], household: ['Household', household], settings: ['Settings', settings] };
 
 async function frame() {
@@ -156,7 +172,8 @@ async function frame() {
   document.title = `${title} · Tagvico (Blood pre-alpha)`;
   const main = h('main', {}, empty('Loading…'));
   put(app, h('div', { className: 'shell' },
-    nav.writeLock && h('div', { className: 'lock', role: 'status' }, `Changes to Paperless are paused: ${nav.writeLock}`),
+    nav.onlyWriter ? onlyWriter(nav.onlyWriter)
+      : nav.writeLock && h('div', { className: 'lock', role: 'status' }, `Changes to Paperless are paused: ${nav.writeLock}`),
     h('nav', { className: 'side', 'aria-label': 'Main' },
       h('div', { className: 'brand' }, h('img', { src: '/tagvico-icon.png', alt: '' }), h('span', {}, 'Tagvico', stamp())),
       Object.entries(PAGES).filter(([key]) => key !== 'settings' || nav.role === 'owner').map(([key, [text]]) =>
@@ -251,7 +268,7 @@ function approval(entry, done) {
   };
   const doc = entry.payload?.documentId || entry.payload?.paperlessDocumentId;
   return h('section', { className: 'card' }, h('h2', {}, KINDS[entry.action_type] || entry.action_type), doc && h('p', {}, docLink(doc)),
-    h('div', { className: 'scroll' }, h('table', {}, h('tbody', {}, Object.entries(entry.payload || {}).flatMap(([key, value]) => key === 'patch' && value ? Object.entries(value) : [[key, value]])
+    h('div', { className: 'scroll' }, h('table', {}, h('tbody', {}, Object.entries(entry.payload || {}).filter(([key]) => key !== 'documentAdded' && key !== 'tagsBefore').flatMap(([key, value]) => key === 'patch' && value ? Object.entries(value) : [[key, value]])
       .map(([key, value]) => h('tr', {}, h('th', {}, key.replace(/_/g, ' ')), h('td', {}, show(value))))))),
     decider() ? h('div', { className: 'row' }, button('Approve', decide('approved', 'Done'), 'main'), button('Reject', decide('rejected', 'Rejected. Nothing was changed.'))) : empty('An owner or adult decides this.'));
 }

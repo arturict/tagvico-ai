@@ -46,7 +46,7 @@ pub fn proposal(c: tagvico.conf.Conf, found: std.json.Value, doc: std.json.Value
     let out = std.json.object()
     if c.on("ACTIVATE_TAGGING", true) {
         out.push("tags", tagvico.js.strings(tagvico.tags.enforce(tagvico.tags.policy(c), tagvico.js.texts(tagvico.js.arr(found, "tags"))).valid))
-    } else if c.get("ADD_AI_PROCESSED_TAG") == "yes" {
+    } else if c.on("ADD_AI_PROCESSED_TAG", false) {
         out.push("tags", tagvico.js.strings(tagvico.tags.clean(c.list("AI_PROCESSED_TAG_NAME"))))
     }
     if c.on("ACTIVATE_TITLE", true) {
@@ -101,7 +101,7 @@ pub fn materialize(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paper
     if tagvico.text.document_date(trimmed(p, "created")) is .Some(day) { out.push("created", tagvico.js.text(day)) }
     let kind = trimmed(p, "document_type")
     if !kind.is_empty() {
-        let id = named_id(api, "/document_types/", kind, tagvico.js.obj([("name", tagvico.js.text(kind)), ("matching_algorithm", tagvico.js.num(1)), ("match", tagvico.js.text("")), ("is_insensitive", tagvico.js.yes(true))]), true)?
+        let id = named_id(api, "/document_types/", kind, tagvico.js.obj([("name", tagvico.js.text(kind)), ("matching_algorithm", tagvico.js.num(1)), ("match", tagvico.js.text("")), ("is_insensitive", tagvico.js.yes(true))]), !c.limited("RESTRICT_TO_EXISTING_DOCUMENT_TYPES"))?
         if id > 0 { out.push("document_type", tagvico.js.num(id)) }
     }
     if tagvico.js.has(p, "custom_fields") {
@@ -110,7 +110,7 @@ pub fn materialize(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paper
     }
     let sender = trimmed(p, "correspondent")
     if !sender.is_empty() && !tagvico.js.b(live, "correspondent") {
-        let id = named_id(api, "/correspondents/", sender, tagvico.js.obj([("name", tagvico.js.text(sender))]), !c.on("RESTRICT_TO_EXISTING_CORRESPONDENTS", false))?
+        let id = named_id(api, "/correspondents/", sender, tagvico.js.obj([("name", tagvico.js.text(sender))]), !c.limited("RESTRICT_TO_EXISTING_CORRESPONDENTS"))?
         if id > 0 { out.push("correspondent", tagvico.js.num(id)) }
     }
     let language = trimmed(p, "language")
@@ -124,15 +124,17 @@ fn named_id(api: tagvico.paperless.Api, path: str, name: str, body: std.json.Val
     if create { tagvico.js.n(api.post(path, body)?, "id") } else { 0 }
 }
 
-/// Writes a proposal to its document and the history. Shared by Apply and automatic mode.
+/// Writes a proposal to its document and the history. Shared by Apply and automatic mode. Sends
+/// only what the document does not have yet, so that doing it twice changes nothing.
 pub fn write(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, p: std.json.Value, original: std.json.Value, source: str, metrics: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State } fails { tagvico.Fault } {
     tagvico.history.keep_original(db, doc, original)?
     let before = api.get("/documents/$doc/")?
     if !tagvico.js.has(before, "tags") || !tagvico.js.has(before, "custom_fields") { fail tagvico.Fault.bad("Paperless did not return the document") }
+    tagvico.sync.same_document(original, before)?
     let patch = materialize(db, c, api, doc, p, before)?
-    let _ = api.patch("/documents/$doc/", patch)?
+    let change = tagvico.sync.different(patch, before)
+    let after = if tagvico.js.keys(change).is_empty() { before.clone() } else { tagvico.sync.commit(api, doc, change, before)? }
     // Paperless has the change from here on, so nothing below may report it as not applied.
-    let after = (try api.get("/documents/$doc/")).ok() ?? before.clone()
     let diff = tagvico.history.compare(before, after)
     let title = tagvico.js.s(after, "title")
     let sender = tagvico.js.s(p, "correspondent")
@@ -150,22 +152,28 @@ fn done(db: tagvico.db.Conn, id: i64) needs { tagvico.db.Sqlite } fails { tagvic
     tagvico.history.processed(db, tagvico.js.n(row, "document_id"), tagvico.js.s(row, "title"))?
 }
 
+fn write_for(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, row: std.json.Value, made: str, source: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
+    tagvico.guard.belongs(made)?
+    write(db, c, api, doc, tagvico.js.get(row, "proposed_metadata"), tagvico.js.get(row, "original_metadata"), source, tagvico.js.get(row, "analysis_metrics"))?
+}
+
 const GONE: str = "Suggestion is no longer pending"
 
 /// Applies one suggestion because a person said so.
-pub fn apply(db: tagvico.db.Conn, c: tagvico.conf.Conf, id: i64, by: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State } fails { tagvico.Fault } {
+pub fn apply(db: tagvico.db.Conn, c: tagvico.conf.Conf, id: i64, by: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
     let api = tagvico.paperless.of_conf(c)?
     let n = db.run("UPDATE review_suggestions SET status = 'applying', reviewed_by = COALESCE(?, reviewed_by), updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND status = 'pending'", [tagvico.db.t(by), .I(id)])?
     if n == 0 { fail tagvico.Fault.new(409, GONE) }
     let row = parsed(db.row("SELECT * FROM review_suggestions WHERE id = ?", [.I(id)])? ?? .Null)
     let doc = tagvico.js.n(row, "document_id")
+    let made = tagvico.js.s(row, "staged_at")
     let source = tagvico.js.s(row, "source")
-    let diff = write(db, c, api, doc, tagvico.js.get(row, "proposed_metadata"), tagvico.js.get(row, "original_metadata"), source, tagvico.js.get(row, "analysis_metrics")) catch {
+    let diff = write_for(db, c, api, doc, row, made, source) catch {
         e => {
             if e.status == 500 { fail e }
             let _ = db.run("UPDATE review_suggestions SET status = 'pending', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'applying'", [tagvico.db.t(e.message), .I(id)])?
-            fail tagvico.Fault.new(if e.status == 503 { 503 } else { 502 }, e.message)
+            fail tagvico.Fault.new(if e.status == 503 || e.status == 409 { e.status } else { 502 }, e.message)
         }
     }
     db.script("BEGIN IMMEDIATE")?

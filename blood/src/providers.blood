@@ -93,7 +93,7 @@ pub fn to_env(id: str, values: std.json.Value) -> Vec<(str, str)> fails { tagvic
 /// The models the provider lists for this account.
 pub fn models(m: tagvico.ai.Model) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
     let r = tagvico.net.send(tagvico.net.Call { method: .Get, url: "${m.base}/models", auth: if m.key.is_empty() { "" } else { "Bearer ${m.key}" }, timeout_ms: 10000, max_bytes: 4194304 })
-    if !r.ok() { fail tagvico.Fault { status: 502, message: "Model discovery failed: ${r.problem()}", code: r.status.to_i32(), field: "" } }
+    if !r.ok() { fail tagvico.Fault { status: 502, message: "Model discovery failed. ${tagvico.ai.refusal(r)}", code: r.status.to_i32(), field: "" } }
     let found = tagvico.js.arr(r.body, "data")
     if found.is_empty() { found = tagvico.js.arr(r.body, "models") }
     let out: Vec<std.json.Value> = []

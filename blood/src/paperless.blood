@@ -14,7 +14,10 @@ pub fn of_conf(c: tagvico.conf.Conf) -> Api needs { tagvico.conf.Boot } fails { 
     a
 }
 
-/// One request without the gate. Only the lease in `guard.blood` and reads may use it directly.
+/// The status of a fault after which nobody knows whether Paperless made the change.
+pub const UNSURE: u16 = 504
+
+/// One request without the gate. Only the claim in `guard.blood` and reads may use it directly.
 pub fn Api.raw(a: Api, method: http.Method, path: str, body: Option<std.json.Value>, timeout_ms: u64 = 30000) -> tagvico.net.Reply needs { http.Client } {
     tagvico.net.send(tagvico.net.Call { method, url: "${a.url}$path", auth: "Token ${a.token}", accept: ACCEPT, body: body.clone(), timeout_ms })
 }
@@ -32,11 +35,13 @@ pub fn Api.get(a: Api, path: str, params: Vec<(str, str)> = []) -> std.json.Valu
 
 /// Every write to Paperless goes through here.
 pub fn Api.write(a: Api, method: http.Method, path: str, body: Option<std.json.Value>) -> std.json.Value needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
-    let gate = tagvico.state.State.get("gate")
-    if !(gate == "open") { fail tagvico.Fault.new(503, if gate.is_empty() { "Writing to Paperless is locked" } else { gate }) }
-    // The gate was opened for one Paperless. After a change of address the new one needs its own lease.
-    if !(tagvico.state.State.get("gate:url") == a.url) { fail tagvico.Fault.new(503, "Tagvico is still checking that it is the only one writing to this Paperless") }
-    answer(a.raw(method, path, body))?
+    // Asked again for every single change, and only for the Paperless the change was meant for.
+    let locked = tagvico.state.State.gate(a.url)
+    if !locked.is_empty() { fail tagvico.Fault.new(503, locked) }
+    let r = a.raw(method, path, body)
+    // No answer, or trouble on the server's side: the change may have happened. Never send it twice.
+    if r.status == 0 || r.status >= 500 { fail tagvico.Fault { status: UNSURE, message: "Paperless did not confirm the change (${r.problem()})", code: r.status.to_i32(), field: "" } }
+    answer(r)?
 }
 
 pub fn Api.patch(a: Api, path: str, body: std.json.Value) -> std.json.Value needs { http.Client, tagvico.state.State } fails { tagvico.Fault } { a.write(.Patch, path, .Some(body.clone()))? }
@@ -44,19 +49,34 @@ pub fn Api.post(a: Api, path: str, body: std.json.Value) -> std.json.Value needs
 pub fn Api.delete(a: Api, path: str) needs { http.Client, tagvico.state.State } fails { tagvico.Fault } { let _ = a.write(.Delete, path, .None)? }
 
 /// Every row of a paged list, 100 at a time. Paging by number keeps the token on our address:
-/// the `next` link in the answer is never followed.
+/// the `next` link in the answer is never followed. Fails unless every row is there: half a list
+/// must never pass for the whole one.
 pub fn Api.all(a: Api, path: str, params: Vec<(str, str)> = []) -> Vec<std.json.Value> needs { http.Client } fails { tagvico.Fault } {
+    // Somebody may add or remove a row between two pages, so a mismatch is worth another look.
+    for _attempt in 0..3u64 { if a.pages(path, params)? is .Some(all) { return all.clone() } }
+    fail tagvico.Fault.new(502, "Paperless did not return its complete list for $path")
+}
+
+fn Api.pages(a: Api, path: str, params: Vec<(str, str)>) -> Option<Vec<std.json.Value>> needs { http.Client } fails { tagvico.Fault } {
     let out: Vec<std.json.Value> = []
+    let seen = std.Set.new<i64>()
     let page: i64 = 1
-    while page <= 1000 {
+    while true {
         let q: Vec<(str, str)> = [("page", "$page"), ("page_size", "100")]
         for (k, v) in params { q.push((k.clone(), v.clone())) }
         let r = a.get(path, q)?
-        for x in tagvico.js.arr(r, "results") { out.push(x.clone()) }
-        if tagvico.js.is_null(r, "next") { break }
+        if !tagvico.js.is_list(tagvico.js.get(r, "results")) { return .None }
+        for x in tagvico.js.arr(r, "results") {
+            let id = tagvico.js.n(x, "id")
+            if id <= 0 || seen.contains(id) { return .None }
+            seen.insert(id)
+            out.push(x.clone())
+        }
+        if tagvico.js.is_null(r, "next") { return if tagvico.js.opt_n(r, "count") == .Some(out.len().to_i64()) { .Some(out) } else { .None } }
+        if tagvico.js.arr(r, "results").is_empty() || page >= 10000 { return .None }
         page += 1
     }
-    out
+    .None
 }
 
 pub fn Api.document(a: Api, id: i64, fields: str) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {

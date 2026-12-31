@@ -221,7 +221,7 @@ pub fn synced(db: tagvico.db.Conn, household: str, id: str, fingerprint: str, er
 }
 
 pub fn sync_targets(db: tagvico.db.Conn, limit: i64) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
-    db.rows("SELECT ac.id AS case_id, ac.household_id, ac.sync_status,
+    db.rows("SELECT ac.id AS case_id, ac.household_id, ac.sync_status, ac.created_at,
       COALESCE(ac.assignee_member_id, (
         SELECT hm.id FROM household_members hm WHERE hm.household_id=ac.household_id AND hm.active=1
         ORDER BY CASE WHEN hm.paperless_token_encrypted IS NOT NULL THEN 0 ELSE 1 END,

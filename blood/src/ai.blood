@@ -47,6 +47,19 @@ pub fn of_conf(c: tagvico.conf.Conf) -> Model needs { tagvico.conf.Boot } fails 
     m
 }
 
+/// Why a provider refused, in our words. Its own words may repeat the key or the document.
+pub fn refusal(r: tagvico.net.Reply) -> str {
+    if r.status == 0 { return "The AI provider could not be reached or did not answer in time" }
+    let why = if r.status == 401 || r.status == 403 { "it did not accept the key" }
+        else if r.status == 404 { "it does not know this model or address" }
+        else if r.status == 429 { "the limit of the account is reached" }
+        else if r.status == 413 { "the document is too large for it" }
+        else if r.status >= 500 { "it has a problem of its own" }
+        else if r.status >= 300 && r.status < 400 { "it moved to another address; use the final one in Settings" }
+        else { "it did not accept the request" }
+    "The AI provider answered with status ${r.status}: $why"
+}
+
 /// One chat completion. `extra` adds members such as `tools`. Answers the whole reply object.
 pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.json.Value)> = [], timeout_ms: u64 = 120000) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
     let body = std.json.object()
@@ -58,7 +71,7 @@ pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.js
         method: .Post, url: "${m.base}/chat/completions", auth: "Bearer ${if m.key.is_empty() { "tagvico" } else { m.key }}",
         body: .Some(body.finish()), timeout_ms
     })
-    if !r.ok() { fail tagvico.Fault { status: 502, message: "The AI provider answered with an error: ${r.problem()}", code: r.status.to_i32(), field: "" } }
+    if !r.ok() { fail tagvico.Fault { status: 502, message: refusal(r), code: r.status.to_i32(), field: "" } }
     if tagvico.js.arr(r.body, "choices").is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
     r.body
 }
@@ -140,11 +153,11 @@ pub fn prompt(c: tagvico.conf.Conf, names: Names) -> str needs { tagvico.conf.Bo
         i += 1
     }
     let all = "$base\n\n${SHAPE.replace("%CUSTOMFIELDS%", fields.finish().encode())}"
-    let free = !(c.get("RESTRICT_TO_EXISTING_TAGS") == "yes") && !(c.get("RESTRICT_TO_EXISTING_CORRESPONDENTS") == "yes")
-    if c.get("USE_EXISTING_DATA") == "yes" && free {
+    let free = !c.limited("RESTRICT_TO_EXISTING_TAGS") && !c.limited("RESTRICT_TO_EXISTING_CORRESPONDENTS")
+    if c.on("USE_EXISTING_DATA", false) && free {
         all = "Pre-existing tags: ${joined(words)}\n\nPre-existing correspondents: ${joined(names.senders)}\n\nPre-existing document types: ${joined(names.kinds)}\n\n$all"
     }
-    if c.get("USE_PROMPT_TAGS") == "yes" {
+    if c.on("USE_PROMPT_TAGS", false) {
         all = "Take these tags and try to match one or more to the document content.\n\n$all\n\nOnly use tags from this list: ${c.get("PROMPT_TAGS")}"
     }
     all = all.replace("%RESTRICTED_TAGS%", joined(words)).replace("%RESTRICTED_CORRESPONDENTS%", joined(names.senders))
@@ -158,8 +171,9 @@ pub fn held(found: std.json.Value, threshold: f64) -> Vec<str> {
     let scores = tagvico.js.get(found, "confidence")
     let out: Vec<str> = []
     for f in HELD {
+        // No score, no number, or one outside 0 to 1 says nothing, so the field waits.
         let score = tagvico.js.get(scores, f).as_f64() ?? -1.0
-        if score < threshold || f == "owner" { out.push(f.clone()) }
+        if !(score >= threshold && score <= 1.0) || f == "owner" { out.push(f.clone()) }
     }
     out
 }
@@ -204,8 +218,7 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
     if raw.trim().is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
     let metrics = usage(r)
     let .Some(found) = unfence(raw) else {
-        // Not JSON: keep what we have to show a person, and hold everything back.
-        return Found { document: tagvico.js.obj([("tags", tagvico.js.list([])), ("correspondent", .Null)]), metrics }
+        fail tagvico.Fault.new(502, "The AI model did not answer with metadata Tagvico can read")
     }
     if !tagvico.js.is_list(tagvico.js.get(found, "tags")) || !tagvico.js.get(found, "correspondent").is_str() {
         fail tagvico.Fault.new(502, "Invalid response structure: missing tags array or correspondent string")
@@ -217,5 +230,6 @@ test "reads fenced answers and holds unsure fields" {
     let v = unfence("```json\n{\"tags\":[],\"confidence\":{\"title\":0.9,\"tags\":0.2,\"owner\":1}}\n```") ?? .Null
     let h = held(v, 0.6)
     assert !h.contains("title") && h.contains("tags") && h.contains("correspondent") && h.contains("owner")
+    for bad in ["{}", "{\"confidence\":null}", "{\"confidence\":{\"title\":\"0.9\"}}", "{\"confidence\":{\"title\":95}}", "{\"confidence\":{\"title\":true}}", "{\"confidence\":[1]}"] { assert held(unfence(bad) ?? .Null, 0.6).len() == 6 }
     assert unfence("sorry, no").is_none()
 }
