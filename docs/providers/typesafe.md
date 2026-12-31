@@ -162,7 +162,8 @@ TYPESAFE_API_KEY=... node scripts/jev-eval.mjs
 ## Privacy and cost
 
 Document text is sent to TypeSafe's hosted API; there is no local option.
-Review TypeSafe's terms before sending sensitive documents. Pricing at the
-time of writing is USD 0.042 per million input tokens with free output tokens,
+Review TypeSafe's terms before sending sensitive documents. Input tokens cost
+USD 0.021 per million until 2026-12-31 and USD 0.042 from 2027-01-01, output
+tokens are free (checked 2026-12-31),
 and the OCR text is billed once per request regardless of the number of
 questions.

@@ -270,7 +270,8 @@ person's history, and a restart removes all histories. Uploads wait for the
 Paperless consumption task, link the existing document when Paperless reports a
 duplicate, and can optionally run Tagvico metadata classification. Automatic
 metadata for bot uploads is a separate explicit opt-in because it bypasses the
-web review queue.
+web review queue. It follows the same field, tag and "existing only" settings as
+a scan, keeps the tags Paperless set, and leaves uncertain fields alone.
 
 When a Telegram allowlist entry also contains its Tagvico `householdId` and
 `memberId`, `/actions` lists open cases and explicit action requests can create

@@ -9,7 +9,7 @@ documents to stay entirely inside your own network.
 ```env
 AI_PROVIDER=ollama
 OLLAMA_API_URL=http://host.docker.internal:11434
-OLLAMA_MODEL=llama3.1:8b-instruct-q5_K_M
+OLLAMA_MODEL=qwen3.5:4b
 ```
 
 `OLLAMA_API_URL` is the base URL of the Ollama daemon, **without** a
@@ -23,7 +23,7 @@ service name.
 `OLLAMA_MODEL` must be a model you have already pulled:
 
 ```bash
-ollama pull llama3.1:8b-instruct-q5_K_M
+ollama pull qwen3.5:4b
 ollama list
 ```
 

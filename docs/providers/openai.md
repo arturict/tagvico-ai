@@ -1,6 +1,6 @@
 # OpenAI
 
-Direct access to OpenAI's Chat Completions API. The fastest path if you
+Direct access to the OpenAI API. The fastest path if you
 already have an OpenAI account and an API key.
 
 ## Required env vars
@@ -8,7 +8,7 @@ already have an OpenAI account and an API key.
 ```env
 AI_PROVIDER=openai
 OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-5.4-mini
+OPENAI_MODEL=gpt-6-luna
 ```
 
 Optional:
@@ -19,8 +19,11 @@ RESPONSE_TOKENS=1024         # max tokens in the model response
 TOKEN_LIMIT=128000           # context window cap for input truncation
 ```
 
-`OPENAI_MODEL` accepts any chat-capable model id. The README lists the
-current default set; check the OpenAI dashboard for the latest names.
+`OPENAI_MODEL` accepts any chat-capable model id; Settings loads the list your
+account can use. `gpt-6-luna` is the default. From GPT-6.1 on, OpenAI offers
+tool calls only on the Responses API; Tagvico uses it for those models by
+itself. Older models that are being retired are listed in
+[Model providers](README.md#retired-models).
 
 ## Privacy and cost
 

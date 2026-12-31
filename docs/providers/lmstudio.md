@@ -11,7 +11,7 @@ as the `custom` provider.
 ```env
 AI_PROVIDER=custom
 CUSTOM_BASE_URL=http://host.docker.internal:1234/v1
-CUSTOM_MODEL=lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF
+CUSTOM_MODEL=qwen/qwen3.5-4b
 CUSTOM_API_KEY=lm-studio
 ```
 
@@ -54,5 +54,5 @@ require 40 GB+ of VRAM.
   Docker network as Tagvico and use its service name.
 - **Responses are empty or malformed JSON** — the model is too small
   or not instruction-tuned. Switch to an instruct/chat-tuned model
-  such as `Meta-Llama-3.1-8B-Instruct` or `Qwen2.5-7B-Instruct`.
+  such as Qwen 3.5 4B or Gemma 4 12B.
   Plain base models do not produce reliable structured output.
