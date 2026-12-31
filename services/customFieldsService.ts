@@ -10,7 +10,7 @@ import { boundToken, currentConnection } from './paperlessConnection';
 import { createPaperlessClient } from './paperlessHttp';
 import { errorText as errorMessage } from './safeError';
 
-const { parseCurrencyAmount, parseLocalizedDate, parseNumber } = require('./ocrNormalizer');
+const { parseMoney, parseLocalizedDate, parseNumber } = require('./ocrNormalizer');
 
 interface RawCustomField {
   id?: string | number;
@@ -170,11 +170,6 @@ function formatForPrompt(fields: CustomField[]): string {
 
 const TRUE_WORDS = new Set(['true', 'yes', 'ja', 'oui', 'si', 'sì']);
 const FALSE_WORDS = new Set(['false', 'no', 'nein', 'non']);
-const CURRENCY_SIGNS: Array<[RegExp, string]> = [[/€/, 'EUR'], [/£/, 'GBP'], [/\$/, 'USD'], [/\bfr\.?(?=\s|\d|$)/i, 'CHF']];
-
-function currencyCode(text: string): string {
-  return /\b[A-Z]{3}(?![A-Za-z])/.exec(text)?.[0] || CURRENCY_SIGNS.find(([sign]) => sign.test(text))?.[1] || '';
-}
 
 /**
  * Convert a value the model produced into what Paperless stores for this field
@@ -202,8 +197,8 @@ function toPaperlessValue(field: CustomField | undefined, value: unknown): Conve
     }
 
     case 'monetary': {
-      const amount = parseCurrencyAmount(typeof value === 'number' ? value : text);
-      return amount === null ? { reason: 'expected one amount that can be read in only one way' } : { value: `${currencyCode(text)}${amount.toFixed(2)}` };
+      const money = parseMoney(typeof value === 'number' ? value : text);
+      return money ? { value: `${money.currency}${money.amount.toFixed(2)}` } : { reason: 'expected one amount, with a known currency or none, that can be read in only one way' };
     }
 
     case 'boolean': {
@@ -273,28 +268,31 @@ async function checkSuggestions(suggested: unknown): Promise<{ usable: Record<st
   return { usable, unusable };
 }
 
-/**
- * The complete custom-field list for a Paperless update: the suggested values
- * that fit their field, then every value the document already has. Paperless
- * replaces the whole list, so leaving out an existing value would delete it.
- */
-async function mergeSuggestions(
-  known: CustomField[],
-  suggested: unknown,
-  existing: StoredField[],
-  findField: (name: string) => Promise<unknown>
-): Promise<StoredField[]> {
-  const fields = new Map(known.map((field) => [field.name.toLowerCase(), field]));
-  const merged = new Map<number, StoredField>();
-  for (const { name, value } of filledIn(suggested)) {
+interface SuggestedField extends StoredField { key: string; name: string; suggested: unknown }
+
+/** The suggested values that fit their field, in the form Paperless stores them. */
+async function convertSuggestions(suggested: unknown, findField: (name: string) => Promise<unknown>): Promise<SuggestedField[]> {
+  const fields = new Map((await listFields()).map((field) => [field.name.toLowerCase(), field]));
+  const converted: SuggestedField[] = [];
+  for (const { key, name, value } of filledIn(suggested)) {
     const field = fields.get(name.toLowerCase()) || normalizeField(await findField(name));
-    const converted = toPaperlessValue(field || undefined, value);
-    if ('reason' in converted || !field?.id) {
-      console.warn(`[WARN] ${field?.name ? `Custom field "${field.name}"` : 'A suggested custom field'} left out: ${'reason' in converted ? converted.reason : 'unknown field'}`);
+    const result = toPaperlessValue(field || undefined, value);
+    if ('reason' in result || !field?.id) {
+      console.warn(`[WARN] ${field?.name ? `Custom field "${field.name}"` : 'A suggested custom field'} left out: ${'reason' in result ? result.reason : 'unknown field'}`);
       continue;
     }
-    merged.set(Number(field.id), { field: field.id, value: converted.value });
+    converted.push({ key, name, suggested: value, field: field.id, value: result.value });
   }
+  return converted;
+}
+
+/**
+ * The complete custom-field list for a Paperless update: the new values, then
+ * every other value the document has. Paperless replaces the whole list, so
+ * leaving out an existing value would delete it.
+ */
+function mergeValues(values: StoredField[], existing: StoredField[] = []): StoredField[] {
+  const merged = new Map(values.map(({ field, value }) => [Number(field), { field, value }]));
   for (const current of existing) {
     if (!merged.has(Number(current.field))) merged.set(Number(current.field), current);
   }
@@ -308,5 +306,6 @@ module.exports = {
   formatForPrompt,
   normalizeField,
   toPaperlessValue,
-  mergeSuggestions
+  convertSuggestions,
+  mergeValues
 };

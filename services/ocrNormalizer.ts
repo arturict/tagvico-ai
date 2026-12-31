@@ -118,8 +118,22 @@ function normalizeForLocale(value: unknown, locale?: string): string {
   return base;
 }
 
-const CURRENCY = String.raw`(?:[A-Z]{3}|[€£$]|s?fr\.?|euros?|franken|francs?)`;
-const MONEY = new RegExp(`^(?:(${CURRENCY})\\s*)?([-+]?)\\s*(\\d[\\d.,'’\\s]*?)(?:[.,][-–—]{1,2})?\\s*(${CURRENCY})?$`, 'iu');
+/** ISO 4217 codes. Written in capitals each of them counts, otherwise only the usual ones: "10 all" is no Albanian lek. */
+const CURRENCY_CODES = new Set(Intl.supportedValuesOf('currency'));
+const USUAL_CODES = new Set(['CHF', 'EUR', 'USD', 'GBP', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'HUF', 'CAD', 'AUD', 'JPY']);
+const CURRENCY_NAMES: Record<string, string> = {
+  '€': 'EUR', euro: 'EUR', euros: 'EUR', '£': 'GBP', '$': 'USD', us$: 'USD',
+  fr: 'CHF', 'fr.': 'CHF', sfr: 'CHF', 'sfr.': 'CHF', franken: 'CHF'
+};
+const MONEY = /^(\D*?)\s*([-+]?)\s*(\d[\d.,'’\s]*?)(?:[.,][-–—]{1,2})?\s*(\D*)$/u;
+
+/** The code of a currency, '' when the text names none, or null for anything that is no currency, such as "kWh". */
+function currencyCode(text: string): string | null {
+  if (!text) return '';
+  const code = text.toUpperCase();
+  if (CURRENCY_CODES.has(text) || USUAL_CODES.has(code)) return code;
+  return CURRENCY_NAMES[text.toLowerCase()] ?? null;
+}
 
 /**
  * The value of a number written with separators, or null when it can be read
@@ -139,21 +153,23 @@ function parseNumber(text: string): number | null {
 }
 
 /**
- * Parse one amount of money in the Swiss, German, French or English form.
- * The whole text has to be that amount: a range, two amounts or anything else
- * around it gives null, because picking a number out of it would be a guess.
+ * Parse one amount of money, with its currency, in the Swiss, German, French or
+ * English form. The whole text has to be that amount: a range, two amounts, a
+ * unit that is no currency or anything else around it gives null, because
+ * picking a number out of it would be a guess.
  *
- *   "CHF 1'234.50" -> 1234.5     "EUR 12,34" -> 12.34
- *   "1.234,56"     -> 1234.56    "CHF 50.-"  -> 50
+ *   "CHF 1'234.50" -> 1234.5 CHF     "usd 12.34" -> 12.34 USD
+ *   "1.234,56"     -> 1234.56        "125 kWh"   -> null
  */
-function parseCurrencyAmount(value: unknown): number | null {
-  if (typeof value === 'number') return Number.isFinite(value) && Number(value.toFixed(2)) === value ? value : null;
+function parseMoney(value: unknown): { amount: number; currency: string } | null {
+  if (typeof value === 'number') return Number.isFinite(value) && Number(value.toFixed(2)) === value ? { amount: value, currency: '' } : null;
   if (typeof value !== 'string') return null;
   const match = MONEY.exec(value.trim());
   // "USD 10 EUR" names two currencies.
   if (!match || (match[1] && match[4])) return null;
+  const currency = currencyCode((match[1] || match[4]).trim());
   const amount = parseNumber(match[3].trim());
-  return amount === null ? null : match[2] === '-' ? -amount : amount;
+  return currency === null || amount === null ? null : { amount: match[2] === '-' ? -amount : amount, currency };
 }
 
 const TIME = String.raw`\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s?(?:Z|[+-]\d{2}:?\d{2})?`;
@@ -224,7 +240,7 @@ module.exports = {
   normalizeForLocale,
   unaccent,
   normalizeGerman,
-  parseCurrencyAmount,
+  parseMoney,
   parseNumber,
   parseLocalizedDate
 };
