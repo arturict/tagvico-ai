@@ -49,3 +49,6 @@ rag.ejs.old
 surya_env/
 ocr_server.py
 surya_models.py
+
+# Copies of the data made by scripts/switch-version.sh. They contain keys.
+tagvico-backup-*/
