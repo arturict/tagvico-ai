@@ -3078,7 +3078,8 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *       This endpoint handles the translation between tag names and IDs, and manages the creation of
  *       new tags or correspondents if they don't exist in the system.
  *       
- *       The endpoint also removes any unused tags from the document to keep the metadata clean.
+ *       The given tags replace the tags of the document. A field that is left out stays as it is,
+ *       and an empty correspondent or document type clears it.
  *     tags:
  *       - Documents
  *       - API
@@ -3147,58 +3148,16 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/manual/updateDocument', express.json(), async (req: Req, res: Res) => {
+  const { saveManualUpdate, ManualUpdateError } = require('../services/manualDocumentUpdate');
   try {
-    const { documentId, correspondent, title, documentType, ownerId } = req.body;
-    let tags: Array<string | number> = Array.isArray(req.body.tags) ? req.body.tags as Array<string | number> : [];
-    console.log("TITLE: ", title);
-    // Convert all tags to names if they are IDs
-    tags = await Promise.all(tags.map(async (tag: string | number) => {
-      console.log('Processing tag:', tag);
-      if (!isNaN(Number(tag))) {
-        const tagName = await paperlessService.getTagTextFromId(Number(tag));
-        console.log('Converted tag ID:', tag, 'to name:', tagName);
-        return tagName;
-      }
-      return tag;
-    }));
-
-    // Filter out any null or undefined tags
-    tags = tags.filter((tag: string | number) => tag != null);
-
-    // Process new tags to get their IDs
-    const { tagIds, errors } = await paperlessService.processTags(tags);
-    if (errors.length > 0) {
-      return res.status(400).json({ errors });
-    }
-
-    // Process correspondent if provided
-    const correspondentData = correspondent ? await paperlessService.getOrCreateCorrespondent(correspondent) : null;
-    const documentTypeData = documentType ? await paperlessService.getOrCreateDocumentType(documentType) : null;
-
-
-    await paperlessService.removeUnusedTagsFromDocument(documentId, tagIds);
-    
-    // Then update with new tags (this will only add new ones since we already removed unused ones)
-    const updateData = {
-      tags: tagIds,
-      correspondent: correspondentData ? correspondentData.id : null,
-      title: title ? title : null,
-      document_type: documentTypeData ? documentTypeData.id : null,
-      owner: ownerId ? Number(ownerId) : null
-    };
-
-    if(updateData.tags === null && updateData.correspondent === null && updateData.title === null) {
-      return res.status(400).json({ error: 'No changes provided' });
-    }
-    const updateDocument = await paperlessService.updateDocument(documentId, updateData);
-    
-    // Mark document as processed
-    await documentModel.addProcessedDocument(documentId, updateData.title);
-
-    res.json(updateDocument);
+    res.json(await saveManualUpdate(req.body));
   } catch (error) {
-    console.error('Update error:', error);
-    res.status(500).json({ error: errorMessage(error) });
+    if (error instanceof ManualUpdateError) {
+      const { status, errors, message } = error as Error & { status: number; errors?: unknown[] };
+      return res.status(status).json({ error: message, ...(errors ? { errors } : {}) });
+    }
+    console.error('Update error:', errorMessage(error));
+    res.status(502).json({ error: errorMessage(error) });
   }
 });
 

@@ -44,6 +44,8 @@ export function ManualProcessingWorkspace() {
   const [tags, setTags] = useState('');
   const [correspondent, setCorrespondent] = useState('');
   const [documentType, setDocumentType] = useState('');
+  // Set when the document has a type whose name could not be loaded.
+  const [unknownType, setUnknownType] = useState(false);
   const [ownerId, setOwnerId] = useState('');
   const [status, setStatus] = useState('Loading Paperless documents…');
   const [busy, setBusy] = useState<'loading' | 'analyzing' | 'saving' | null>('loading');
@@ -96,6 +98,7 @@ export function ManualProcessingWorkspace() {
         item.id !== undefined && String(item.id) === String(doc.documentType)
       );
       setDocumentType(documentType?.name || (typeof doc.documentType === 'string' ? doc.documentType : ''));
+      setUnknownType(typeof doc.documentType === 'number' && !documentType?.name);
       setTitle(doc.title || '');
       setOwnerId(doc.owner?.id ? String(doc.owner.id) : '');
       setPreviewReady(true);
@@ -148,7 +151,7 @@ export function ManualProcessingWorkspace() {
           documentId,
           tags: existingTags,
           correspondent: correspondent.trim(),
-          documentType: documentType.trim(),
+          documentType: unknownType && !documentType.trim() ? undefined : documentType.trim(),
           title: title.trim(),
           ownerId: ownerId || null
         })

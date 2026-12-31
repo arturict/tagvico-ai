@@ -48,7 +48,7 @@ export async function POST(request: Request) {
         documentId,
         tags,
         correspondent: optionalText(body.correspondent, 500),
-        documentType: optionalText(body.documentType, 500),
+        documentType: typeof body.documentType === 'string' ? optionalText(body.documentType, 500) : undefined,
         title: optionalText(body.title, 1000),
         ownerId
       })

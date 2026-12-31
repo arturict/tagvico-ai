@@ -107,7 +107,9 @@ export class TelegramPaperlessClient {
         ...(/^\d{4}-\d{2}-\d{2}$/.test(filters.createdAfter || '') ? { created__gte: filters.createdAfter } : {}),
         ...(/^\d{4}-\d{2}-\d{2}$/.test(filters.createdBefore || '') ? { created__lt: filters.createdBefore } : {}),
         page_size: limit,
-        ordering: '-created'
+        // Paperless ranks a full-text search by relevance. Sorting it by date
+        // would hand the AI the newest matches instead of the best ones.
+        ...(query.trim() ? {} : { ordering: '-created' })
       }
     });
     const results = Array.isArray(response.data?.results) ? response.data.results.slice(0, limit) : [];

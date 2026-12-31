@@ -20,6 +20,7 @@ import {
   formatReminderText,
   createDailyReminderTracker,
   ReminderRecipient,
+  UploadFiling,
   DueReminder,
   ChatTurn as BotChatTurn,
 } from './companionBotInternals';
@@ -117,6 +118,7 @@ class TelegramBotService {
   private users = new Map<string, TelegramUserConfig>();
   private running = false;
   private offset = 0;
+  private readonly lanes = new Map<string, Promise<void>>();
   // Update ids belong to one bot. The offset is kept across stop()/start() for
   // the same bot and dropped when the token changes, so a new bot's first
   // updates (whose ids may be lower) are not skipped.
@@ -304,6 +306,8 @@ class TelegramBotService {
     this.pollingController?.abort();
     await this.loopPromise?.catch(() => {});
     this.loopPromise = null;
+    // Let short work finish; an upload waiting for OCR must not hold up a stop.
+    if (this.lanes.size) await Promise.race([Promise.allSettled([...this.lanes.values()]), sleep(5_000)]);
     this.histories.clear();
   }
 
@@ -324,12 +328,34 @@ class TelegramBotService {
   }
 
   private async call<T>(method: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
-    const response = await axios.post<TelegramApiResponse<T>>(`${this.apiBase}/${method}`, body, {
-      signal,
-      timeout: (Number(config.telegram.pollTimeoutSeconds) + 10) * 1000
-    });
-    if (!response.data.ok) throw new Error(response.data.description || `Telegram ${method} failed`);
-    return response.data.result;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const response = await axios.post<TelegramApiResponse<T>>(`${this.apiBase}/${method}`, body, {
+          signal,
+          timeout: (Number(config.telegram.pollTimeoutSeconds) + 10) * 1000
+        });
+        if (!response.data.ok) throw new Error(response.data.description || `Telegram ${method} failed`);
+        return response.data.result;
+      } catch (error) {
+        // Telegram says how long to wait when a long answer hits its limit.
+        const response = axios.isAxiosError(error) ? error.response : undefined;
+        const seconds = Number(response?.data?.parameters?.retry_after);
+        if (signal || response?.status !== 429 || !(seconds > 0 && seconds <= 60) || attempt >= 3) throw error;
+        await sleep(seconds * 1000);
+      }
+    }
+  }
+
+  /** Telegram shows an activity for five seconds, so repeat it until the work is done. */
+  private async whileShowing<T>(chatId: number, action: 'typing' | 'upload_document', work: () => Promise<T>): Promise<T> {
+    const show = () => { void this.call('sendChatAction', { chat_id: chatId, action }).catch(() => {}); };
+    show();
+    const timer = setInterval(show, 4_500);
+    try {
+      return await work();
+    } finally {
+      clearInterval(timer);
+    }
   }
 
   private async pollLoop(): Promise<void> {
@@ -347,12 +373,7 @@ class TelegramBotService {
         this.reportConnected();
         for (const update of updates) {
           this.offset = Math.max(this.offset, update.update_id + 1);
-          await this.handleUpdate(update).catch(async (error) => {
-            console.warn(`[Telegram] Update failed: ${this.safeError(error)}`);
-            const chatId = update.message?.chat.id || update.callback_query?.message?.chat.id;
-            const user = this.userFor(update.message?.from?.id || update.callback_query?.from.id);
-            if (chatId && user) await this.sendText(chatId, 'I could not complete that request. Check the Tagvico logs for the provider or Paperless error.').catch(() => {});
-          });
+          this.dispatch(update);
         }
       } catch (error) {
         if (!this.running) break;
@@ -364,6 +385,25 @@ class TelegramBotService {
         this.pollingController = null;
       }
     }
+  }
+
+  /**
+   * Handles messages in order per person, but does not let an upload that waits
+   * for OCR hold up questions, approvals or other people.
+   */
+  private dispatch(update: TelegramUpdate): void {
+    const sender = update.message?.from?.id ?? update.callback_query?.from.id;
+    if (!this.userFor(sender)) return;
+    const kind = update.callback_query ? 'button' : update.message?.document || update.message?.photo?.length ? 'upload' : 'chat';
+    const lane = `${sender}:${kind}`;
+    const work = (this.lanes.get(lane) || Promise.resolve()).then(() => this.handleUpdate(update)).catch(async (error) => {
+      console.warn(`[Telegram] Update failed: ${this.safeError(error)}`);
+      const chat = (update.message || update.callback_query?.message)?.chat;
+      if (chat?.type === 'private') await this.sendText(chat.id, 'I could not complete that request. Check the Tagvico logs for the provider or Paperless error.').catch(() => {});
+    }).finally(() => {
+      if (this.lanes.get(lane) === work) this.lanes.delete(lane);
+    });
+    this.lanes.set(lane, work);
   }
 
   private async handleUpdate(update: TelegramUpdate): Promise<void> {
@@ -412,11 +452,9 @@ class TelegramBotService {
     }
     const question = safeText(message.text);
     const history = this.histories.get(user.telegramId) || [];
-    await this.call('sendChatAction', { chat_id: message.chat.id, action: 'typing' });
-    const paperless = this.paperlessFor(user);
-    const result = await answerDocumentQuestion(
-      this.ai(), paperless, history, question, Number(config.telegram.maxDocuments)
-    );
+    const result = await this.whileShowing(message.chat.id, 'typing', () => answerDocumentQuestion(
+      this.ai(), this.paperlessFor(user), history, question, Number(config.telegram.maxDocuments)
+    ));
     if (!result.documents.length) {
       await this.sendText(message.chat.id, `I found no documents for “${result.query}”. Try a correspondent, title, date, or a more specific phrase.`);
       return;
@@ -447,7 +485,9 @@ class TelegramBotService {
     const user = this.userFor(callback.from.id);
     const chatId = callback.message?.chat.id;
     if (!user || !chatId || callback.message?.chat.type !== 'private') return;
-    await this.call('answerCallbackQuery', { callback_query_id: callback.id });
+    // Only stops the button's spinner. Telegram refuses it for a tap made while
+    // Tagvico was down, and the decision must still count then.
+    await this.call('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
     const approvalMatch = safeText(callback.data).match(/^approval:(approve|reject):([0-9a-f-]{36})$/i);
     if (approvalMatch && user.householdId && user.memberId) {
       try {
@@ -461,6 +501,10 @@ class TelegramBotService {
         console.warn(`[Telegram] Approval decision failed: ${this.safeError(error)}`);
         await this.sendText(chatId, 'This proposal is no longer pending or could not be processed.');
       }
+      // A decided proposal must not look as if it still waits for an answer.
+      await this.call('editMessageReplyMarkup', {
+        chat_id: chatId, message_id: callback.message.message_id, reply_markup: { inline_keyboard: [] }
+      }).catch(() => {});
       return;
     }
     const match = safeText(callback.data).match(/^doc:(\d+)$/);
@@ -470,8 +514,7 @@ class TelegramBotService {
       return;
     }
     const documentId = Number(match[1]);
-    await this.call('sendChatAction', { chat_id: chatId, action: 'upload_document' });
-    const file = await this.paperlessFor(user).downloadDocument(documentId);
+    const file = await this.whileShowing(chatId, 'upload_document', () => this.paperlessFor(user).downloadDocument(documentId));
     if (file.buffer.length > 50 * 1024 * 1024) {
       await this.sendText(chatId, 'That original is larger than Telegram’s 50 MB send limit. Open it in Paperless instead.');
       return;
@@ -491,7 +534,6 @@ class TelegramBotService {
       await this.sendText(message.chat.id, 'Telegram bots can download files up to 20 MB. Send a smaller file or upload it in Paperless.');
       return;
     }
-    await this.call('sendChatAction', { chat_id: message.chat.id, action: 'typing' });
     await this.sendText(message.chat.id, 'Uploading to Paperless and waiting for OCR…');
     const file = await this.call<{ file_path?: string; file_size?: number }>('getFile', { file_id: source.file_id });
     if (!file.file_path || file.file_path.includes('..') || !/^[A-Za-z0-9_./-]+$/.test(file.file_path)) {
@@ -510,7 +552,8 @@ class TelegramBotService {
     const mimeType = source.mime_type || (photo ? 'image/jpeg' : String(download.headers['content-type'] || 'application/octet-stream'));
     const paperless = this.paperlessFor(user);
     const taskId = await paperless.uploadDocument(Buffer.from(download.data), filename, mimeType);
-    const consumed = await paperless.waitForConsumption(taskId, Number(config.telegram.uploadTimeoutSeconds) * 1000);
+    const consumed = await this.whileShowing(message.chat.id, 'typing', () =>
+      paperless.waitForConsumption(taskId, Number(config.telegram.uploadTimeoutSeconds) * 1000));
     if (!consumed.documentId) throw new Error('Paperless finished without returning a document id');
     if (consumed.duplicate) {
       await this.sendText(message.chat.id, 'Paperless detected a duplicate. I kept the existing document.', [{ id: consumed.documentId, title: 'Existing document' }]);
@@ -532,12 +575,13 @@ class TelegramBotService {
     paperless: TelegramPaperlessClient,
     documentId: number
   ): Promise<string> {
-    return classifyPaperlessUpload(
+    const filing: UploadFiling | null = await require('./documentPipeline').fileUploadedDocument(documentId, () => classifyPaperlessUpload(
       this.ai(),
       paperless,
       documentId,
       (error) => console.warn(`[Telegram] Document note was not added: ${this.safeError(error)}`)
-    );
+    ));
+    return filing?.message || 'Uploaded successfully. Tagvico is already filing this document.';
   }
 
   private async sendText(chatId: number, text: string, documents: TelegramPaperlessDocument[] = []): Promise<void> {

@@ -61,7 +61,7 @@ interface StoreDependency {
   list(filters?: { runId?: string; limit?: number }): TagUnificationSuggestion[];
   get(id: string): TagUnificationSuggestion | null;
   decide(id: string, decision: 'approved' | 'rejected', actor: string): TagUnificationSuggestion | null;
-  beginPhase(id: string, phase: 'move' | 'delete'): TagUnificationSuggestion | null;
+  beginPhase(id: string, phase: 'move' | 'delete', interrupted?: boolean): TagUnificationSuggestion | null;
   finishPhase(id: string, phase: 'move' | 'delete'): TagUnificationSuggestion | null;
   failPhase(id: string, phase: 'move' | 'delete', error: string): TagUnificationSuggestion | null;
   audit(input: {
@@ -136,6 +136,16 @@ function safeSuggestions(
   return suggestions;
 }
 
+// Next.js may load this module once per route, so the set lives on the process.
+const shared = globalThis as typeof globalThis & { tagvicoTagPhases?: Set<string> };
+const activePhases = shared.tagvicoTagPhases ||= new Set<string>();
+
+/** A phase cut off by a restart is shown as failed, so that it can be retried. */
+function presented(suggestion: TagUnificationSuggestion): TagUnificationSuggestion {
+  if (!['moving', 'deleting'].includes(suggestion.status) || activePhases.has(suggestion.id)) return suggestion;
+  return { ...suggestion, status: 'failed', lastError: 'Tagvico stopped during this step. Retry it to finish.' };
+}
+
 export function createTagUnificationService(dependencies: {
   paperless?: PaperlessDependency;
   inference?: InferenceDependency;
@@ -177,14 +187,14 @@ export function createTagUnificationService(dependencies: {
   }
 
   function list() {
-    return store.list({ limit: 100 });
+    return store.list({ limit: 100 }).map(presented);
   }
 
   function get(id: string) {
     const suggestion = store.get(id);
     if (!suggestion) throw new Error('Tag unification suggestion not found.');
     return {
-      suggestion,
+      suggestion: presented(suggestion),
       audit: store.auditTrail(id)
     };
   }
@@ -332,7 +342,10 @@ export function createTagUnificationService(dependencies: {
 
   async function execute(id: string, input: unknown, actor: string) {
     const { phase } = tagUnificationExecuteSchema.parse(input);
-    const claimed = store.beginPhase(id, phase);
+    if (activePhases.has(id)) throw new Error('This unification phase is already running.');
+    // Only this process runs phases. One the database still calls running was
+    // cut off by a restart, and both phases are safe to run again.
+    const claimed = store.beginPhase(id, phase, true);
     if (!claimed) throw new Error('Tag unification suggestion not found.');
     if (phase === 'move' && ['moved', 'completed'].includes(claimed.status)) {
       return { suggestion: claimed, idempotent: true };
@@ -340,6 +353,7 @@ export function createTagUnificationService(dependencies: {
     if (phase === 'delete' && claimed.status === 'completed') {
       return { suggestion: claimed, idempotent: true };
     }
+    activePhases.add(id);
     try {
       const result = phase === 'move'
         ? await moveDocuments(claimed, actor)
@@ -361,6 +375,8 @@ export function createTagUnificationService(dependencies: {
       });
       store.failPhase(id, phase, message);
       throw error;
+    } finally {
+      activePhases.delete(id);
     }
   }
 

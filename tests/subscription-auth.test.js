@@ -72,7 +72,7 @@ test('settings render account-scoped runtime models and model capabilities', () 
   assert.match(routes, /'ollamaCloudApiKey'/);
   assert.match(routes, /'copilotGitHubToken'/);
   const copilotService = fs.readFileSync(path.join(root, 'services', 'copilotService.ts'), 'utf8');
-  assert.match(copilotService, /appendConfidencePrompt/);
+  assert.match(copilotService, /filingPrompt/);
 });
 
 test('provider validation never logs reusable API keys', () => {

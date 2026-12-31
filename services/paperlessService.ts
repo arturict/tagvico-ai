@@ -595,42 +595,12 @@ class PaperlessService {
 
   async getOrCreateDocumentType(name: string) {
     const existing = await this.findByName('/document_types/', name);
+    if (!existing && process.env.RESTRICT_TO_EXISTING_DOCUMENT_TYPES === 'yes') {
+      console.log('[DEBUG] The suggested document type does not exist and new ones are not allowed.');
+      return null;
+    }
     // matching_algorithm 1 = "any word"
     return existing || this.createNamed('/document_types/', { name, matching_algorithm: 1, match: '', is_insensitive: true });
-  }
-
-  async removeUnusedTagsFromDocument(documentId: number | string, keepTagIds: number[]) {
-    this.initialize();
-    if (!this.client) return;
-  
-    try {
-      console.log(`[DEBUG] Removing unused tags from document ${documentId}, keeping tags:`, keepTagIds);
-      
-      // Hole aktuelles Dokument
-      const currentDoc = await this.getDocument(documentId);
-      
-      // Finde Tags die entfernt werden sollen (die nicht in keepTagIds sind)
-      const tagsToRemove = currentDoc.tags.filter((tagId: number) => !keepTagIds.includes(tagId));
-      
-      if (tagsToRemove.length === 0) {
-        console.log('[DEBUG] No tags to remove');
-        return currentDoc;
-      }
-  
-      // Update das Dokument mit nur den zu behaltenden Tags
-      const updateData = {
-        tags: keepTagIds
-      };
-  
-      // Führe das Update durch
-      await this.client.patch(`/documents/${documentId}/`, updateData);
-      console.log(`[DEBUG] Successfully removed ${tagsToRemove.length} tags from document ${documentId}`);
-      
-      return await this.getDocument(documentId);
-    } catch (error) {
-      console.error(`[ERROR] Error removing unused tags from document ${documentId}:`, errorMessage(error));
-      throw error;
-    }
   }
 
   async getTagTextFromId(tagId: number) {
@@ -787,7 +757,9 @@ class PaperlessService {
   async updateDocument(
     documentId: number | string,
     updates: DocumentUpdate,
-    { current, throwOnError = false }: { current?: DocumentUpdate; throwOnError?: boolean } = {}
+    // Automatic updates add tags and keep a correspondent that is already set.
+    // `replace` is for values a person chose.
+    { current, throwOnError = false, replace = false }: { current?: DocumentUpdate; throwOnError?: boolean; replace?: boolean } = {}
   ) {
     this.initialize();
     if (!this.client) {
@@ -797,8 +769,8 @@ class PaperlessService {
     try {
       const before = current || await this.getDocument(documentId);
       const patch: DocumentUpdate = { ...updates };
-      if (patch.tags) patch.tags = [...new Set([...(before.tags || []), ...patch.tags])];
-      if (before.correspondent && patch.correspondent) delete patch.correspondent;
+      if (patch.tags && !replace) patch.tags = [...new Set([...(before.tags || []), ...patch.tags])];
+      if (!replace && before.correspondent && patch.correspondent) delete patch.correspondent;
       if (patch.created !== undefined) {
         const created = this.normalizeDocumentDate(patch.created);
         if (created) patch.created = created;

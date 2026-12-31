@@ -258,6 +258,23 @@ async function handleDocument(
   });
 }
 
+/**
+ * Lets a companion bot file one upload without a scan or webhook working on
+ * the same document. Returns null when Tagvico already handled it.
+ */
+export async function fileUploadedDocument<T extends { title: string; complete: boolean }>(
+  documentId: number,
+  file: () => Promise<T>
+): Promise<T | null> {
+  return withDocument(documentId, async () => {
+    if (await isAlreadyHandled(documentId)) return null;
+    const result = await file();
+    // Otherwise the next scan would pay for and write the same fields again.
+    if (result.complete) await documentModel.addProcessedDocument(documentId, result.title);
+    return result;
+  });
+}
+
 /** Add documents a user asked to scan again, which a trigger tag may hide. */
 async function includeRequestedRescans(documents: DocumentReference[]): Promise<DocumentReference[]> {
   const merged = new Map(documents.map((document) => [Number(document.id), document]));

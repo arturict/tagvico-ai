@@ -442,37 +442,59 @@ export function buildActionApprovalPayload(
   };
 }
 
+type NamedResource = { id: number; name: string };
+type ResourceKind = 'tags' | 'correspondents' | 'document_types';
+
+/** Turns the AI answer into a Paperless change, under the same settings as a scan. */
 async function metadataUpdate(
   paperless: CompanionPaperlessClient,
+  document: PaperlessDocument,
   analysis: Record<string, unknown>,
-  tags: Array<{ id: number; name: string }>,
-  correspondents: Array<{ id: number; name: string }>,
-  documentTypes: Array<{ id: number; name: string }>
+  known: Record<ResourceKind, NamedResource[]>
 ): Promise<Record<string, unknown>> {
+  const config = require('../config/config');
+  const tagGroups = require('./tagGroupService');
+  const held: unknown[] = Array.isArray(analysis.held_for_review) ? analysis.held_for_review : [];
+  const writes = (field: string, setting: string) => config.limitFunctions?.[setting] !== 'no' && !held.includes(field);
+  const resolve = async (kind: ResourceKind, value: unknown, existingOnly: boolean) => {
+    const name = safeText(value);
+    if (!name) return null;
+    if (!existingOnly) return paperless.resolveResource(kind, name, known[kind]);
+    return known[kind].find((entry) => entry.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase()) || null;
+  };
+
   const update: Record<string, unknown> = {};
   const title = safeText(analysis.title);
-  if (title) update.title = title;
+  if (title && writes('title', 'activateTitle')) update.title = title;
   const created = safeText(analysis.document_date);
   if (/^\d{4}-\d{2}-\d{2}$/.test(created)) update.created = created;
-  const language = safeText(analysis.language);
-  if (/^[a-z]{2,3}(?:-[A-Za-z]{2,4})?$/.test(language)) update.language = language;
-  const correspondent = await paperless.resolveResource(
-    'correspondents', safeText(analysis.correspondent), correspondents
-  );
-  if (correspondent) update.correspondent = correspondent.id;
-  const documentType = await paperless.resolveResource(
-    'document_types', safeText(analysis.document_type), documentTypes
-  );
-  if (documentType) update.document_type = documentType.id;
-  const tagNames = Array.isArray(analysis.tags)
-    ? analysis.tags.map(safeText).filter(Boolean).slice(0, 10)
-    : [];
-  const resolvedTags = await Promise.all(
-    tagNames.map((name) => paperless.resolveResource('tags', name, tags))
-  );
-  const tagIds = resolvedTags.filter(Boolean).map((tag) => tag!.id);
-  if (tagIds.length) update.tags = [...new Set(tagIds)];
+  if (writes('correspondent', 'activateCorrespondents')) {
+    const correspondent = await resolve('correspondents', analysis.correspondent, config.restrictToExistingCorrespondents === 'yes');
+    if (correspondent) update.correspondent = correspondent.id;
+  }
+  if (writes('document_type', 'activateDocumentType')) {
+    const documentType = await resolve('document_types', analysis.document_type, config.restrictToExistingDocumentTypes === 'yes');
+    if (documentType) update.document_type = documentType.id;
+  }
+  if (writes('tags', 'activateTagging')) {
+    const { valid, policy } = tagGroups.enforceSuggestions(analysis.tags);
+    const added: number[] = [];
+    for (const name of valid) {
+      const tag = await resolve('tags', name, policy.enabled || config.restrictToExistingTags === 'yes');
+      if (tag) added.push(tag.id);
+    }
+    // Paperless replaces the whole list, so the tags its own rules set go along.
+    const present = Array.isArray(document.tags) ? document.tags.map(Number) : [];
+    if (added.some((id) => !present.includes(id))) update.tags = [...new Set([...present, ...added])];
+  }
   return update;
+}
+
+export interface UploadFiling {
+  message: string;
+  title: string;
+  /** False when a field waits for a person or nothing was classified. */
+  complete: boolean;
 }
 
 /** Run the shared post-consumption OCR metadata classification flow. */
@@ -481,11 +503,16 @@ export async function classifyPaperlessUpload(
   paperless: CompanionPaperlessClient,
   documentId: number,
   onNoteError?: (error: unknown) => void
-): Promise<string> {
+): Promise<UploadFiling> {
   const document = await paperless.getDocument(documentId);
   const content = safeText(document.content);
+  const originalTitle = safeText(document.title) || `document ${documentId}`;
   if (!content) {
-    return 'Uploaded successfully. Paperless did not return OCR text yet, so I left metadata unchanged.';
+    return {
+      message: 'Uploaded successfully. Paperless did not return OCR text yet, so I left metadata unchanged.',
+      title: originalTitle,
+      complete: false
+    };
   }
   const [tags, correspondents, documentTypes] = await Promise.all([
     paperless.listResources('tags'),
@@ -500,11 +527,15 @@ export async function classifyPaperlessUpload(
     String(documentId)
   );
   if (analysis.error || !analysis.document) {
-    return 'Uploaded successfully, but the AI metadata pass failed. The document remains available in Paperless.';
+    return {
+      message: 'Uploaded successfully, but the AI metadata pass failed. The document remains available in Paperless.',
+      title: originalTitle,
+      complete: false
+    };
   }
-  const update = await metadataUpdate(
-    paperless, analysis.document, tags, correspondents, documentTypes
-  );
+  const update = await metadataUpdate(paperless, document, analysis.document, {
+    tags, correspondents, document_types: documentTypes
+  });
   if (Object.keys(update).length) await paperless.updateDocument(documentId, update);
   try {
     const note = await ai.generateText(
@@ -516,6 +547,12 @@ export async function classifyPaperlessUpload(
   } catch (error) {
     onNoteError?.(error);
   }
-  const displayTitle = safeText(update.title) || safeText(document.title) || `document ${documentId}`;
-  return `Uploaded and classified as "${displayTitle}". Review AI-generated metadata in Paperless.`;
+  const title = safeText(update.title) || originalTitle;
+  const held = Array.isArray(analysis.document.held_for_review) ? analysis.document.held_for_review.map(safeText).filter(Boolean) : [];
+  const left = held.length ? ` I was not sure about: ${held.join(', ').replace(/_/g, ' ')}. Those stay as they were.` : '';
+  return {
+    message: `Uploaded and classified as "${title}".${left} Review AI-generated metadata in Paperless.`,
+    title,
+    complete: held.length === 0
+  };
 }

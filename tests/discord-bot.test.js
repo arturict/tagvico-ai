@@ -807,3 +807,44 @@ test('createDailyReminderTracker sends once per case, recipient, and day', () =>
   assert.equal(tracker.shouldSend('111', 'c2', '2026-09-01'), true); // other case
   assert.equal(tracker.shouldSend('111', 'c1', '2026-09-02'), true); // next day resets
 });
+
+test('Discord tries again after a network failure, but not after a refused token', async (t) => {
+  const { Client } = require('discord.js');
+  const originalLogin = Client.prototype.login;
+  const original = { ...config.discord };
+  const service = new discordBot.DiscordBotService();
+  service.stopWatchingSettings = () => {};
+  t.after(async () => {
+    Client.prototype.login = originalLogin;
+    Object.assign(config.discord, original);
+    await service.stop();
+  });
+  Object.assign(config.discord, {
+    enabled: 'yes', botToken: 'x'.repeat(60), actionReminders: 'no',
+    usersJson: JSON.stringify([{ discordId: '111111111111111111', paperlessToken: 'tok', paperlessUrl: 'http://paperless/api' }])
+  });
+  const until = async (condition) => {
+    for (let waited = 0; !condition() && waited < 5_000; waited += 5) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  let logins = 0;
+  service.reconnectDelayMs = 10;
+  Client.prototype.login = async () => {
+    logins += 1;
+    if (logins < 3) throw Object.assign(new Error('getaddrinfo ENOTFOUND discord.com'), { code: 'ENOTFOUND' });
+    return 'ok';
+  };
+  service.start();
+  await until(() => logins === 3);
+  assert.equal(logins, 3);
+  assert.equal(service.running, true);
+  await service.stop();
+
+  logins = 0;
+  service.reconnectDelayMs = 10;
+  Client.prototype.login = async () => { logins += 1; throw Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' }); };
+  service.start();
+  await until(() => !service.running);
+  assert.equal(logins, 1);
+  assert.equal(service.reconnectTimer, null, 'a refused token is not tried again');
+  assert.equal(service.heartbeatTimer, null);
+});

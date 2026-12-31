@@ -40,7 +40,7 @@ export async function assertSameOrigin(request: Request) {
   const origin = request.headers.get('origin');
   if (!origin) return;
   const host = (await headers()).get('host');
-  if (!host || new URL(origin).host !== host) throw new ApiError(403, 'Cross-origin request rejected');
+  if (!host || new URL(origin).host !== host) throw new ApiError(403, 'Tagvico was opened under a different address than the one it received. If you use a reverse proxy, let it pass on the original Host header.');
 }
 
 export class ApiError extends Error {

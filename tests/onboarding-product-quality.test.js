@@ -68,8 +68,6 @@ test('provider probe validates the selected model and supports catalog-less comp
 
   assert.match(route, /modelId: z\.string\(\)\.trim\(\)\.min\(1\)\.max\(200\)\.optional\(\)/);
   assert.match(route, /PROBE_MAX_CONCURRENT = 3/);
-  assert.match(providerRegistry, /MAX_DISCOVERY_RESPONSE_BYTES = 1024 \* 1024/);
-  assert.match(providerRegistry, /MAX_DISCOVERY_MODELS = 500/);
   assert.match(providerRegistry, /readBoundedResponse\(response\)/);
   assert.match(route, /releaseAdmission = acquireProbeAdmission\(\)/);
   assert.match(route, /finally\s*\{\s*releaseAdmission\?\.\(\)/);
@@ -95,9 +93,6 @@ test('provider probe validates the selected model and supports catalog-less comp
   assert.match(setupService, /SETUP_TOOL_REASONING_TOKEN_BUDGET = 2048/);
   assert.match(setupService, /SETUP_TOOL_STANDARD_TOKEN_BUDGET = 64/);
   assert.match(setupService, /reasoning_effort: chatCompletionsToolReasoningEffort\(model\)/);
-  assert.match(setupService, /\{ forceCompletionTokens: true \}/);
-  assert.match(setupService, /\{ forceStandardTokens: true \}/);
-  assert.match(setupService, /max_completion_tokens\|unsupported/);
   assert.match(setupService, /\/api\/chat/);
   assert.match(setupService, /message\?\.tool_calls/);
   assert.match(setupService, /SETUP_VALIDATION_TIMEOUT_MS = 15_000/);

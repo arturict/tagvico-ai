@@ -58,6 +58,7 @@ import {
   createDailyReminderTracker,
   redactSecrets,
   ReminderRecipient,
+  UploadFiling,
   DueReminder,
   ChatTurn,
   PaperlessDocument,
@@ -117,6 +118,15 @@ function cleanDiscordMention(value: string): string {
 // Maximum 10 MiB default (hard maximum also 10 MiB per spec)
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 const HARD_MAX_FILE_BYTES = 10 * 1024 * 1024;
+const FIRST_RECONNECT_MS = 5_000;
+const MAX_RECONNECT_MS = 5 * 60_000;
+
+/** A wrong token or missing permission needs a person; anything else may pass. */
+function loginWasRejected(error: unknown): boolean {
+  const details = error as { code?: unknown; status?: unknown } | null;
+  return details?.status === 401 || ['TokenInvalid', 'DisallowedIntents', 'InvalidIntents'].includes(String(details?.code));
+}
+
 const NO_MENTIONS: MessageMentionOptions = { parse: [], repliedUser: false };
 
 // ---------------------------------------------------------------------------
@@ -184,6 +194,8 @@ class DiscordBotService {
   private stopWatchingSettings: (() => void) | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private botToken = '';
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectDelayMs = FIRST_RECONNECT_MS;
 
   private reportConnected(): void {
     const tag = this.client?.user?.tag;
@@ -320,7 +332,9 @@ class DiscordBotService {
       allowedMentions: NO_MENTIONS,
     });
 
-    this.client.on(Events.ClientReady, async (ready) => {
+    const client = this.client;
+    client.on(Events.ClientReady, async (ready) => {
+      this.reconnectDelayMs = FIRST_RECONNECT_MS;
       console.log(`[Discord] Logged in as ${ready.user.tag} for ${this.users.size} allowlisted user(s)`);
       this.reportConnected();
       await this.registerSlashCommands(botToken, ready.user.id).catch((error) =>
@@ -350,12 +364,20 @@ class DiscordBotService {
     this.client.on(Events.ShardResume, () => this.reportConnected());
 
     this.running = true;
-    this.client.login(botToken).catch((error) => {
+    client.login(botToken).catch(async (error) => {
+      if (this.client !== client) return; // stopped or replaced in the meantime
       console.warn(`[Discord] Login failed: ${redactSecrets(errorMessage(error), [botToken])}`);
-      this.reportError('Discord rejected the login', error);
-      this.running = false;
-      this.client?.destroy();
-      this.client = null;
+      const rejected = loginWasRejected(error);
+      this.reportError(rejected ? 'Discord rejected the login' : 'Cannot reach Discord', error);
+      await this.stop();
+      if (rejected) return;
+      // The machine may have started before its network was up.
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.start();
+      }, this.reconnectDelayMs);
+      this.reconnectTimer.unref?.();
+      this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_MS);
     });
     // Keeps the reported state fresh; a gateway that went quiet stops being "connected".
     this.heartbeatTimer = setInterval(() => {
@@ -375,6 +397,10 @@ class DiscordBotService {
 
   async stop(): Promise<void> {
     this.running = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -911,12 +937,14 @@ class DiscordBotService {
       return;
     }
 
-    const result = await classifyPaperlessUpload(
+    const documentId = consumed.documentId;
+    const filing: UploadFiling | null = await require('./documentPipeline').fileUploadedDocument(documentId, () => classifyPaperlessUpload(
       this.ai(),
       paperless,
-      consumed.documentId,
+      documentId,
       (error) => console.warn(`[Discord] Document note was not added: ${errorMessage(error)}`)
-    );
+    ));
+    const result = filing?.message || 'Uploaded successfully. Tagvico is already filing this document.';
     await this.sendTextWithDocumentButtons(
       message.channel,
       message.author.id,
@@ -995,6 +1023,8 @@ class DiscordBotService {
           content: 'This proposal is no longer pending or could not be processed.',
         });
       }
+      // A decided proposal must not look as if it still waits for an answer.
+      await interaction.message?.edit({ components: [] }).catch(() => {});
       return;
     }
 
