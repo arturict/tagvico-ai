@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { startFakePaperless } = require('./fake-paperless');
 const { startFakeAi } = require('./fake-ai');
+const { watchModelRequests } = require('./watch-model-requests');
 
 const dist = path.join(__dirname, '../../dist');
 
@@ -21,6 +22,9 @@ async function startRuntime({ env = {}, reply } = {}) {
   const dataDirectory = fs.mkdtempSync(path.join(process.env.TAGVICO_TEST_DATA_ROOT || os.tmpdir(), 'runtime-'));
   const paperless = await startFakePaperless({ strictFilters: true });
   const ai = await startFakeAi({ reply });
+  /** Requests with text that went to the AI without the gate. */
+  const unchecked = [];
+  const stopWatching = watchModelRequests(ai.url, (message) => unchecked.push(message));
   Object.assign(process.env, {
     TAGVICO_DATA_DIR: dataDirectory,
     PAPERLESS_API_URL: paperless.apiUrl,
@@ -45,6 +49,7 @@ async function startRuntime({ env = {}, reply } = {}) {
     dataDirectory,
     paperless,
     ai,
+    unchecked,
     pipeline,
     config: load('config/config.js'),
     documents: load('models/document.js'),
@@ -52,7 +57,9 @@ async function startRuntime({ env = {}, reply } = {}) {
     async close() {
       await load('models/document.js').closeDatabase();
       await Promise.all([paperless.close(), ai.close()]);
+      stopWatching();
       fs.rmSync(dataDirectory, { recursive: true, force: true });
+      if (unchecked.length) throw new Error(unchecked[0]);
     }
   };
 }

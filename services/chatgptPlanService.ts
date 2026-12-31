@@ -11,7 +11,7 @@ import { resolveDataDirectory } from './dataDirectory';
 import { externalDataText, filingPrompt, filingSchema } from './filingPrompt';
 import { openAIReasoningEffort } from './openaiModelParameters';
 import { readFilingAnswer } from './filingAnswer';
-import { assertMaySendToModel } from './modelGate';
+import { modelFetch } from './modelGate';
 import { analysisFailure, providerError, UNKNOWN_MODEL } from './providerFailure';
 import { errorText } from './safeError';
 
@@ -147,9 +147,8 @@ export function responsesPayload(options: RespondOptions) {
 }
 
 async function send(accessToken: string, options: RespondOptions) {
-  if (!options.withoutDocuments) assertMaySendToModel();
   const timeout = AbortSignal.timeout(config.chatgpt.timeoutMs);
-  return fetch(`${RESOURCE}/responses`, {
+  return (options.withoutDocuments ? fetch : modelFetch)(`${RESOURCE}/responses`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,

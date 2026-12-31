@@ -7,7 +7,7 @@ const OpenAI = require('openai');
 const config = require('../config/config');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
-const { assertMaySendToModel } = require('./modelGate');
+const { modelFetch } = require('./modelGate');
 const { readFilingAnswer } = require('./filingAnswer');
 const { analysisFailure, providerError } = require('./providerFailure');
 const { PublicError, errorText: errorMessage } = require('./safeError');
@@ -57,12 +57,14 @@ class OpenAIService extends ProviderAdapter {
 
     if (provider === 'ollama' && (!this.client || this.clientKey !== `${provider}:${config.ollama.apiUrl}`)) {
       this.client = new OpenAI({
+        fetch: modelFetch,
         baseURL: config.ollama.apiUrl + '/v1',
         apiKey: 'ollama'
       });
       this.clientKey = `${provider}:${config.ollama.apiUrl}`;
     } else if (provider === 'compatible' && (!this.client || this.clientKey !== `${provider}:${config.compatible.apiUrl}`)) {
       this.client = new OpenAI({
+        fetch: modelFetch,
         baseURL: config.compatible.apiUrl,
         apiKey: config.compatible.apiKey || 'Tagvico AI-compatible'
       });
@@ -70,6 +72,7 @@ class OpenAIService extends ProviderAdapter {
     } else if (provider === 'openrouter' && (!this.client || this.clientKey !== `${provider}:${config.openrouter.baseUrl}`)) {
       if (config.openrouter.apiKey) {
         this.client = new OpenAI({
+          fetch: modelFetch,
           apiKey: config.openrouter.apiKey,
           baseURL: config.openrouter.baseUrl,
           defaultHeaders: {
@@ -82,6 +85,7 @@ class OpenAIService extends ProviderAdapter {
     } else if (provider === 'openai' && (!this.client || this.clientKey !== provider)) {
       if (config.openai.apiKey) {
         this.client = new OpenAI({
+          fetch: modelFetch,
           apiKey: config.openai.apiKey
         });
         this.clientKey = provider;
@@ -171,7 +175,6 @@ class OpenAIService extends ProviderAdapter {
         responsePayload.service_tier = 'flex';
       }
 
-      assertMaySendToModel();
       const response = provider === 'openai' && config.processingMode === 'batch'
         ? await openaiBatchService.enqueue(this.client, responsePayload)
         : await this.client.chat.completions.create(
@@ -245,7 +248,6 @@ class OpenAIService extends ProviderAdapter {
 
       const model = this.configuredModel();
 
-      assertMaySendToModel();
       const response = await this.client.chat.completions.create({
         model: model,
         messages: [

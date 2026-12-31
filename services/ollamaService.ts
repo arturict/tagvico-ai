@@ -6,7 +6,7 @@ const promptPolicyService = require('./promptPolicyService');
 const { answerContract, existingNames, knownCustomFields } = require('./filingPrompt');
 const { normalizeProvider } = require('./providerCatalogService');
 const { filingAnswer } = require('./filingAnswer');
-const { assertMaySendToModel } = require('./modelGate');
+const { modelPost } = require('./modelGate');
 const { analysisFailure, providerError, UNREADABLE_ANSWER } = require('./providerFailure');
 const { PublicError, errorText: errorMessage } = require('./safeError');
 const confidenceGuard = require('./confidenceGuard');
@@ -262,8 +262,7 @@ class OllamaService {
      */
     async _callOllamaAPI(prompt: string, systemPrompt: string, numCtx: number, schema: JsonSchema) {
         this.refreshConfig();
-        assertMaySendToModel();
-        const response = await this.client.post(`${this.apiUrl}/api/generate`, {
+        const response = await modelPost(`${this.apiUrl}/api/generate`, {
             model: this.model,
             prompt: prompt,
             system: systemPrompt,
@@ -281,7 +280,7 @@ class OllamaService {
                 num_predict: RESPONSE_TOKENS,
                 num_ctx: numCtx
             }
-        });
+        }, {}, this.client);
 
         if (!response.data) {
             throw new PublicError('Invalid response from Ollama API');
@@ -355,8 +354,7 @@ class OllamaService {
             const systemPrompt = `You are a helpful assistant. Generate a clear, concise, and informative response to the user's question or request.`;
 
             // Call Ollama API without enforcing a specific response format
-            assertMaySendToModel();
-            const response = await this.client.post(`${this.apiUrl}/api/generate`, {
+            const response = await modelPost(`${this.apiUrl}/api/generate`, {
                 model: this.model,
                 prompt: prompt,
                 system: systemPrompt,
@@ -367,7 +365,7 @@ class OllamaService {
                     num_predict: 1024,
                     num_ctx: numCtx
                 }
-            });
+            }, {}, this.client);
 
             if (!response.data || !response.data.response) {
                 throw new PublicError('Invalid response from Ollama API');

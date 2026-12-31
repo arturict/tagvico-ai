@@ -9,6 +9,7 @@
 //     ChatGPTPlanError messages used for filing.
 import chatgptPlanAuthService, { ChatGPTPlanError, RESOURCE } from './chatgptPlanAuthService';
 import { planError } from './chatgptPlanService';
+import { modelFetch } from './modelGate';
 
 const config = require('../config/config');
 
@@ -112,7 +113,7 @@ export async function chatgptPlanFetch(input: Parameters<typeof fetch>[0], init:
     headers.set('Authorization', `Bearer ${token}`);
     headers.set('Content-Type', 'application/json');
     headers.set('Accept', 'text/event-stream');
-    return fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal, cache: 'no-store' });
+    return modelFetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal, cache: 'no-store' });
   };
 
   let token = await chatgptPlanAuthService.accessToken();

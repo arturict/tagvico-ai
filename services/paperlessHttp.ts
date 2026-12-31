@@ -71,10 +71,21 @@ function hideCredentials(error: unknown): void {
   }
 }
 
+/**
+ * The checks below read the path, so a path has to be written in the one plain
+ * way. A full address, `..`, `//` or `%64ocuments` would reach a document and
+ * look like something else here.
+ */
+function assertPlainPath(request: { baseURL?: string; url?: string }, baseURL: string): void {
+  if (request.baseURL === baseURL && /^\/?(?:[\w-]+\/)*[\w-]*(?:\?[^#]*)?$/.test(request.url || '')) return;
+  throw new Error('Paperless is only asked by a plain path such as /documents/12/.');
+}
+
 /** The document an address is about, `null` for a list of documents, undefined for anything else. */
 function documentPath(url: unknown): { id: number | null; part: string } | undefined {
-  const [, id, part] = /^\/?documents\/(?:(\d+)\/)?([\w-]*)/.exec(String(url || '')) || [undefined, undefined, undefined];
-  return part === undefined ? undefined : { id: id ? Number(id) : null, part };
+  const [resource, first = '', second = ''] = String(url || '').split('?')[0].split('/').filter(Boolean);
+  if (resource !== 'documents') return undefined;
+  return /^\d+$/.test(first) ? { id: Number(first), part: second } : { id: null, part: first };
 }
 
 /**
@@ -105,13 +116,12 @@ async function withoutExcluded(url: unknown, data: { results?: unknown; tags?: u
   const readable = readableDocuments();
   const target = documentPath(url);
   if (!readable || !target || target.part || !data) return;
-  const { assertMayProcess, mayProcess } = require('./filingRules') as typeof import('./filingRules');
+  const rules = require('./filingRules') as typeof import('./filingRules');
   if (target.id !== null) {
-    await assertMayProcess(data);
+    await rules.assertMayProcess(data);
     readable.add(target.id);
   } else if (Array.isArray(data.results)) {
-    const allowed = await mayProcess(data.results);
-    data.results = data.results.filter((_, index) => allowed[index]);
+    data.results = await rules.withoutExcluded(data.results);
   }
 }
 
@@ -127,6 +137,7 @@ export function createPaperlessClient(baseURL: string, token: string, timeout: n
     headers: { Authorization: `Token ${token}`, Accept: PAPERLESS_ACCEPT }
   });
   client.interceptors.request.use((request) => {
+    assertPlainPath(request, baseURL);
     if (unsaved) return request;
     assertMaySend(baseURL, request.method);
     assertKnownWrite(request);

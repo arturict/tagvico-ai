@@ -13,7 +13,7 @@ import codexService from './codexService';
 import chatgptPlanService from './chatgptPlanService';
 import copilotService from './copilotService';
 import companionModelService from './companionModelService';
-import { assertMaySendToModel } from './modelGate';
+import { modelFetch } from './modelGate';
 import { ProviderError, providerError } from './providerFailure';
 
 type Environment = Record<string, string | undefined>;
@@ -119,6 +119,7 @@ async function aiSdkAnalyze(
   if (definition.runtimeAdapter === 'ai-sdk-openai') {
     const sdk = await nativeImport('@ai-sdk/openai') as typeof import('@ai-sdk/openai');
     const provider = sdk.createOpenAI({
+      fetch: modelFetch,
       apiKey: providerRegistry.secretFor(definition, env),
       baseURL: baseUrlFor(definition, env)
     });
@@ -127,6 +128,7 @@ async function aiSdkAnalyze(
     const sdk = await nativeImport('@ai-sdk/openai-compatible') as typeof import('@ai-sdk/openai-compatible');
     const base = baseUrlFor(definition, env);
     const provider = sdk.createOpenAICompatible({
+      fetch: modelFetch,
       name: `tagvico-${definition.id}`,
       baseURL: definition.runtimeAdapter === 'native-ollama' ? `${base}/v1` : base,
       headers: gatewayHeaders(base),
@@ -178,7 +180,6 @@ async function askModel(
   env: Environment,
   prompt: string
 ): Promise<TagUnificationModelOutput> {
-  assertMaySendToModel();
   if (definition.runtimeAdapter === 'chatgpt-plan') {
     const text = await chatgptPlanService.generateText(prompt, undefined, {
       model: input.modelId,

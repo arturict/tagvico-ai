@@ -28,12 +28,20 @@ async function startFakeAi(options = {}) {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const text = Buffer.concat(chunks).toString('utf8');
-    const body = text ? JSON.parse(text) : {};
+    const multipart = String(request.headers['content-type']).startsWith('multipart/');
+    const body = text && !multipart ? JSON.parse(text) : {};
     const send = (status, value, headers = {}) => {
       response.writeHead(status, { 'content-type': 'application/json', ...headers });
       response.end(JSON.stringify(value));
     };
     if (request.url.endsWith('/models')) return send(200, { object: 'list', data: [{ id: 'fake-model', object: 'model' }] });
+    // OpenAI's Batch API: the answer is there at once.
+    if (/\/(?:files|batches)(?:\/|$)/.test(request.url)) {
+      requests.push({ path: request.url });
+      if (request.url.endsWith('/files')) { await options.onUpload?.(); return send(200, { id: 'file-1', object: 'file' }); }
+      if (request.url.endsWith('/batches')) return send(200, { id: 'batch-1', object: 'batch', status: 'completed', output_file_id: 'file-2' });
+      return send(200, { custom_id: 'nobody' });
+    }
     const ollama = request.url.endsWith('/api/generate');
     if (!ollama && !request.url.endsWith('/chat/completions')) return send(404, { error: { message: 'Not found' } });
     requests.push(body);
@@ -70,6 +78,7 @@ async function startFakeAi(options = {}) {
   await new Promise((resolve) => server.listen(options.port || 0, '127.0.0.1', resolve));
 
   return {
+    options,
     url: `http://127.0.0.1:${server.address().port}/v1`,
     requests,
     /** Lets the next `times` completions fail; the message may be made from the request, as some gateways do. */

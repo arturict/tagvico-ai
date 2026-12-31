@@ -7,7 +7,7 @@ const OpenAI = require('openai');
 const config = require('../config/config');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
-const { assertMaySendToModel } = require('./modelGate');
+const { modelFetch } = require('./modelGate');
 const { readFilingAnswer } = require('./filingAnswer');
 const { analysisFailure, providerError } = require('./providerFailure');
 const { PublicError, errorText: errorMessage } = require('./safeError');
@@ -57,6 +57,7 @@ class CustomOpenAIService {
 
     if (['compatible', 'custom', 'opencode'].includes(provider) && apiUrl && (!this.client || this.clientKey !== `${provider}:${apiUrl}:${apiKey || ''}`)) {
       this.client = new OpenAI({
+        fetch: modelFetch,
         baseURL: apiUrl,
         defaultHeaders: gatewayHeaders(apiUrl),
         apiKey: apiKey || 'Tagvico AI-compatible'
@@ -66,7 +67,8 @@ class CustomOpenAIService {
     this.model = providerConfig?.model || '';
   }
 
-  async createCompletion(payload: CompletionPayload) {
+  /** `send` is the plain fetch only for a check with fixed text. */
+  async createCompletion(payload: CompletionPayload, send: typeof fetch = modelFetch) {
     const [{ generateText }, { createOpenAICompatible }] = await Promise.all([
       nativeImport('ai'),
       nativeImport('@ai-sdk/openai-compatible')
@@ -74,6 +76,7 @@ class CustomOpenAIService {
     const provider = normalizeProvider(config.aiProvider);
     const providerConfig = provider === 'opencode' ? config.opencode : config.compatible;
     const compatible = createOpenAICompatible({
+      fetch: send,
       name: 'tagvicoCompatible',
       baseURL: providerConfig.apiUrl,
       headers: gatewayHeaders(providerConfig.apiUrl),
@@ -179,7 +182,6 @@ class CustomOpenAIService {
         max_retries: 0
       };
 
-      assertMaySendToModel();
       const response = await this.createCompletion(responsePayload);
 
       // Handle response
@@ -250,7 +252,6 @@ class CustomOpenAIService {
 
       const model = this.model;
 
-      assertMaySendToModel();
       const response = await this.createCompletion({
         model: model,
         messages: [
@@ -293,7 +294,7 @@ class CustomOpenAIService {
         ],
         temperature: 0.7,
         max_tokens: 1000
-      });
+      }, fetch);
 
       if (!response?.choices?.[0]?.message?.content) {
         return { status: 'error' };

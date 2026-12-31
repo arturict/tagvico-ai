@@ -1,6 +1,6 @@
 import { buildFilingPlan, buildTextAssistPrompt, mapAnswersToDocument, parseTextAssist } from './typesafeFiling';
 import { generateWith } from './textGenerationService';
-import { assertMaySendToModel } from './modelGate';
+import { modelFetch } from './modelGate';
 import { analysisFailure } from './providerFailure';
 import { errorText as errorMessage, PublicError } from './safeError';
 import type { Answer, Question } from './typesafeFiling';
@@ -40,11 +40,12 @@ class TypeSafeService {
     };
   }
 
-  async ask(state: string, questions: Record<string, Question>, overrides: Partial<Connection> = {}): Promise<SystemOneResponse> {
+  /** `send` is the plain fetch only for a check with fixed text. */
+  async ask(state: string, questions: Record<string, Question>, overrides: Partial<Connection> = {}, send: typeof fetch = modelFetch): Promise<SystemOneResponse> {
     const { apiUrl, apiKey, model } = { ...this.settings(), ...overrides };
     if (!apiKey) throw new PublicError('TypeSafe API key is not configured');
     for (let attempt = 0; ; attempt++) {
-      const response = await fetch(`${apiUrl}/systemone`, {
+      const response = await send(`${apiUrl}/systemone`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ state, model, questions }),
@@ -68,7 +69,6 @@ class TypeSafeService {
       const plan = buildFilingPlan(content, existingTags, existingCorrespondentList, existingDocumentTypesList);
       const state = plan.state;
       if (plan.trimmed.length) console.warn(`[WARNING] TypeSafe request for document ${id} exceeded the request budget; shortened: ${plan.trimmed.join(', ')}`);
-      assertMaySendToModel();
       const response = await this.ask(state, plan.questions);
       if (!Object.keys(plan.questions).some((question) => response.answers?.[question]) || !response.answers) throw new PublicError('Invalid API response structure');
 
@@ -120,7 +120,7 @@ class TypeSafeService {
   }
 
   async probe(overrides: Partial<Connection> = {}) {
-    await this.ask('ping', { ok: { type: 'noul', instructions: 'The text is a greeting.' } }, overrides);
+    await this.ask('ping', { ok: { type: 'noul', instructions: 'The text is a greeting.' } }, overrides, fetch);
   }
 
   /** Setup wizard check: one minimal request with the values being entered. */

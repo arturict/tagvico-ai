@@ -125,8 +125,13 @@ export class ProviderError extends PublicError {
 }
 
 export function providerError(error: unknown, provider = ''): ProviderError {
-  // The provider was never asked, so this is no answer about the document.
-  if (error instanceof ConnectionChangedError) throw error;
+  // The provider was never asked, so this is no answer about the document. The
+  // AI clients wrap what their fetch throws.
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth += 1) {
+    if (current instanceof ConnectionChangedError) throw current;
+    current = (current as ErrorLike).lastError || (current as ErrorLike).cause;
+  }
   if (error instanceof ProviderError) return error;
   const failure = classifyProviderFailure(error);
   const message = describe(error, failure);

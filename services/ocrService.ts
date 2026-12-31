@@ -1,10 +1,9 @@
-import axios from 'axios';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { assertMayProcess } from './filingRules';
-import { assertMaySendToModel, forModel } from './modelGate';
+import { forModel, modelPost } from './modelGate';
 import { assertStillConnected, ConnectionChangedError } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 
@@ -37,8 +36,7 @@ class OcrService {
   async extractWithMistral(data: Buffer, mimeType: string) {
     if (!config.ocr.apiKey) throw new Error('OCR_API_KEY is required for Mistral OCR');
     const baseUrl = String(config.ocr.apiUrl || 'https://api.mistral.ai/v1').replace(/\/+$/, '');
-    assertMaySendToModel();
-    const response = await axios.post(`${baseUrl}/ocr`, {
+    const response = await modelPost(`${baseUrl}/ocr`, {
       model: config.ocr.model,
       document: {
         type: 'document_url',
@@ -79,10 +77,9 @@ class OcrService {
     const apiUrl = String(config.ocr.apiUrl || config.ollama?.apiUrl || 'http://localhost:11434').replace(/\/+$/, '');
     const base64 = image.toString('base64');
     const headers = config.ocr.apiKey ? { Authorization: `Bearer ${config.ocr.apiKey}` } : {};
-    assertMaySendToModel();
     const prompt = 'Perform OCR on this image. Return only the extracted text in plain text. Do not add explanations.';
     if (config.ocr.provider === 'ollama') {
-      const response = await axios.post(`${apiUrl.replace(/\/v1$/i, '')}/api/chat`, {
+      const response = await modelPost(`${apiUrl.replace(/\/v1$/i, '')}/api/chat`, {
         model: config.ocr.model,
         stream: false,
         messages: [{ role: 'user', content: prompt, images: [base64] }],
@@ -90,7 +87,7 @@ class OcrService {
       }, { timeout: config.ocr.timeoutMs, headers });
       return String(response.data?.message?.content || '').trim();
     }
-    const response = await axios.post(`${/\/v1$/i.test(apiUrl) ? apiUrl : `${apiUrl}/v1`}/chat/completions`, {
+    const response = await modelPost(`${/\/v1$/i.test(apiUrl) ? apiUrl : `${apiUrl}/v1`}/chat/completions`, {
       model: config.ocr.model,
       temperature: 0,
       messages: [{

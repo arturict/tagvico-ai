@@ -246,7 +246,8 @@ test('unlisted GPT-6 Luna, 6.1 Terra and 6.2 Sol are checked once a week and off
 });
 
 test('chat requests are rewritten to the plan contract and signed with the plan token', async () => {
-  const { chatgptPlanFetch } = require('../dist/services/chatgptPlanFetch');
+  const planFetch = require('../dist/services/chatgptPlanFetch').chatgptPlanFetch;
+  const chatgptPlanFetch = (...request) => forModel(() => planFetch(...request));
   const previousAccessToken = auth.accessToken;
   const previousReply = responsesReply;
   const tokens = [];
