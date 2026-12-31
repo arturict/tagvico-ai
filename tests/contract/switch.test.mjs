@@ -468,7 +468,7 @@ test('Blood writes only while it can prove its claim', async (t) => {
       await call(first, 'PATCH', '/api/settings/v3', { revision, patch: { paperless: { baseUrl: address(to) } } });
     };
     await connect(elsewhere);
-    const seen = elsewhere.seen.length;
+    const seen = [elsewhere.seen.length, elsewhere.claims.length];
     await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' }, 409);
     await call(first, 'POST', '/api/scan/now', {}, 409);
     await call(first, 'POST', '/api/blood/only-writer', { address: address(elsewhere), noOtherTagvico: true }, 409);
@@ -479,7 +479,7 @@ test('Blood writes only while it can prove its claim', async (t) => {
     await stop(second);
     await connect(way);
     await open(first);
-    assert.deepEqual(elsewhere.seen.slice(seen), [], 'the other archive is left alone, not even a claim');
+    assert.deepEqual([elsewhere.seen.slice(seen[0]), elsewhere.claims.slice(seen[1])], [[], []], 'the other archive is left alone, not even a claim');
     await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' });
     assert.equal((await paperless(`/documents/${doc}/`)).title, filing.title);
   });

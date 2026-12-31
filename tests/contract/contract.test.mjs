@@ -225,7 +225,7 @@ test('lists models and tests Paperless', async () => {
 /* ---------- scan, review, history ---------- */
 
 test('Blood only reads until the owner says it is the only one', { skip: engine !== 'blood' }, async () => {
-  const from = archive.writes.length;
+  const from = [archive.writes.length, archive.claims.length];
   const scan = await call('POST', '/api/scan/now', {});
   assert.equal(scan.status, 503, scan.text);
   assert.match(scan.text, /no other Tagvico works on this Paperless/);
@@ -238,7 +238,7 @@ test('Blood only reads until the owner says it is the only one', { skip: engine 
   assert.equal((await confirm({ address: APP_PAPERLESS, noOtherTagvico: 'true' })).status, 400);
   assert.equal((await confirm({ address: OTHER_PAPERLESS, noOtherTagvico: true })).status, 409);
   assert.equal((await call('GET', '/health')).data.paperlessWrites, 'locked');
-  assert.deepEqual(archive.writes.slice(from), [], 'nothing was written, not even a claim');
+  assert.deepEqual([archive.writes.slice(from[0]), archive.claims.slice(from[1])], [[], []], 'nothing was written, not even a claim');
 });
 
 test('a scan only suggests', async () => {
@@ -802,7 +802,7 @@ test('a page from before a change of the archive does nothing in the new one', a
   };
   const first = connection;
   const from = [archive.writes.length, other.writes.length];
-  const quiet = () => assert.deepEqual([...archive.writes.slice(from[0]), ...other.writes.slice(from[1])].filter(({ body }) => !/tagvico-blood-lease/.test(body)), []);
+  const quiet = () => assert.deepEqual([...archive.writes.slice(from[0]), ...other.writes.slice(from[1])], []);
   const refused = async (ids, connection_, why) => {
     for (const [method, path, body] of acts(ids)) {
       const { status, text } = await call(method, path, body, { from: connection_ });
