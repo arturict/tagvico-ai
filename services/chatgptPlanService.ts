@@ -9,6 +9,7 @@ import path from 'node:path';
 import chatgptPlanAuthService, { ChatGPTPlanError, RESOURCE } from './chatgptPlanAuthService';
 import { resolveDataDirectory } from './dataDirectory';
 import { openAIReasoningEffort } from './openaiModelParameters';
+import { analysisFailure } from './providerFailure';
 
 const config = require('../config/config');
 const confidenceGuard = require('./confidenceGuard');
@@ -393,7 +394,7 @@ class ChatGPTPlanService {
       const document = confidenceGuard.annotateHeldFields(JSON.parse(result.text));
       return { document, metrics: result.usage, truncated: false };
     } catch (error) {
-      return { document: { tags: [], correspondent: null }, metrics: null, error: `ChatGPT plan: ${errorMessage(error)}` };
+      return analysisFailure(error, 'ChatGPT plan');
     }
   }
 }

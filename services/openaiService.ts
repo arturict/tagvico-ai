@@ -1,17 +1,16 @@
 const {
   calculateTokens,
   calculateTotalPromptTokens,
-  truncateToTokenLimit,
-  writePromptToFile
+  truncateToTokenLimit
 } = require('./serviceUtils');
 const OpenAI = require('openai');
 const config = require('../config/config');
-const fs = require('fs').promises;
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
 const confidenceGuard = require('./confidenceGuard');
+const { analysisFailure } = require('./providerFailure');
 const promptPolicyService = require('./promptPolicyService');
 const customFieldsService = require('./customFieldsService');
 const openaiBatchService = require('./openaiBatchService');
@@ -234,7 +233,6 @@ class OpenAIService extends ProviderAdapter {
 
       const truncatedContent = await truncateToTokenLimit(content, availableTokens, model);
 
-      await writePromptToFile(systemPrompt, truncatedContent);
 
       const userMessage = {
         role: 'user',
@@ -292,12 +290,8 @@ class OpenAIService extends ProviderAdapter {
       let parsedResponse;
       try {
         parsedResponse = JSON.parse(jsonContent);
-        //write to file and append to the file (txt)
-        fs.appendFile('./logs/response.txt', jsonContent, (err: NodeJS.ErrnoException | null) => {
-          if (err) throw err;
-        });
       } catch (error) {
-        console.error('Failed to parse JSON response:', error);
+        console.error('Failed to parse JSON response:', errorMessage(error));
         // Hold the whole document for review when parsing fails entirely.
         parsedResponse = { tags: [], correspondent: null, held_for_review: ['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner'] };
         return {
@@ -321,12 +315,7 @@ class OpenAIService extends ProviderAdapter {
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 
@@ -439,7 +428,7 @@ class OpenAIService extends ProviderAdapter {
       try {
         parsedResponse = JSON.parse(jsonContent);
       } catch (error) {
-        console.error('Failed to parse JSON response:', error);
+        console.error('Failed to parse JSON response:', errorMessage(error));
         throw new Error('Invalid JSON response from API', { cause: error });
       }
 
@@ -454,12 +443,7 @@ class OpenAIService extends ProviderAdapter {
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 

@@ -5,12 +5,12 @@ const {
 } = require('./serviceUtils');
 const OpenAI = require('openai');
 const config = require('../config/config');
-const fs = require('fs').promises;
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
 const confidenceGuard = require('./confidenceGuard');
+const { analysisFailure } = require('./providerFailure');
 const promptPolicyService = require('./promptPolicyService');
 type MessagePart = { type: string; text?: string; image_url?: { url: string } };
 type CompletionPayload = {
@@ -18,7 +18,8 @@ type CompletionPayload = {
   messages?: Array<{ role: string; content: string | MessagePart[] }>;
   max_tokens?: number;
   temperature?: number;
-  response_format?: unknown;
+  /** 0 when the caller repeats failed requests itself. */
+  max_retries?: number;
 };
 type AnalysisOptions = { externalApiData?: unknown };
 type CustomField = { value: string };
@@ -90,6 +91,7 @@ class CustomOpenAIService {
       model: compatible.chatModel(payload.model),
       ...(system ? { instructions: system } : {}),
       messages,
+      ...(payload.max_retries === undefined ? {} : { maxRetries: payload.max_retries }),
       ...(payload.max_tokens ? { maxOutputTokens: payload.max_tokens } : {}),
       ...(effort !== 'auto' ? { providerOptions: { tagvicoCompatible: { reasoningEffort: effort } } } : {})
     });
@@ -257,7 +259,8 @@ class CustomOpenAIService {
           },
           userMessage
         ],
-        temperature: 0.3
+        temperature: 0.3,
+        max_retries: 0
       };
 
       const response = await this.createCompletion(responsePayload);
@@ -285,12 +288,8 @@ class CustomOpenAIService {
       let parsedResponse;
       try {
         parsedResponse = JSON.parse(jsonContent);
-        //write to file and append to the file (txt)
-        fs.appendFile('./logs/response.txt', jsonContent, (err: NodeJS.ErrnoException | null) => {
-          if (err) throw err;
-        });
       } catch (error) {
-        console.error('Failed to parse JSON response:', error);
+        console.error('Failed to parse JSON response:', errorMessage(error));
         // Hold the whole document for review when parsing fails entirely.
         parsedResponse = { tags: [], correspondent: null, held_for_review: ['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner'] };
         return {
@@ -315,12 +314,7 @@ class CustomOpenAIService {
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 
@@ -423,7 +417,7 @@ class CustomOpenAIService {
       try {
         parsedResponse = JSON.parse(jsonContent);
       } catch (error) {
-        console.error('Failed to parse JSON response:', error);
+        console.error('Failed to parse JSON response:', errorMessage(error));
         // Hold the whole document for review when parsing fails entirely.
         parsedResponse = { tags: [], correspondent: null, held_for_review: ['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner'] };
         return {
@@ -448,12 +442,7 @@ class CustomOpenAIService {
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 

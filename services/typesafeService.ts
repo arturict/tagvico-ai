@@ -1,5 +1,6 @@
 import { buildFilingPlan, buildTextAssistPrompt, mapAnswersToDocument, parseTextAssist } from './typesafeFiling';
 import { generateWith } from './textGenerationService';
+import { analysisFailure } from './providerFailure';
 import type { Answer, Question } from './typesafeFiling';
 
 const config = require('../config/config');
@@ -107,8 +108,7 @@ class TypeSafeService {
         truncated: state.length < String(content || '').length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', errorMessage(error));
-      return { document: { tags: [], correspondent: null }, metrics: null, error: errorMessage(error) };
+      return analysisFailure(error);
     }
   }
 

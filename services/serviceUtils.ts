@@ -1,18 +1,8 @@
 const tiktoken = require('tiktoken');
-const fs = require('fs').promises;
-const path = require('path');
 
 function getErrorMessage(error: unknown): string {
     if (error instanceof Error) return error.message;
     return String(error);
-}
-
-function getErrorCode(error: unknown): string | undefined {
-    if (typeof error === 'object' && error !== null && 'code' in error) {
-        const code = (error as { code?: unknown }).code;
-        return typeof code === 'string' ? code : undefined;
-    }
-    return undefined;
 }
 
 // Map non-OpenAI models to compatible OpenAI encodings or use estimation
@@ -178,43 +168,8 @@ async function truncateToTokenLimit(text: string, maxTokens: number, model: stri
     }
 }
 
-// Write prompt and content to a file with size management
-async function writePromptToFile(
-    systemPrompt: string,
-    truncatedContent: string,
-    filePath: string = './logs/prompt.txt',
-    maxSize: number = 10 * 1024 * 1024
-): Promise<void> {
-    try {
-        // Ensure the logs directory exists
-        await fs.mkdir(path.dirname(filePath), { recursive: true });
-        
-        // Check file size and manage it
-        try {
-            const stats = await fs.stat(filePath);
-            if (stats.size > maxSize) {
-                await fs.unlink(filePath); // Delete the file if it exceeds max size
-                console.log(`[DEBUG] Cleared log file ${filePath} due to size limit`);
-            }
-        } catch (error) {
-            if (getErrorCode(error) !== 'ENOENT') {
-                console.warn('[WARNING] Error checking file size:', error);
-            }
-        }
-
-        // Write the content with timestamp
-        const timestamp = new Date().toISOString();
-        const content = `\n=== ${timestamp} ===\nSYSTEM PROMPT:\n${systemPrompt}\n\nUSER CONTENT:\n${truncatedContent}\n\n`;
-        
-        await fs.appendFile(filePath, content);
-    } catch (error) {
-        console.error('[ERROR] Error writing to file:', error);
-    }
-}
-
 module.exports = {
     calculateTokens,
     calculateTotalPromptTokens,
-    truncateToTokenLimit,
-    writePromptToFile
+    truncateToTokenLimit
 };

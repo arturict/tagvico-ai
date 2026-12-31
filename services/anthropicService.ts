@@ -1,6 +1,7 @@
 const Anthropic = require('@anthropic-ai/sdk');
 const config = require('../config/config');
 const confidenceGuard = require('./confidenceGuard');
+const { analysisFailure } = require('./providerFailure');
 const tagGroupService = require('./tagGroupService');
 const { ProviderAdapter } = require('./providerAdapter');
 type BatchItem = { params: unknown; resolve: (value: unknown) => void; reject: (reason?: unknown) => void; customId: string };
@@ -103,7 +104,7 @@ class AnthropicService extends ProviderAdapter {
         truncated: false
       };
     } catch (error) {
-      return { document: { tags: [], correspondent: null }, metrics: null, error: errorMessage(error) };
+      return analysisFailure(error);
     }
   }
 

@@ -2,6 +2,7 @@
 const config = require('../config/config');
 const tagGroupService = require('./tagGroupService');
 const confidenceGuard = require('./confidenceGuard');
+const { analysisFailure } = require('./providerFailure');
 const promptPolicyService = require('./promptPolicyService');
 const fs = require('fs').promises;
 const os = require('os');
@@ -10,7 +11,6 @@ const path = require('path');
 // Codex SDK intentionally exposes an ESM-only entrypoint. Preserve Node's
 // native dynamic import at runtime instead.
 const nativeImport = new Function('specifier', 'return import(specifier)');
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const codexRuntimeConfig = (reasoningEffort = process.env.AI_REASONING_EFFORT || 'auto') => ({
   web_search: 'disabled',
   allow_login_shell: false,
@@ -150,7 +150,7 @@ class CodexService {
       const completionTokens = usage.output_tokens || usage.outputTokens || 0;
       return { document, metrics: { promptTokens, completionTokens, totalTokens: usage.total_tokens || usage.totalTokens || promptTokens + completionTokens }, truncated: false };
     } catch (error) {
-      return { document: { tags: [], correspondent: null }, metrics: null, error: `Codex provider: ${errorMessage(error)}` };
+      return analysisFailure(error, 'Codex provider');
     } finally {
       if (workingDirectory) await fs.rm(workingDirectory, { recursive: true, force: true }).catch(() => {});
     }

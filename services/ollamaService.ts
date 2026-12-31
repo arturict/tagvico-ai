@@ -1,15 +1,10 @@
-const {
-    calculateTokens,
-    writePromptToFile
-} = require('./serviceUtils');
 const axios = require('axios');
 const config = require('../config/config');
-const os = require('os');
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
 const { normalizeProvider } = require('./providerCatalogService');
-const { loadThumbnail } = require('./thumbnailHelper');
+const { analysisFailure } = require('./providerFailure');
 type AnalysisOptions = { externalApiData?: unknown };
 type JsonSchema = Record<string, unknown>;
 type NamedValue = string | { name: string };
@@ -18,6 +13,12 @@ type OllamaResponseData = {
     prompt_eval_count?: number;
     eval_count?: number;
 };
+// Room for the answer: the filing JSON with custom fields.
+const RESPONSE_TOKENS = 1024;
+const MINIMUM_CONTEXT = 4096;
+const CONTEXT_STEP = 8192;
+// Ollama unloads an idle model after five minutes by default.
+const MODEL_LOADED_MS = 5 * 60 * 1000;
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 /**
@@ -30,6 +31,7 @@ class OllamaService {
     client: ReturnType<typeof axios.create>;
     documentAnalysisSchema: JsonSchema;
     playgroundSchema: JsonSchema;
+    loadedContext = { size: 0, usedAt: 0 };
     /**
      * Initialize the Ollama service
      */
@@ -85,6 +87,7 @@ class OllamaService {
         this.apiUrl = runtimeConfig.apiUrl.replace(/\/+$/, '');
         this.model = runtimeConfig.model;
         this.apiKey = runtimeConfig.apiKey || '';
+        this.loadedContext = { size: 0, usedAt: 0 };
         this.client = axios.create({
             timeout: 1800000,
             headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : undefined
@@ -114,9 +117,6 @@ class OllamaService {
             // Truncate content if needed
             content = this._truncateContent(content);
 
-            // Cache thumbnail
-            await this._handleThumbnailCaching(id);
-
             // Get external API data if available and validate it
             const externalApiData = options.externalApiData ?? null;
             let validatedExternalApiData = null;
@@ -134,7 +134,7 @@ class OllamaService {
             // Build prompt
             let prompt;
             if (!customPrompt) {
-                prompt = this._buildPrompt(content, existingTags, existingCorrespondentList, existingDocumentTypesList, options);
+                prompt = this._buildPrompt(content, existingTags, existingCorrespondentList, existingDocumentTypesList, validatedExternalApiData);
             } else {
                 // Parse CUSTOM_FIELDS for custom prompt
                 let customFieldsObj;
@@ -168,9 +168,7 @@ class OllamaService {
             // Generate system prompt
             const systemPrompt = this._generateSystemPrompt(customFieldsStr);
 
-            // Calculate context window size
-            const promptTokenCount = this._calculatePromptTokenCount(prompt);
-            const numCtx = this._calculateNumCtx(promptTokenCount, 1024);
+            const numCtx = this._calculateNumCtx(this._calculatePromptTokenCount(prompt + systemPrompt), RESPONSE_TOKENS);
 
             console.log(`[DEBUG] Use existing data: ${config.useExistingData}, Restrictions applied based on useExistingData setting`);
             console.log(`[DEBUG] External API data: ${validatedExternalApiData ? 'included' : 'none'}`);
@@ -186,9 +184,6 @@ class OllamaService {
                 console.warn('No tags or correspondent found in response from Ollama for Document. Please review your prompt or switch to OpenAI for better results.');
             }
 
-            // Log the prompt and response
-            await this._logPromptAndResponse(prompt, parsedResponse);
-
             // Return results in consistent format
             return {
                 document: parsedResponse,
@@ -196,12 +191,7 @@ class OllamaService {
                 truncated: false
             };
         } catch (error) {
-            console.error('Error analyzing document with Ollama:', error);
-            return {
-                document: { tags: [], correspondent: null },
-                metrics: null,
-                error: errorMessage(error)
-            };
+            return analysisFailure(error);
         }
     }
 
@@ -214,12 +204,9 @@ class OllamaService {
     async analyzePlayground(content: string, prompt: string) {
         try {
             this.refreshConfig();
-            // Calculate context window size
-            const promptTokenCount = await calculateTokens(prompt);
-            const numCtx = this._calculateNumCtx(promptTokenCount, 1024);
-
             // Generate playground system prompt (simpler than full analysis)
             const systemPrompt = this._generatePlaygroundSystemPrompt();
+            const numCtx = this._calculateNumCtx(this._calculatePromptTokenCount(prompt + content + systemPrompt), RESPONSE_TOKENS);
 
             // Call Ollama API
             const response = await this._callOllamaAPI(
@@ -244,12 +231,7 @@ class OllamaService {
                 truncated: false
             };
         } catch (error) {
-            console.error('Error analyzing document with Ollama:', error);
-            return {
-                document: { tags: [], correspondent: null },
-                metrics: null,
-                error: errorMessage(error)
-            };
+            return analysisFailure(error);
         }
     }
 
@@ -278,7 +260,7 @@ class OllamaService {
      * @param {Array} existingDocumentTypes - List of existing document types
      * @returns {string} Formatted prompt
      */
-    _buildPrompt(content: string, existingTags: string[] = [], existingCorrespondent: NamedValue[] = [], existingDocumentTypes: NamedValue[] = [], options: AnalysisOptions = {}) {
+    _buildPrompt(content: string, existingTags: string[] = [], existingCorrespondent: NamedValue[] = [], existingDocumentTypes: NamedValue[] = [], externalApiData: string | null = null) {
         let systemPrompt;
 
         // Validate that existingCorrespondent is an array and handle if it's not
@@ -345,18 +327,6 @@ class OllamaService {
             systemPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
         }
 
-        // Get validated external API data if available
-        let validatedExternalApiData = null;
-        if (options.externalApiData !== null && options.externalApiData !== undefined) {
-            try {
-                validatedExternalApiData = this._validateAndTruncateExternalApiData(options.externalApiData);
-                console.log('[DEBUG] External API data validated and included');
-            } catch (error) {
-                console.warn('[WARNING] External API data validation failed:', errorMessage(error));
-                validatedExternalApiData = null;
-            }
-        }
-
         // Process placeholder replacements in system prompt
         systemPrompt = RestrictionPromptService.processRestrictionsInPrompt(
             systemPrompt,
@@ -367,8 +337,8 @@ class OllamaService {
         );
 
         // Include validated external API data if available
-        if (validatedExternalApiData !== null && validatedExternalApiData !== undefined) {
-            systemPrompt += `\n\nAdditional context from external API:\n${validatedExternalApiData}`;
+        if (externalApiData) {
+            systemPrompt += `\n\nAdditional context from external API:\n${externalApiData}`;
         }
 
         if (process.env.USE_PROMPT_TAGS === 'yes') {
@@ -493,54 +463,28 @@ class OllamaService {
     }
 
     /**
-     * Calculate prompt token count
-     * @param {string} prompt - Prompt text
-     * @returns {number} Estimated token count
+     * Estimate the tokens of a prompt. English averages about four characters
+     * per token, German and OCR text about three. Too small an estimate makes
+     * Ollama cut the start of the prompt without telling.
      */
     _calculatePromptTokenCount(prompt: string) {
-        return Math.ceil(prompt.length / 4);
+        return Math.ceil(prompt.length / 3);
     }
 
     /**
-     * Calculate context window size for Ollama
-     * @param {number} promptTokenCount - Token count for prompt
-     * @param {number} expectedResponseTokens - Expected response token count
-     * @returns {number} Context window size
+     * Context window for a request. Ollama loads the model again whenever this
+     * number changes, which an exact number per document would cause for almost
+     * every document. So it grows in steps, and a larger window that is still
+     * loaded is used again for a smaller document.
      */
     _calculateNumCtx(promptTokenCount: number, expectedResponseTokens: number) {
-        const totalTokenUsage = promptTokenCount + expectedResponseTokens;
-        const maxCtxLimit = Number(config.tokenLimit);
-
-        const numCtx = Math.min(totalTokenUsage, maxCtxLimit);
-
-        console.log('Prompt Token Count:', promptTokenCount);
-        console.log('Expected Response Tokens:', expectedResponseTokens);
-        console.log('Dynamic calculated num_ctx:', numCtx);
-
-        return numCtx;
-    }
-
-    /**
-     * Get available system memory
-     * @returns {Object} Object with totalMemoryMB and freeMemoryMB
-     */
-    async _getAvailableMemory() {
-        const totalMemory = os.totalmem();
-        const freeMemory = os.freemem();
-        const totalMemoryMB = (totalMemory / (1024 * 1024)).toFixed(0);
-        const freeMemoryMB = (freeMemory / (1024 * 1024)).toFixed(0);
-        return { totalMemoryMB, freeMemoryMB };
-    }
-
-    /**
-     * Handle thumbnail caching for documents
-     * @param {string} id - Document ID
-     */
-    async _handleThumbnailCaching(id: string) {
-        if (!id) return;
-
-        const { thumbnailAvailable } = await loadThumbnail(id);
-        if (!thumbnailAvailable) console.warn('Thumbnail nicht gefunden');
+        const needed = promptTokenCount + expectedResponseTokens;
+        const limit = Number(config.tokenLimit) || Infinity;
+        const step = needed <= MINIMUM_CONTEXT ? MINIMUM_CONTEXT : Math.ceil(needed / CONTEXT_STEP) * CONTEXT_STEP;
+        const loaded = Date.now() - this.loadedContext.usedAt < MODEL_LOADED_MS ? this.loadedContext.size : 0;
+        const size = Math.min(Math.max(step, loaded), limit);
+        this.loadedContext = { size, usedAt: Date.now() };
+        return size;
     }
 
     /**
@@ -568,7 +512,7 @@ class OllamaService {
                 top_p: 0.9,
                 repeat_penalty: 1.1,
                 top_k: 7,
-                num_predict: 256,
+                num_predict: RESPONSE_TOKENS,
                 num_ctx: numCtx
             }
         });
@@ -624,56 +568,27 @@ class OllamaService {
      * @returns {Object} Parsed object
      */
     _parseResponse(response: string) {
+        const json = response.match(/\{[\s\S]*\}/)?.[0];
+        if (!json) throw new Error('The model did not answer with JSON');
+        let result;
         try {
-            // Find JSON in response using regex
-            const jsonMatch = response.match(/\{[\s\S]*\}/);
-            if (!jsonMatch) {
-                return { tags: [], correspondent: null };
-            }
-
-            let jsonStr = jsonMatch[0];
-            console.log('Extracted JSON String:', jsonStr);
-
+            result = JSON.parse(json);
+        } catch {
             try {
-                // Attempt to parse the JSON
-                const result = JSON.parse(jsonStr);
-
-                // Validate and return the result
-                return {
-                    tags: Array.isArray(result.tags) ? result.tags : [],
-                    correspondent: result.correspondent || null,
-                    title: result.title || null,
-                    document_date: result.document_date || null,
-                    document_type: result.document_type || null,
-                    language: result.language || null,
-                    custom_fields: result.custom_fields || null
-                };
-
-            } catch (jsonError) {
-                console.warn('Error parsing JSON from response:', errorMessage(jsonError));
-                console.warn('Attempting to sanitize the JSON...');
-
-                // Sanitize the JSON
-                jsonStr = this._sanitizeJsonString(jsonStr);
-
-                try {
-                    const sanitizedResult = JSON.parse(jsonStr);
-                    return {
-                        tags: Array.isArray(sanitizedResult.tags) ? sanitizedResult.tags : [],
-                        correspondent: sanitizedResult.correspondent || null,
-                        title: sanitizedResult.title || null,
-                        document_date: sanitizedResult.document_date || null,
-                        language: sanitizedResult.language || null
-                    };
-                } catch (finalError) {
-                    console.error('Final JSON parsing failed after sanitization. This happens when the JSON structure is too complex or invalid. That indicates an issue with the generated JSON string by Ollama. Switch to OpenAI for better results or fine tune your prompt.');
-                    return { tags: [], correspondent: null };
-                }
+                result = JSON.parse(this._sanitizeJsonString(json));
+            } catch (error) {
+                throw new Error('The model answered with JSON that cannot be read', { cause: error });
             }
-        } catch (error) {
-            console.error('Error parsing Ollama response:', errorMessage(error));
-            return { tags: [], correspondent: null };
         }
+        return {
+            tags: Array.isArray(result.tags) ? result.tags : [],
+            correspondent: result.correspondent || null,
+            title: result.title || null,
+            document_date: result.document_date || null,
+            document_type: result.document_type || null,
+            language: result.language || null,
+            custom_fields: result.custom_fields || null
+        };
     }
 
     /**
@@ -686,21 +601,6 @@ class OllamaService {
             .replace(/,\s*}/g, '}') // Remove trailing commas before closing braces
             .replace(/,\s*]/g, ']') // Remove trailing commas before closing brackets
             .replace(/(['"])?([a-zA-Z0-9_]+)(['"])?\s*:/g, '"$2":'); // Ensure property names are quoted
-    }
-
-    /**
-     * Log prompt and response to file
-     * @param {string} prompt - Prompt text
-     * @param {Object} response - Response object
-     */
-    async _logPromptAndResponse(prompt: string, response: unknown) {
-        const content = '================================================================================'
-            + prompt + "\n\n"
-            + JSON.stringify(response)
-            + '\n\n'
-            + '================================================================================\n\n';
-
-        await writePromptToFile(content);
     }
 
     /**
@@ -738,7 +638,7 @@ class OllamaService {
 
             return response.data.response;
         } catch (error) {
-            console.error('Error generating text with Ollama:', error);
+            console.error('Error generating text with Ollama:', errorMessage(error));
             throw error;
         }
     }
@@ -763,7 +663,7 @@ class OllamaService {
                 return { status: 'ok', model: modelName };
             }
         } catch (error) {
-            console.error('Error checking Ollama service status:', error);
+            console.error('Error checking Ollama service status:', errorMessage(error));
         }
         return { status: 'error' };
     }

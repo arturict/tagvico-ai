@@ -1,16 +1,15 @@
 const {
   calculateTokens,
   calculateTotalPromptTokens,
-  truncateToTokenLimit,
-  writePromptToFile
+  truncateToTokenLimit
 } = require('./serviceUtils');
 const AzureOpenAI = require('openai').AzureOpenAI;
 const config = require('../config/config');
-const fs = require('fs').promises;
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
 const confidenceGuard = require('./confidenceGuard');
+const { analysisFailure } = require('./providerFailure');
 type AnalysisOptions = { externalApiData?: unknown };
 type CustomField = { value: string };
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -162,7 +161,6 @@ class AzureOpenAIService {
 
       const truncatedContent = await truncateToTokenLimit(content, availableTokens, model);
 
-      await writePromptToFile(systemPrompt, truncatedContent);
 
       const userMessage = {
         role: 'user',
@@ -201,12 +199,8 @@ class AzureOpenAIService {
       let parsedResponse;
       try {
         parsedResponse = JSON.parse(jsonContent);
-        //write to file and append to the file (txt)
-        fs.appendFile('./logs/response.txt', jsonContent, (err: NodeJS.ErrnoException | null) => {
-          if (err) throw err;
-        });
       } catch (error) {
-        console.error('Failed to parse JSON response:', error);
+        console.error('Failed to parse JSON response:', errorMessage(error));
         // Hold the whole document for review when parsing fails entirely.
         parsedResponse = { tags: [], correspondent: null, held_for_review: ['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner'] };
         return {
@@ -230,12 +224,7 @@ class AzureOpenAIService {
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 
@@ -338,7 +327,7 @@ class AzureOpenAIService {
       try {
         parsedResponse = JSON.parse(jsonContent);
       } catch (error) {
-        console.error('Failed to parse JSON response:', error);
+        console.error('Failed to parse JSON response:', errorMessage(error));
         // Hold the whole document for review when parsing fails entirely.
         parsedResponse = { tags: [], correspondent: null, held_for_review: ['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner'] };
         return {
@@ -363,12 +352,7 @@ class AzureOpenAIService {
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 

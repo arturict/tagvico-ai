@@ -8,6 +8,7 @@ import type {
 
 const config = require('../config/config');
 const confidenceGuard = require('./confidenceGuard');
+const { analysisFailure } = require('./providerFailure');
 const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
 const fs = require('fs').promises;
@@ -264,7 +265,7 @@ class CopilotService {
         truncated: false
       };
     } catch (error) {
-      return { document: { tags: [], correspondent: null }, metrics: null, error: `GitHub Copilot provider: ${errorMessage(error)}` };
+      return analysisFailure(error, 'GitHub Copilot provider');
     } finally {
       await session?.disconnect().catch(() => {});
       await client?.stop().catch(() => {});
