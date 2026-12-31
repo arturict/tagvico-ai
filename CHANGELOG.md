@@ -2,9 +2,55 @@
 
 ## Unreleased
 
-Maintenance: current major versions of the main dependencies and fixes for
-document scans. Existing installs update without manual steps; configuration,
-environment variables and the database schema are unchanged.
+A leaner and faster server, current AI models, a sturdier connection to
+Paperless-ngx, and current major versions of the main dependencies. Existing
+installs update without manual steps; saved settings, environment variables and
+the database schema are unchanged.
+
+### Performance
+
+Measured with `scripts/benchmark-runtime.mjs` (in-memory Paperless and AI
+endpoint, 5,000 documents), against the previous version on the same machine:
+
+- **Scans file about three times as many documents per minute**, with half the
+  requests to Paperless for each document.
+- **About half the memory when idle** (roughly 270 MB down to 145 MB). The
+  OpenAI, Copilot, Codex and Discord libraries load when they are used.
+- **History opens at once.** The page data took about 330 ms because every
+  request read all tags from Paperless; it now takes under 15 ms.
+- The Docker image no longer carries build tools, source maps, type
+  definitions and unused parts of the Codex and Copilot programs.
+
+### Models
+
+Checked against the providers' own documentation and model lists on
+2026-12-31; see [`docs/providers`](docs/providers/README.md).
+
+- New defaults for new setups: `gpt-6-luna` for the Codex and Copilot adapters
+  and `glm-5.3-flash` for OpenCode Go. Your saved model stays selected.
+- **Retired models say so.** Settings shows a notice when the saved model has
+  been switched off or has an announced end date, with the suggested
+  replacement, and a scan that meets a retired model stops with that message.
+- OpenCode Go works again: it refuses requests without a session header, which
+  Tagvico now sends.
+- Model lists come from the provider where it offers one, and the limits for
+  long lists were raised before OpenRouter would have hit them.
+
+### Paperless-ngx, setup and bots
+
+- **New documents can be filed right away.** The webhook accepts
+  `document_id`, answers at once and works through the documents in order. The
+  installation guide has the Paperless workflow to copy.
+- **A Paperless that is still starting or briefly away no longer costs a
+  scan.** Reads are retried, the schedule survives a late start, and an
+  incomplete list never counts as the full one.
+- **A refused API key or a used-up quota stops the scan** with a clear message.
+  Before, every document was marked as failed.
+- Every provider now gets the same filing instructions, including the names
+  that already exist and the custom fields.
+- Telegram answers several people at the same time and waits when Telegram asks
+  it to; Discord reconnects after a network failure. Uploads through a bot keep
+  the tags Paperless set and follow your filing rules.
 
 ### Fixed
 
@@ -19,10 +65,6 @@ environment variables and the database schema are unchanged.
   documents twice, and Stop did not reach it.
 - **Long documents reach OpenAI models as text.** A document cut to the token
   limit was sent as a list of byte values instead of its text.
-- **Claude 4.7 and later work with a reasoning effort.** These models reject the
-  fixed thinking budget Tagvico sent; they now get adaptive thinking with the
-  matching effort level. The two highest levels are no longer refused before
-  the request is sent.
 - **Regenerating the API key keeps the other settings.** The endpoint rewrote
   `data/.env` without quotes, which cut multi-line prompts and values
   containing `#`.
@@ -34,16 +76,32 @@ environment variables and the database schema are unchanged.
 - A failed request in a backend route no longer stops the whole server, and a
   port that is already in use ends the start with a clear error.
 
+- **Saving a document by hand no longer loses data.** An unknown tag was
+  dropped silently, a tag named like a number was read as an id, and a save
+  that Paperless refused was reported as done.
+- **Custom fields and existing tags survive.** Filing a document keeps the
+  custom fields and tags it does not change.
+- "Existing document types only" is respected.
+- An interrupted tag clean-up can be started again instead of running forever.
+- "Processed today" counts from local midnight.
+- Prompts and document text are no longer written to log files.
+- An upload through a bot is not filed a second time by a scan or webhook.
+
 ### Changed
 
 - The Docker image runs on Node.js 24 and Debian 13 instead of Node.js 22.13
   and Debian 12.
 - Running from source needs Node.js 22.13 or newer (Node.js 20 is end of life)
   and pnpm 11. Node.js 24 now installs without a compiler.
-- Updated to AI SDK 7, OpenAI SDK 7, Anthropic SDK 1, Express 5, better-sqlite3
+- Updated to AI SDK 7, OpenAI SDK 7, Express 5, better-sqlite3
   13, dotenv 18, EJS 7, TypeScript 6 and ESLint 10, plus current minor versions
   of Next.js, React and the remaining dependencies.
-- Removed six unused dependencies and the unreachable legacy settings handler.
+- Removed nine unused dependencies, the unreachable legacy settings handler and
+  the unreachable direct Azure and Claude adapters.
+- API: requests to `/api/*` without a login answer 401 with JSON instead of a
+  redirect. `POST /api/webhook/document` answers 202 before the document is
+  processed, and errors are JSON with a matching status. `/sampleData/:id` is
+  gone.
 
 ## 3.5.1 - 2026-12-14
 
