@@ -18,10 +18,17 @@ cd /path/to/the/folder/with/your/docker-compose.yml
 /path/to/tagvico-source/scripts/switch-version.sh blood
 ```
 
-The script stops Tagvico, copies your data into a `tagvico-backup-…` folder, builds the image on
-your machine (about two minutes) and starts it. The copy contains your keys, so keep it private and
-delete it when you no longer need it. After a start, Tagvico waits a little over a minute before it
-writes to Paperless; the page says so.
+The script builds the image on your machine (about two minutes), stops Tagvico, copies your data
+into a `tagvico-backup-…` folder and compares the copy with the original. Then it starts the Blood
+version and waits until it answers. It finds the real volume through Docker, also when the
+container was removed. If anything goes wrong on the way, the version that ran before runs again
+and the script says what happened; `.env` is changed only at the very end.
+
+The copy contains your keys, so keep it private and delete it when you no longer need it.
+
+**One more step:** sign in to Tagvico and confirm that no other Tagvico works on the same
+Paperless. Until then the Blood version only reads. After that, and after every start, it checks
+for a little over a minute before it writes; the page says so.
 
 ## Change back
 
@@ -29,8 +36,18 @@ writes to Paperless; the page says so.
 /path/to/tagvico-source/scripts/switch-version.sh node
 ```
 
-That is all. Everything you did in the Blood version is there. `status` instead of `node` shows
-which version is set.
+That is all. Everything you did in the Blood version is there. If the current version does not
+answer, the Blood version runs again. `status` instead of `node` shows which version is set.
+
+To go back to a copy, run this in the same folder. It replaces everything Tagvico has stored
+since:
+
+```bash
+docker compose stop tagvico-ai
+docker compose run --rm -T --no-deps --entrypoint sh tagvico-ai \
+  -c 'find /app/data -mindepth 1 -delete && tar -x -C /app' < tagvico-backup-…/data.tar
+docker compose up -d
+```
 
 Without the script: put `COMPOSE_FILE=docker-compose.yml:docker-compose.blood.yml` in `.env` and run
 `docker compose up -d --build`. To go back, remove the line and run `docker compose up -d`. If your
@@ -39,17 +56,34 @@ Compose file is somewhere else, copy `docker-compose.blood.yml` next to it and a
 
 ## Only one version may write
 
-- **Data folder.** Each version locks `.tagvico.lock` in the data folder. The second one refuses to
-  start.
-- **Paperless.** Two installations with separate folders can still share one Paperless. The Blood
-  version therefore leaves a small tag there, `tagvico-blood-lease …`, and removes it when it stops.
-  The current version refuses to start while it sees a valid one. If the current version was there
-  first, the Blood version stops before it writes anything.
-- A Blood version that crashes leaves its tag behind. The tag runs out after 12 minutes.
+**The data folder** is locked by the operating system. The current version and the Blood version
+use the same lock file, `.tagvico.lock`, and the second one refuses to start. This covers the
+normal case, where you change between the versions with one folder. Releases up to 3.5.1 do not
+know the lock. The Blood version notices them when it starts, because they keep the database open;
+if you start such a release later on the same folder, nothing stops it.
 
-**Limit:** releases up to 3.5.1 do not know about this. They cannot be warned about, so do not
-point one at the same Paperless while the Blood version runs. `switch-version.sh` stops the old
-container first, so a normal switch is not affected.
+**Paperless** can be shared by installations with different folders. Here the rules are:
+
+- The current version does nothing about this. It never creates, renames or deletes anything in
+  Paperless for it, and it starts as it always did.
+- **The Blood version cannot see a current version with another folder.** Nobody can from the
+  outside. That is why it asks you once, and only reads until you confirm. It asks again when the
+  Paperless address changes or the folder is copied. If your answer is wrong, or you start another
+  Tagvico later, both will write.
+- Blood versions can see each other. Before it writes, each one creates an empty tag in Paperless,
+  `tagvico-blood-lease <32 characters> <time>`, waits 75 seconds, and writes only if no other such
+  tag is valid. The second one goes on reading and takes over when the first one stops.
+- It looks at its tag every 10 seconds. If it cannot, or cannot renew it, it stops writing within
+  30 seconds at the latest, and goes on when it can prove its claim again. A request that is
+  already on its way at that moment is finished.
+- It changes or deletes only tags with a number it made itself and wrote down in this data folder,
+  and never one that is on a document. Other tags stay as they are, whatever their name.
+- After a crash the tag stays, but is valid for 5 more minutes at most. The next start from the
+  same folder removes it.
+
+The Paperless user of the Blood version has to be allowed to see, create, change and delete tags.
+A copy of a whole disk or virtual machine looks like the same folder and keeps your confirmation,
+so do not start it while the original still works.
 
 ## What is different
 

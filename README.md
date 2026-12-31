@@ -405,9 +405,13 @@ From the folder with your Compose file, and with a checkout of this repository:
 /path/to/tagvico-ai/scripts/switch-version.sh node    # back to this version
 ```
 
+The script compares the copy with your data, waits until the new version
+answers, and brings the old one back if it does not. The Blood version then
+only reads until you confirm on its page that no other Tagvico works on the
+same Paperless: with a separate data folder,
+[it cannot find that out itself](blood/README.md#only-one-version-may-write).
 Bots, OCR and several AI providers are missing there; see the
-[list of what works](blood/PARITY.md). The two versions refuse to run on the
-same data or the same Paperless at the same time.
+[list of what works](blood/PARITY.md).
 
 ## Troubleshooting
 
