@@ -6,20 +6,8 @@
 // and writes and is also responsible for running the small migration that
 // adds the column on startup.
 
-import path from 'path';
-import fs from 'fs';
-import { resolveDataDirectory } from './dataDirectory';
-// better-sqlite3 11 does not bundle TypeScript declarations.
- 
-const Database = require('better-sqlite3');
-
-const dataDir = resolveDataDirectory();
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
-}
-
-const db = new Database(path.join(dataDir, 'documents.db'));
-db.pragma('journal_mode = WAL');
+// The same connection as every other record, so the same rules apply.
+const db = require('../models/document').getDatabase();
 
 // Statements are created lazily inside the functions below so the migrate()
 // call on first use is what actually creates the table. We keep the

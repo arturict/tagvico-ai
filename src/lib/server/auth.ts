@@ -63,7 +63,8 @@ export async function readJsonBody<T = Record<string, unknown>>(request: Request
 }
 
 export function apiError(error: unknown) {
-  const status = error instanceof ApiError ? error.status : 400;
+  const own = error as { isPublic?: boolean; status?: number } | null;
+  const status = error instanceof ApiError || own?.isPublic ? own?.status || 400 : 400;
   const message = error instanceof Error ? errorText(error) : 'Unexpected error';
   return Response.json({ error: message }, { status });
 }

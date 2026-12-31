@@ -1,3 +1,4 @@
+import { ConnectionChangedError } from './paperlessConnection';
 import { PublicError } from './safeError';
 
 /**
@@ -124,6 +125,8 @@ export class ProviderError extends PublicError {
 }
 
 export function providerError(error: unknown, provider = ''): ProviderError {
+  // The provider was never asked, so this is no answer about the document.
+  if (error instanceof ConnectionChangedError) throw error;
   if (error instanceof ProviderError) return error;
   const failure = classifyProviderFailure(error);
   const message = describe(error, failure);

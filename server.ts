@@ -1,7 +1,7 @@
 // Before anything can log: no credential or document text reaches the log.
 require('./services/safeError').guardConsole();
 const express = require('express');
-const { errorText: errorMessage } = require('./services/safeError');
+import { errorText as errorMessage, PublicError } from './services/safeError';
 const cron = require('node-cron');
 const path = require('path');
 const { readFileSync } = require('fs');
@@ -323,6 +323,7 @@ app.get('/health', async (_req: HttpRequest, res: HttpResponse) => {
 // Error handler
 app.use((err: Error, _req: HttpRequest, res: HttpResponse, _next: NextFunction) => {
   console.error('[ERROR] in a request:', err);
+  if (err instanceof PublicError) return void res.status(err.status || 500).json({ error: err.message });
   res.status(500).send('Something broke!');
 });
 
@@ -426,14 +427,11 @@ async function startServer() {
       console.log(`[SECURITY] Removed ${removedLegacyThumbnails} legacy public thumbnail cache file(s)`);
     }
     await initializeDataDirectory();
-    require('./services/paperlessConnection').noteConnection();
     // Idempotent schema migration for the history.diff JSON column.
     historyService.migrate();
-    const recoveredReviews = await documentModel.recoverApplyingReviewSuggestions();
-    if (recoveredReviews) console.log(`[REVIEW] Recovered ${recoveredReviews} interrupted suggestion(s)`);
-    const ocrService = require('./services/ocrService');
-    const recovered = await ocrService.recoverInterruptedJobs();
-    if (recovered) console.log(`[OCR] Recovered ${recovered} interrupted job(s)`);
+    const { reviews, ocrJobs } = documentModel.recoverInterruptedWork();
+    if (reviews) console.log(`[REVIEW] Recovered ${reviews} interrupted suggestion(s)`);
+    if (ocrJobs) console.log(`[OCR] Recovered ${ocrJobs} interrupted job(s)`);
     // Warm the dynamic model-pricing catalog (models.dev) in the background so
     // the dashboard cost estimate uses live prices. Non-blocking and offline-safe.
     try {

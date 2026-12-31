@@ -44,7 +44,6 @@ export async function reconcile(): Promise<void> {
   try {
     const setupService = require('./setupService');
     setupService.reloadRuntimeConfig();
-    require('./paperlessConnection').noteConnection();
     const nextPaperless = currentPaperlessSignature();
     if (nextPaperless !== paperlessSignature) {
       paperlessSignature = nextPaperless;

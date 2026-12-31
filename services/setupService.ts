@@ -12,7 +12,6 @@ import {
   toolsNeedResponsesApi
 } from './openaiModelParameters';
 import { gatewayHeaders } from './gatewayHeaders';
-import { noteConnection } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 const runtimeConfig = require('../config/config');
 const { getDefaultModel, getEffectiveModel, normalizeProvider, OPENCODE_BASE_URL } = require('./providerCatalogService');
@@ -478,8 +477,6 @@ class SetupService {
   private async persistConfig(config: SetupConfig): Promise<void> {
     const dataDir = path.dirname(this.envPath);
     await fs.mkdir(dataDir, { recursive: true });
-    // Before and after, so that the old connection is known too.
-    noteConnection();
     const temporaryPath = path.join(dataDir, `.env.${process.pid}.${Date.now()}.tmp`);
     try {
       await fs.writeFile(temporaryPath, this.serializeEnvironment(config), {
@@ -491,7 +488,6 @@ class SetupService {
       await fs.rm(temporaryPath, { force: true }).catch(() => {});
     }
     this.reloadRuntimeConfig();
-    noteConnection();
     const setupMarker = config?.TAGVICO_AI_INITIAL_SETUP || config?.ARCHIVISTA_AI_INITIAL_SETUP;
     this.configured = Boolean(config.PAPERLESS_API_URL && setupMarker === 'yes');
   }

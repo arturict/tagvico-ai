@@ -9,6 +9,9 @@ import util from 'node:util';
 
 /** An error whose message Tagvico wrote itself, for a person to read. */
 export class PublicError extends Error {
+  /** Next.js bundles this class more than once, so `instanceof` does not see every one of them. */
+  readonly isPublic = true;
+
   constructor(message: string, readonly status?: number) {
     super(message);
     this.name = 'PublicError';

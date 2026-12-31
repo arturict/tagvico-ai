@@ -431,8 +431,70 @@ function initializeSchema() {
       start_time DATETIME DEFAULT CURRENT_TIMESTAMP,
       status TEXT
     );
+    CREATE TABLE IF NOT EXISTS tag_exceptions (
+      id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, suggested_name TEXT NOT NULL,
+      normalized_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP, resolved_at DATETIME,
+      resolution_group TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_exceptions_pending
+      ON tag_exceptions(document_id, normalized_name) WHERE status = 'pending';
+    CREATE TABLE IF NOT EXISTS tag_ai_assignments (
+      document_id INTEGER NOT NULL, normalized_name TEXT NOT NULL, tag_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(document_id, normalized_name)
+    );
+    -- The one Paperless all records about documents belong to (see
+    -- services/paperlessConnection.ts). An older version ignores this table.
+    CREATE TABLE IF NOT EXISTS paperless_identity (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      address TEXT NOT NULL,
+      generation INTEGER NOT NULL DEFAULT 1,
+      confirmed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
   `);
   runMigrations();
+}
+
+/**
+ * Every table with records about documents, tags or people of one Paperless.
+ * They start empty for another one. A new table of this kind belongs here.
+ */
+const PAPERLESS_TABLES = [
+  'processed_documents', 'processing_status', 'openai_metrics', 'history_documents', 'original_documents',
+  'review_suggestions', 'failed_documents', 'ignored_documents', 'rescan_requests', 'ocr_queue',
+  'action_events', 'action_steps', 'action_cases', 'agent_approvals', 'companion_messages', 'companion_sessions',
+  'tag_unification_audit', 'tag_unification_suggestions', 'tag_unification_runs', 'tag_exceptions', 'tag_ai_assignments'
+];
+// Opening the chat page makes a session, which says nothing about a document yet.
+const UNGUARDED_TABLES = ['companion_sessions'];
+
+let guardPaused = false;
+
+/** For local housekeeping that is right for every Paperless. `work` must not be async. */
+function withoutPaperlessGuard<T>(work: () => T): T {
+  guardPaused = true;
+  try { return work(); } finally { guardPaused = false; }
+}
+
+/**
+ * Lets the database refuse a record that belongs to another Paperless than the
+ * stored one, whoever writes it. The triggers are temporary: they exist only in
+ * this connection and never in the file.
+ */
+function guardPaperlessTables() {
+  db.function('tagvico_may_store', { varargs: false }, (address: unknown, generation: unknown) => {
+    if (!guardPaused) require('../services/paperlessConnection').assertMayStore(address, generation);
+    return null;
+  });
+  for (const table of PAPERLESS_TABLES.filter((name) => !UNGUARDED_TABLES.includes(name))) {
+    for (const change of ['INSERT', 'UPDATE', 'DELETE']) {
+      db.exec(`CREATE TEMP TRIGGER guard_${table}_${change.toLowerCase()} BEFORE ${change} ON main.${table} BEGIN
+        SELECT tagvico_may_store(
+          (SELECT address FROM paperless_identity WHERE id = 1), (SELECT generation FROM paperless_identity WHERE id = 1));
+      END`);
+    }
+  }
 }
 
 function initializeSchemaWithProcessLock() {
@@ -459,6 +521,7 @@ function initializeSchemaWithProcessLock() {
 
 initializeSchemaWithProcessLock();
 db.pragma('busy_timeout = 5000');
+guardPaperlessTables();
 
 
 // Prepare statements for better performance
@@ -495,18 +558,27 @@ const getPaginatedHistoryDocuments = db.prepare(`
   LIMIT ? OFFSET ?
 `);
 
-// An `applying` claim belongs to the previous process. If it exited before
-// finalizing the row, return the suggestion to the visible review queue so it
-// can be retried explicitly instead of blocking the document forever.
-function recoverApplyingReviewSuggestions() {
-  return db.prepare(`
+// A claim or reservation belongs to the previous process. If that ended before
+// it was done, an approval goes back to the visible queue, and a document whose
+// analysis was cut off is free for the next scan.
+function recoverInterruptedReviews(): number {
+  return withoutPaperlessGuard(() => db.prepare(`
     UPDATE review_suggestions
-    SET status = 'pending',
-        last_error = COALESCE(last_error, 'Apply interrupted; returned to review queue'),
+    SET last_error = COALESCE(last_error, CASE status
+          WHEN 'applying' THEN 'Apply interrupted; returned to review queue'
+          ELSE 'staging interrupted before a suggestion was saved' END),
+        status = CASE status WHEN 'applying' THEN 'pending' ELSE 'failed' END,
         updated_at = CURRENT_TIMESTAMP
-    WHERE status = 'applying'
-  `).run().changes;
+    WHERE status IN ('applying', 'staging')
+  `).run().changes);
 }
+function recoverInterruptedOcrJobs(): number {
+  return withoutPaperlessGuard(() => db.prepare(`
+    UPDATE ocr_queue SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+    WHERE status IN ('processing', 'analyzing')
+  `).run().changes);
+}
+
 // Add with your other prepared statements
 const upsertProcessingStatus = db.prepare(`
   INSERT INTO processing_status (document_id, title, status)
@@ -530,8 +602,15 @@ const getActiveProcessing = db.prepare(`
 
 
 const documentModel = {
+  PAPERLESS_TABLES,
+  withoutPaperlessGuard,
+
   getDatabase() {
     return db;
+  },
+
+  getDatabasePath() {
+    return databasePath;
   },
 
   getSchemaVersion() {
@@ -652,8 +731,9 @@ const documentModel = {
     `).get(documentId));
   },
 
-  async recoverApplyingReviewSuggestions() {
-    return recoverApplyingReviewSuggestions();
+  /** Frees reviews and OCR jobs that a stopped process, or a changed Paperless address, left half done. */
+  recoverInterruptedWork() {
+    return { reviews: recoverInterruptedReviews(), ocrJobs: recoverInterruptedOcrJobs() };
   },
 
   async stageReviewSuggestion(id: number, {
@@ -803,9 +883,8 @@ const documentModel = {
     }
   },
 
-  /** Keeps the first snapshot of a document, unless `replace` says the old one is from another Paperless. */
-  async saveOriginalSnapshot(documentId: number, snapshot: OriginalSnapshot = {}, { replace = false } = {}) {
-    if (replace) db.prepare('DELETE FROM original_documents WHERE document_id = ?').run(documentId);
+  /** Keeps the first snapshot of a document. */
+  async saveOriginalSnapshot(documentId: number, snapshot: OriginalSnapshot = {}) {
     const tags = JSON.stringify(snapshot.tags || []);
     const customFields = JSON.stringify(snapshot.custom_fields || []);
     const snapshotJson = JSON.stringify(snapshot);
@@ -1004,14 +1083,6 @@ const documentModel = {
     return result.changes > 0;
   },
 
-  async recoverInterruptedOcrJobs() {
-    const result = db.prepare(`
-      UPDATE ocr_queue SET status = 'pending', updated_at = CURRENT_TIMESTAMP
-      WHERE status IN ('processing', 'analyzing')
-    `).run();
-    return result.changes;
-  },
-
   async removeFromOcrQueue(documentId: number) {
     return db.prepare('DELETE FROM ocr_queue WHERE document_id = ? AND status != ?').run(documentId, 'processing').changes > 0;
   },
@@ -1182,7 +1253,8 @@ const documentModel = {
     return {
       failed: Number(db.prepare('SELECT COUNT(*) AS count FROM failed_documents').get().count || 0),
       ignored: Number(db.prepare('SELECT COUNT(*) AS count FROM ignored_documents').get().count || 0),
-      ocr: Number(db.prepare("SELECT COUNT(*) AS count FROM ocr_queue WHERE status NOT IN ('done')").get().count || 0)
+      ocr: Number(db.prepare("SELECT COUNT(*) AS count FROM ocr_queue WHERE status NOT IN ('done')").get().count || 0),
+      waiting: Number(db.prepare("SELECT COUNT(*) AS count FROM review_suggestions WHERE status = 'pending'").get().count || 0)
     };
   },
 
@@ -1199,16 +1271,6 @@ const documentModel = {
         SELECT document_id FROM review_suggestions
       )
     `).all().map((row: { document_id: number | string }) => Number(row.document_id));
-  },
-
-  /** When each local record of a document was made. */
-  async getLocalRecordTimes(documentId: number): Promise<string[]> {
-    const tables = {
-      processed_documents: 'processed_at', history_documents: 'created_at', original_documents: 'created_at', ocr_queue: 'added_at',
-      failed_documents: 'failed_at', ignored_documents: 'created_at', rescan_requests: 'requested_at', review_suggestions: 'created_at'
-    };
-    return Object.entries(tables).flatMap(([table, column]) =>
-      db.prepare(`SELECT DISTINCT ${column} FROM ${table} WHERE document_id = ?`).pluck().all(documentId));
   },
 
   async purgeLocalDocument(documentId: number) {

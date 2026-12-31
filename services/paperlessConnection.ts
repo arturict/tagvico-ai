@@ -1,29 +1,30 @@
 // services/paperlessConnection.ts
 //
-// Document ids only mean something inside one Paperless. This file makes sure
-// that what was read from, or worked out for, one Paperless never reaches
-// another one after the connection was changed in Settings:
+// Document ids only mean something inside one Paperless. So one data folder
+// belongs to exactly one Paperless: its address is stored in the same SQLite
+// database as the records about its documents, with a number that grows every
+// time a person confirms another address.
 //
+// - While the configured address is another one than the stored one, nothing is
+//   read from or written to Paperless, no text goes to an AI provider and no
+//   record about a document changes. A person has to say first whether it is the
+//   same Paperless (see connectionQuestion.ts).
 // - bindPaperless() ties a piece of work (a request, a scan, a queued webhook)
 //   to the Paperless it started with. The HTTP client asks assertMaySend()
-//   before every request, so no caller has to remember the check.
-// - assertMadeHere() does the same for what is stored: suggestions, snapshots,
-//   approvals. It compares when they were made with when the connection changed.
+//   before every request and the database asks assertMayStore() before every
+//   record, so no caller has to remember the check.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { resolveDataDirectory } from './dataDirectory';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
-import { PublicError } from './safeError';
+import { errorText, PublicError } from './safeError';
 import { getWriteMode } from './writeMode';
 
 const config = require('../config/config');
 
 export class ConnectionChangedError extends PublicError {
-  constructor(message = 'Tagvico was connected to another Paperless in the meantime. Nothing was sent.') {
-    super(message, 409);
+  constructor(message = 'Tagvico was connected to another Paperless in the meantime. Nothing was sent.', status = 409) {
+    super(message, status);
     this.name = 'ConnectionChangedError';
   }
 }
@@ -36,12 +37,16 @@ export class WriteModeChangedError extends PublicError {
   }
 }
 
-interface Binding {
-  archive: string;
+/** One Paperless address, as confirmed the n-th time. */
+interface Identity { archive: string; generation: number }
+
+interface Binding extends Identity {
   /** True when no person asked for this change, so it needs the automatic write mode. */
   automatic?: boolean;
   /** Paperless token of a household member, instead of the saved one. */
   token?: string;
+  /** Set while text is collected for an AI provider: the documents it may read (see modelGate.ts). */
+  readable?: Set<number>;
 }
 
 // Next.js may load this module once per route, so the storage lives on the process.
@@ -60,36 +65,106 @@ export function archiveOf(url: unknown): string {
   }
 }
 
+/** The configured API address, whether or not it was entered with "/api", and its token. */
 export function currentConnection(): { url: string; token: string } {
+  const archive = currentArchive();
   return {
-    url: runtimeEnvironmentValue('PAPERLESS_API_URL', config.paperless.apiUrl),
+    url: archive && `${archive}/api`,
     token: runtimeEnvironmentValue('PAPERLESS_API_TOKEN', config.paperless.apiToken)
   };
 }
 
 export function currentArchive(): string {
-  return archiveOf(currentConnection().url);
+  return archiveOf(runtimeEnvironmentValue('PAPERLESS_API_URL', config.paperless.apiUrl));
+}
+
+export type ConnectionState =
+  | { status: 'none'; configured: '' }
+  | { status: 'ok' | 'changed'; configured: string; stored: string; generation: number }
+  | { status: 'unreadable'; configured: string };
+
+const openQuestion = (stored: string, configured: string) => new ConnectionChangedError(
+  `Tagvico is set to ${configured} now, but its records belong to ${stored}. Open Tagvico and choose whether this is the same Paperless. Until then nothing is processed or written.`
+);
+const unreadable = () => new ConnectionChangedError(
+  'Tagvico cannot read which Paperless its records belong to, so nothing is processed or written. Restore documents.db from a backup and restart Tagvico.', 503
+);
+
+function validIdentity(address: unknown, generation: unknown): boolean {
+  return typeof address === 'string' && address !== '' && Number.isSafeInteger(generation) && Number(generation) > 0;
+}
+
+/**
+ * Which Paperless the records belong to, compared with the configured one. On
+ * the first start with this version the configured address is taken over.
+ */
+export function connectionState(): ConnectionState {
+  const configured = currentArchive();
+  if (!configured) return { status: 'none', configured: '' };
+  try {
+    // Loaded late, because the database asks this module before it stores something.
+    const documents = require('../models/document');
+    const db = (documents.default || documents).getDatabase();
+    const read = () => db.prepare('SELECT address, generation FROM paperless_identity WHERE id = 1').get();
+    let row = read();
+    if (!row) {
+      db.prepare('INSERT OR IGNORE INTO paperless_identity (id, address) VALUES (1, ?)').run(configured);
+      row = read();
+    }
+    if (!validIdentity(row?.address, row?.generation)) return { status: 'unreadable', configured };
+    return { status: row.address === configured ? 'ok' : 'changed', configured, stored: row.address, generation: row.generation };
+  } catch (error) {
+    console.error('[ERROR] Reading which Paperless the records belong to:', errorText(error));
+    return { status: 'unreadable', configured };
+  }
+}
+
+/** Throws unless the records belong to the configured Paperless, and the running work too. */
+export function assertStillConnected(): void {
+  const state = connectionState();
+  if (state.status === 'unreadable') throw unreadable();
+  if (state.status === 'changed') throw openQuestion(state.stored, state.configured);
+  const binding = bindings.getStore();
+  if (!binding) return;
+  if (binding.archive !== state.configured || (state.status === 'ok' && binding.generation !== state.generation)) throw new ConnectionChangedError();
+}
+
+/**
+ * The same question for the database, which asks it before every change of a
+ * record about a document and passes what paperless_identity says right now.
+ */
+export function assertMayStore(address: unknown, generation: unknown): void {
+  if (address === null && generation === null) return;
+  if (!validIdentity(address, generation)) throw unreadable();
+  const configured = currentArchive();
+  if (configured && configured !== address) throw openQuestion(String(address), configured);
+  const binding = bindings.getStore();
+  if (binding && configured && (binding.archive !== address || binding.generation !== generation)) throw new ConnectionChangedError();
 }
 
 /** A short id of the connected Paperless, for a page that shows a document now and saves it later. */
 export function connectionId(): string {
-  return createHash('sha256').update(boundArchive()).digest('hex').slice(0, 16);
+  const { archive, generation } = boundIdentity();
+  return createHash('sha256').update(`${archive} ${generation}`).digest('hex').slice(0, 16);
 }
 
 /** For a request that says which Paperless its document came from. Older callers do not say it. */
 export function assertSameConnection(id: unknown): void {
-  if (id !== undefined && id !== null && id !== connectionId()) throw new ConnectionChangedError('Tagvico was connected to another Paperless since this was loaded. Load it again. Nothing was saved.');
+  if (id !== undefined && id !== null && id !== connectionId()) throw new ConnectionChangedError('Tagvico was connected to another Paperless since this was loaded. Load it again. Nothing was sent or saved.');
+}
+
+/** The Paperless the running work belongs to, to go on with it later. */
+export function boundIdentity(): Identity {
+  const binding = bindings.getStore();
+  if (binding) return { archive: binding.archive, generation: binding.generation };
+  const state = connectionState();
+  return { archive: state.configured, generation: 'generation' in state ? state.generation : 0 };
 }
 
 /** Everything `work` sends to Paperless goes to this Paperless or fails. */
 export function bindPaperless<T>(binding: Partial<Binding>, work: () => T): T {
   // Work inside other work stays with the Paperless the outer one started with.
-  return bindings.run({ archive: currentArchive(), ...bindings.getStore(), ...binding }, work);
-}
-
-/** The Paperless the running work belongs to. */
-export function boundArchive(): string {
-  return bindings.getStore()?.archive ?? currentArchive();
+  return bindings.run({ ...boundIdentity(), ...bindings.getStore(), ...binding }, work);
 }
 
 /** The household member's token this work runs with, or null. */
@@ -97,70 +172,15 @@ export function boundToken(): string | null {
   return bindings.getStore()?.token || null;
 }
 
+/** The documents the running work may show to an AI provider, or null when it collects no text for one. */
+export function readableDocuments(): Set<number> | null {
+  return bindings.getStore()?.readable || null;
+}
+
 /** Called by every Paperless client before a request and after its answer. */
 export function assertMaySend(baseURL: unknown, method: unknown): void {
-  const binding = bindings.getStore();
-  if (!binding) return;
-  if (archiveOf(baseURL) !== binding.archive || currentArchive() !== binding.archive) throw new ConnectionChangedError();
+  assertStillConnected();
+  if (archiveOf(baseURL) !== currentArchive()) throw new ConnectionChangedError();
   const reads = ['get', 'head'].includes(String(method || 'get').toLowerCase());
-  if (binding.automatic && !reads && getWriteMode() !== 'automatic') throw new WriteModeChangedError();
-}
-
-/** For local records: what the running work stores must belong to the Paperless in use. */
-export function assertStillConnected(): void {
-  assertMaySend(boundArchive(), 'get');
-}
-
-// ---------------------------------------------------------------------------
-// Stored records
-// ---------------------------------------------------------------------------
-
-interface Connection { archive: string; since: number }
-
-const historyPath = () => path.join(resolveDataDirectory(), '.paperless-connections');
-
-function connections(): Connection[] {
-  try {
-    const entries = JSON.parse(fs.readFileSync(historyPath(), 'utf8'));
-    return Array.isArray(entries) ? entries : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Notes when Tagvico was connected to which Paperless. The first entry starts
- * at 0, so records from before this file existed stay usable.
- */
-export function noteConnection(): Connection[] {
-  const known = connections();
-  const archive = currentArchive();
-  if (!archive || known.at(-1)?.archive === archive) return known;
-  const next = [...known, { archive, since: known.length ? Date.now() : 0 }];
-  const file = historyPath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}`;
-  fs.writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 });
-  fs.renameSync(temporary, file);
-  return next;
-}
-
-/** SQLite writes UTC without a zone, which Date would read as local time. */
-function timeOf(createdAt: unknown): number {
-  const text = String(createdAt || '');
-  return Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(text) ? `${text.replace(' ', 'T')}Z` : text);
-}
-
-/** True when this record was made while Tagvico was connected to the current Paperless. */
-export function madeHere(createdAt: unknown): boolean {
-  const known = noteConnection();
-  if (known.length < 2) return true;
-  const time = timeOf(createdAt);
-  const connection = known.filter(({ since }) => since === 0 || since <= time).at(-1);
-  return Number.isFinite(time) && connection?.archive === currentArchive();
-}
-
-/** `advice` says what to do instead, for example "Reject it and scan the document again." */
-export function assertMadeHere(createdAt: unknown, record: string, advice: string): void {
-  if (!madeHere(createdAt)) throw new ConnectionChangedError(`${record} belongs to another Paperless address than the one Tagvico uses now. ${advice}`);
+  if (bindings.getStore()?.automatic && !reads && getWriteMode() !== 'automatic') throw new WriteModeChangedError();
 }
