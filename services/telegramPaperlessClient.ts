@@ -1,8 +1,6 @@
-import axios from 'axios';
-import { PAPERLESS_ACCEPT } from './paperlessApi';
-import { assertMaySend } from './paperlessConnection';
-
-type AxiosClient = ReturnType<typeof axios.create>;
+import { archiveOf } from './paperlessConnection';
+import { createPaperlessClient } from './paperlessHttp';
+import { addDocumentNote } from './paperlessWrite';
 
 export interface TelegramPaperlessDocument {
   id: number;
@@ -35,9 +33,9 @@ export interface ConsumptionResult {
 const TELEGRAM_DOCUMENT_MAX_BYTES = 50 * 1024 * 1024;
 
 function normalizeApiUrl(value: string): string {
-  const trimmed = String(value || '').trim().replace(/\/+$/, '');
-  if (!trimmed) throw new Error('Paperless URL is not configured');
-  return /\/api$/i.test(trimmed) ? trimmed : `${trimmed}/api`;
+  const archive = archiveOf(value);
+  if (!archive) throw new Error('Paperless URL is not configured');
+  return `${archive}/api`;
 }
 
 function filenameFromHeader(header: unknown): string | null {
@@ -73,7 +71,7 @@ function relatedDocumentId(task: PaperlessTask): number | null {
 export class TelegramPaperlessClient {
   readonly apiUrl: string;
   readonly webUrl: string;
-  private readonly client: AxiosClient;
+  private readonly client: ReturnType<typeof createPaperlessClient>;
   readonly #token: string;
 
   /** Private, so that printing a client never shows it. */
@@ -83,16 +81,8 @@ export class TelegramPaperlessClient {
     if (!String(apiToken || '').trim()) throw new Error('Paperless token is not configured');
     this.apiUrl = normalizeApiUrl(apiUrl);
     this.webUrl = this.apiUrl.replace(/\/api$/i, '');
-    this.client = axios.create({
-      baseURL: this.apiUrl,
-      headers: { Authorization: `Token ${apiToken}`, Accept: PAPERLESS_ACCEPT },
-      timeout: 60_000
-    });
+    this.client = createPaperlessClient(this.apiUrl, apiToken, 60_000);
     this.#token = apiToken;
-    this.client.interceptors.request.use((request) => {
-      assertMaySend(this.apiUrl, request.method);
-      return request;
-    });
   }
 
   documentUrl(documentId: number): string {
@@ -183,7 +173,7 @@ export class TelegramPaperlessClient {
 
   async addNote(documentId: number, note: string): Promise<void> {
     if (!note.trim()) return;
-    await this.client.post(`/documents/${documentId}/notes/`, { note: note.trim().slice(0, 1000) });
+    await addDocumentNote(this.client, documentId, note.trim().slice(0, 1000));
   }
 }
 

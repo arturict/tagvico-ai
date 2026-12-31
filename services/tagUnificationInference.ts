@@ -13,6 +13,7 @@ import codexService from './codexService';
 import chatgptPlanService from './chatgptPlanService';
 import copilotService from './copilotService';
 import companionModelService from './companionModelService';
+import { assertMaySendToModel } from './modelGate';
 import { ProviderError, providerError } from './providerFailure';
 
 type Environment = Record<string, string | undefined>;
@@ -177,6 +178,7 @@ async function askModel(
   env: Environment,
   prompt: string
 ): Promise<TagUnificationModelOutput> {
+  assertMaySendToModel();
   if (definition.runtimeAdapter === 'chatgpt-plan') {
     const text = await chatgptPlanService.generateText(prompt, undefined, {
       model: input.modelId,

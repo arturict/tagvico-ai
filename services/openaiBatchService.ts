@@ -3,6 +3,7 @@ const fsp = require('fs').promises;
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { assertMaySendToModel } = require('./modelGate');
 
 const TERMINAL = new Set(['completed', 'failed', 'expired', 'cancelled']);
 type BatchClient = { files: { create(input: unknown): Promise<{ id: string }>; content(id: string): Promise<{ text(): Promise<string> }> }; batches: { create(input: unknown): Promise<{ id: string; status: string; output_file_id?: string }>; retrieve(id: string): Promise<{ id: string; status: string; output_file_id?: string }> } };
@@ -39,6 +40,7 @@ class OpenAIBatchService {
         body
       })).join('\n');
       await fsp.writeFile(tempPath, `${jsonl}\n`, { mode: 0o600 });
+      assertMaySendToModel();
       const input = await client.files.create({ file: fs.createReadStream(tempPath), purpose: 'batch' });
       let batch = await client.batches.create({
         input_file_id: input.id,

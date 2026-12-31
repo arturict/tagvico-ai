@@ -9,7 +9,8 @@ import {
   tagUnificationDecisionSchema,
   tagUnificationExecuteSchema
 } from '../contracts/tagUnification';
-import { assertMadeHere, assertStillConnected, bindPaperless } from './paperlessConnection';
+import { forModel } from './modelGate';
+import { assertStillConnected, bindPaperless } from './paperlessConnection';
 import paperlessService from './paperlessService';
 import tagUnificationInference from './tagUnificationInference';
 import tagUnificationStore from './tagUnificationStore';
@@ -22,8 +23,7 @@ interface PaperlessDependency {
   getTags(options?: { throwOnError?: boolean }): Promise<PaperlessTag[]>;
   getTag(id: number): Promise<PaperlessTag | null>;
   getDocumentsByTag(id: number): Promise<PaperlessDocument[]>;
-  getDocument(id: number): Promise<PaperlessDocument>;
-  patchDocument(id: number, patch: { tags: number[] }, options: { current: PaperlessDocument }): Promise<{ ok: boolean; error?: string; after?: { tags?: number[] } }>;
+  changeDocument(id: number, change: (current: PaperlessDocument) => { tags?: number[] }, options: { evenIfExcluded: boolean }): Promise<{ before: PaperlessDocument; after: PaperlessDocument }>;
   deleteUnusedTag(id: number): Promise<PaperlessTag>;
 }
 
@@ -153,7 +153,7 @@ export function createTagUnificationService(dependencies: {
   const inference = dependencies.inference || tagUnificationInference;
   const store = dependencies.store || tagUnificationStore;
 
-  const analyze = (input: unknown) => bindPaperless({}, () => runAnalysis(input));
+  const analyze = (input: unknown) => forModel(() => runAnalysis(input));
 
   async function runAnalysis(input: unknown) {
     const parsed = tagUnificationAnalyzeSchema.parse(input);
@@ -235,40 +235,44 @@ export function createTagUnificationService(dependencies: {
     let moved = 0;
     let skipped = 0;
     for (const listedDocument of documents) {
-      const document = await paperless.getDocument(listedDocument.id);
-      const currentTags = Array.isArray(document.tags) ? document.tags.map(Number) : [];
-      if (!currentTags.includes(source.id)) {
+      const documentId = listedDocument.id;
+      let change: { before: PaperlessDocument; after: PaperlessDocument };
+      try {
+        // Every document has to move, or the old tag could never be deleted. So
+        // this approved step includes documents with an ignore tag.
+        change = await paperless.changeDocument(documentId, ({ tags: current }) => {
+          const tags = (current || []).map(Number);
+          return tags.includes(source.id) ? { tags: [...new Set(tags.filter((tagId) => tagId !== source.id).concat(target.id))] } : {};
+        }, { evenIfExcluded: true });
+      } catch (error) {
+        const reason = errorMessage(error);
+        store.audit({
+          suggestionId: suggestion.id,
+          actor,
+          phase: 'move',
+          action: 'replace_document_tag',
+          documentId,
+          outcome: 'failed',
+          payload: { fromTagId: source.id, toTagId: target.id },
+          error: reason
+        });
+        throw new Error(`Document ${documentId} could not be updated: ${reason}`, { cause: error });
+      }
+      if (!(change.before.tags || []).map(Number).includes(source.id)) {
         skipped += 1;
         store.audit({
           suggestionId: suggestion.id,
           actor,
           phase: 'move',
           action: 'replace_document_tag',
-          documentId: document.id,
+          documentId,
           outcome: 'skipped',
           payload: { reason: 'source-already-absent' }
         });
         continue;
       }
-      const nextTags = [...new Set(
-        currentTags.filter((tagId) => tagId !== source.id).concat(target.id)
-      )];
-      const result = await paperless.patchDocument(document.id, { tags: nextTags }, { current: document });
-      if (!result.ok) {
-        store.audit({
-          suggestionId: suggestion.id,
-          actor,
-          phase: 'move',
-          action: 'replace_document_tag',
-          documentId: document.id,
-          outcome: 'failed',
-          payload: { fromTagId: source.id, toTagId: target.id },
-          error: result.error || 'Paperless rejected the tag update.'
-        });
-        throw new Error(`Document ${document.id} could not be updated: ${result.error || 'Paperless rejected the update.'}`);
-      }
       // Paperless answers a change with the document as it is now.
-      const verifiedTags = (result.after?.tags || []).map(Number);
+      const verifiedTags = (change.after.tags || []).map(Number);
       if (verifiedTags.includes(source.id) || !verifiedTags.includes(target.id)) {
         const verificationError = 'Paperless did not persist the exact source-to-target tag replacement.';
         store.audit({
@@ -276,12 +280,12 @@ export function createTagUnificationService(dependencies: {
           actor,
           phase: 'move',
           action: 'verify_document_tag',
-          documentId: document.id,
+          documentId,
           outcome: 'failed',
           payload: { fromTagId: source.id, toTagId: target.id },
           error: verificationError
         });
-        throw new Error(`Document ${document.id}: ${verificationError}`);
+        throw new Error(`Document ${documentId}: ${verificationError}`);
       }
       moved += 1;
       store.audit({
@@ -289,7 +293,7 @@ export function createTagUnificationService(dependencies: {
         actor,
         phase: 'move',
         action: 'replace_document_tag',
-        documentId: document.id,
+        documentId,
         outcome: 'success',
         payload: { fromTagId: source.id, toTagId: target.id }
       });
@@ -345,8 +349,7 @@ export function createTagUnificationService(dependencies: {
 
   async function runPhase(id: string, input: unknown, actor: string) {
     const { phase } = tagUnificationExecuteSchema.parse(input);
-    const stored = store.get(id);
-    if (stored) assertMadeHere(stored.createdAt, 'This suggestion', 'Analyze the tags again.');
+    assertStillConnected();
     if (activePhases.has(id)) throw new Error('This unification phase is already running.');
     // Only this process runs phases. One the database still calls running was
     // cut off by a restart, and both phases are safe to run again.

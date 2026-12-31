@@ -2,6 +2,7 @@
 // AI_PROVIDER. The TypeSafe provider uses it for the two things a decision model
 // cannot do: write a title and name a sender that is not in the archive yet.
 import { gatewayHeaders } from './gatewayHeaders';
+import { assertMaySendToModel } from './modelGate';
 import { acceptsNoReasoning, isGpt6Model, isOpenAIReasoningModel } from './openaiModelParameters';
 import providerRegistry from './providerRegistry';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
@@ -33,6 +34,7 @@ export async function generateWith(providerId: string, prompt: string, options: 
   if (!definition || !TEXT_ADAPTERS.has(definition.runtimeAdapter)) {
     throw new PublicError(`"${providerId}" is not a text-generating provider. Use one of: ${textProviderIds().join(', ')}`);
   }
+  assertMaySendToModel();
   const environment: Record<string, string> = {};
   for (const key of [definition.modelEnvironmentKey, ...(definition.legacyModelEnvironmentKeys || [])]) environment[key] = runtimeEnvironmentValue(key);
   for (const field of definition.fields) {

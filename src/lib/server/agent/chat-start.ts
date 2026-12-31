@@ -1,5 +1,6 @@
 import 'server-only';
 import * as actionSync from '../../../../services/actionSyncService';
+import { forModel } from '../../../../services/modelGate';
 import { actionCenter } from '../workspace';
 import { zurichToday } from '@/components/inbox/dates';
 import {
@@ -31,7 +32,8 @@ async function recentDocuments(householdId: string, memberId: string) {
   });
   try {
     const found = await Promise.race([
-      actionSync.listRecentPaperlessDocuments(householdId, memberId, 3),
+      // A starter prompt names the document, so it follows the ignore tags too.
+      forModel(() => actionSync.listRecentPaperlessDocuments(householdId, memberId, 3)),
       timeout
     ]);
     return {
@@ -43,6 +45,8 @@ async function recentDocuments(householdId: string, memberId: string) {
       })
     };
   } catch (error) {
+    // The question above every page says what to do. Paperless itself is fine.
+    if ((error as Error)?.name === 'ConnectionChangedError') return { state: 'ok' as const, documents: undefined };
     return {
       state: classifyCompanionToolError(error) === COMPANION_TOOL_ERRORS.access ? 'access' as const : 'unreachable' as const,
       documents: undefined

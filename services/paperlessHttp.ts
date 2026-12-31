@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { describeRefusedHost } from './connectionHint';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
-import { assertMaySend, boundToken } from './paperlessConnection';
+import { assertMaySend, boundToken, readableDocuments } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 
 type AxiosClient = ReturnType<typeof axios.create>;
@@ -25,7 +25,7 @@ const TEMPORARY_STATUS = new Set([429, 502, 503, 504]);
  * may already have happened when its answer got lost, and sending it again
  * could undo what somebody did in between. So only creating something that
  * Paperless certainly refused to handle is repeated here; whoever changes a
- * document reads it again first (see PaperlessService.writeDocument).
+ * document reads it again first (see paperlessWrite.ts).
  */
 function mayRepeat(error: RequestFailure): boolean {
   const method = String(error.config?.method || 'get').toLowerCase();
@@ -71,7 +71,55 @@ function hideCredentials(error: unknown): void {
   }
 }
 
-export function createPaperlessClient(baseURL: string, token: string, timeout: number, options: { maxContentLength?: number } = {}): AxiosClient {
+/** The document an address is about, `null` for a list of documents, undefined for anything else. */
+function documentPath(url: unknown): { id: number | null; part: string } | undefined {
+  const [, id, part] = /^\/?documents\/(?:(\d+)\/)?([\w-]*)/.exec(String(url || '')) || [undefined, undefined, undefined];
+  return part === undefined ? undefined : { id: id ? Number(id) : null, part };
+}
+
+/**
+ * Documents are changed by paperlessWrite.ts only, which reads them again first.
+ * Uploading a new one is no change of a document.
+ */
+function assertKnownWrite(request: { method?: string; url?: string; checkedDocument?: number }): void {
+  const target = documentPath(request.url);
+  if (!target || ['get', 'head'].includes(String(request.method || 'get').toLowerCase()) || target.part === 'post_document') return;
+  if (target.id === null || request.checkedDocument !== target.id) throw new Error('A document may only be changed through changeDocument().');
+}
+
+/** While text for an AI provider is collected, a document has to show its tags before anything else of it is read. */
+function askForTags(request: { method?: string; url?: string; params?: { fields?: string } }): void {
+  const readable = readableDocuments();
+  const target = documentPath(request.url);
+  if (!readable || !target || String(request.method || 'get').toLowerCase() !== 'get') return;
+  if (target.id !== null && target.part) {
+    if (!readable.has(target.id)) throw new Error('Read the document itself before a part of it goes to an AI provider.');
+    return;
+  }
+  const fields = request.params?.fields;
+  if (fields && !fields.split(',').includes('tags')) request.params = { ...request.params, fields: `${fields},tags` };
+}
+
+/** Takes documents with an ignore tag out of what is read for an AI provider. */
+async function withoutExcluded(url: unknown, data: { results?: unknown; tags?: unknown } | null): Promise<void> {
+  const readable = readableDocuments();
+  const target = documentPath(url);
+  if (!readable || !target || target.part || !data) return;
+  const { assertMayProcess, mayProcess } = require('./filingRules') as typeof import('./filingRules');
+  if (target.id !== null) {
+    await assertMayProcess(data);
+    readable.add(target.id);
+  } else if (Array.isArray(data.results)) {
+    const allowed = await mayProcess(data.results);
+    data.results = data.results.filter((_, index) => allowed[index]);
+  }
+}
+
+export function createPaperlessClient(baseURL: string, token: string, timeout: number, { unsaved = false, ...options }: {
+  maxContentLength?: number;
+  /** For setup, which tries a connection before it is saved. */
+  unsaved?: boolean;
+} = {}): AxiosClient {
   const client = axios.create({
     baseURL,
     timeout,
@@ -79,14 +127,20 @@ export function createPaperlessClient(baseURL: string, token: string, timeout: n
     headers: { Authorization: `Token ${token}`, Accept: PAPERLESS_ACCEPT }
   });
   client.interceptors.request.use((request) => {
+    if (unsaved) return request;
     assertMaySend(baseURL, request.method);
+    assertKnownWrite(request);
+    askForTags(request);
     const memberToken = boundToken();
     if (memberToken) request.headers.set('Authorization', `Token ${memberToken}`);
     return request;
   });
-  client.interceptors.response.use((response) => {
-    // What was read from the old Paperless must not be used or cached for the new one.
-    if (response.config.method === 'get') assertMaySend(baseURL, 'get');
+  client.interceptors.response.use(async (response) => {
+    if (!unsaved && response.config.method === 'get') {
+      // What was read from the old Paperless must not be used or cached for the new one.
+      assertMaySend(baseURL, 'get');
+      await withoutExcluded(response.config.url, response.data);
+    }
     return response;
   }, async (error: RequestFailure) => {
     const attempt = error.config?.paperlessAttempt || 1;

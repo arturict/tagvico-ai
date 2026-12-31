@@ -1,6 +1,7 @@
 import axios from 'axios';
 import crypto from 'node:crypto';
 import { TelegramPaperlessClient, TelegramPaperlessDocument } from './telegramPaperlessClient';
+import { bindPaperless } from './paperlessConnection';
 import { encryptSecret } from './secretBox';
 import {
   safeText,
@@ -12,6 +13,8 @@ import {
   chunkTelegramText,
   sanitizedFilename,
   answerDocumentQuestion,
+  conversationKey,
+  failureReply,
   buildActionApprovalPayload,
   fileUpload,
   createUserRateLimiter,
@@ -395,10 +398,10 @@ class TelegramBotService {
     if (!this.userFor(sender)) return;
     const kind = update.callback_query ? 'button' : update.message?.document || update.message?.photo?.length ? 'upload' : 'chat';
     const lane = `${sender}:${kind}`;
-    const work = (this.lanes.get(lane) || Promise.resolve()).then(() => this.handleUpdate(update)).catch(async (error) => {
+    const work = (this.lanes.get(lane) || Promise.resolve()).then(() => bindPaperless({}, () => this.handleUpdate(update))).catch(async (error) => {
       console.warn(`[Telegram] Update failed: ${this.safeError(error)}`);
       const chat = (update.message || update.callback_query?.message)?.chat;
-      if (chat?.type === 'private') await this.sendText(chat.id, 'I could not complete that request. Check the Tagvico logs for the provider or Paperless error.').catch(() => {});
+      if (chat?.type === 'private') await this.sendText(chat.id, failureReply(error, 'I could not complete that request. Check the Tagvico logs for the provider or Paperless error.')).catch(() => {});
     }).finally(() => {
       if (this.lanes.get(lane) === work) this.lanes.delete(lane);
     });
@@ -419,7 +422,7 @@ class TelegramBotService {
   private async handleCommand(message: TelegramMessage, user: TelegramUserConfig): Promise<void> {
     const command = message.text?.split(/\s+/)[0].split('@')[0].toLowerCase();
     if (command === '/clear') {
-      this.histories.delete(user.telegramId);
+      this.histories.delete(conversationKey(user.telegramId));
       await this.sendText(message.chat.id, 'Conversation cleared. Nothing was stored in a database.');
       return;
     }
@@ -450,7 +453,8 @@ class TelegramBotService {
       return;
     }
     const question = safeText(message.text);
-    const history = this.histories.get(user.telegramId) || [];
+    const conversation = conversationKey(user.telegramId);
+    const history = this.histories.get(conversation) || [];
     const result = await this.whileShowing(message.chat.id, 'typing', () => answerDocumentQuestion(
       this.ai(), this.paperlessFor(user), history, question, Number(config.telegram.maxDocuments)
     ));
@@ -477,7 +481,7 @@ class TelegramBotService {
       await this.sendText(message.chat.id, 'I found several possible documents, so I did not guess. Name one Paperless document ID and ask me to create the action again.');
     }
     const nextHistory = [...history, { question, answer: result.answer }].slice(-Number(config.telegram.historyTurns));
-    this.histories.set(user.telegramId, nextHistory);
+    this.histories.set(conversation, nextHistory);
   }
 
   private async handleCallback(callback: TelegramCallbackQuery): Promise<void> {

@@ -318,6 +318,8 @@ export const COMPANION_TOOL_ERRORS = {
   unreachable: 'Paperless could not be reached. Check that it is running.',
   access: 'Paperless access is not set up for you. Ask an owner to add your Paperless token.',
   notFound: 'Paperless has no document or tag with that ID.',
+  excluded: 'This document has an ignore tag, so the assistant cannot read or change it.',
+  connection: 'The Paperless address changed. Open Tagvico and answer the question about it first.',
   generic: 'This step could not be completed. No private error details are shown.'
 } as const;
 
@@ -331,6 +333,8 @@ export function classifyCompanionToolError(error: unknown): string {
   const source = error && typeof error === 'object' ? error as Record<string, unknown> : {};
   const message = error instanceof Error ? error.message : String(error || '');
   if (KNOWN_TOOL_ERRORS.has(message)) return message;
+  if (source.name === 'DocumentExcludedError') return COMPANION_TOOL_ERRORS.excluded;
+  if (source.name === 'ConnectionChangedError') return COMPANION_TOOL_ERRORS.connection;
   const response = source.response && typeof source.response === 'object'
     ? source.response as Record<string, unknown>
     : {};
@@ -380,6 +384,7 @@ export function describeCompanionModelError(error: unknown): CompanionErrorView 
   if (planError) return { code: 'chatgpt', message: String(planError.message) };
   // Tagvico's own text about a failed request, see services/providerFailure.ts.
   if (source.name === 'ProviderError') return { code: 'generic', message: String(source.message) };
+  if (source.name === 'ConnectionChangedError') return { code: 'generic', message: String(source.message) };
   const status = Number(source.statusCode ?? source.status);
   const code = String(cause.code || source.code || '');
   const text = error instanceof Error ? error.message : '';

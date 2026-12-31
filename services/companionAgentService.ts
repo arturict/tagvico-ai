@@ -3,6 +3,7 @@
 // cannot call tools natively (Codex, Copilot). The ChatGPT plan calls tools
 // itself through the AI SDK like the OpenAI API. The Next route
 // only wires these to a model and a response stream.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import * as actionCenter from '../models/actionCenter';
@@ -152,13 +153,14 @@ async function resolveTag(context: CompanionToolContext, input: { tagId?: number
 /**
  * Validates the input against the tool schema, runs the tool and reduces any
  * failure to one of a few safe sentences, so neither the stream nor the stored
- * message can carry a URL, token or provider response.
+ * message can carry a URL, token or provider response. A streamed answer calls
+ * the tools later, so they keep the scope they were made in (see modelGate.ts).
  */
 function guarded<Name extends CompanionToolName>(
   name: Name,
   run: (input: CompanionToolInput<Name>) => Promise<unknown>
 ) {
-  return async (input: unknown) => {
+  return AsyncLocalStorage.bind(async (input: unknown) => {
     try {
       return await run(companionToolSchemas[name].parse(input) as CompanionToolInput<Name>);
     } catch (error) {
@@ -166,7 +168,7 @@ function guarded<Name extends CompanionToolName>(
       // eslint-disable-next-line preserve-caught-error
       throw new Error(classifyCompanionToolError(error));
     }
-  };
+  });
 }
 
 /** One implementation per tool, shared by every provider. */

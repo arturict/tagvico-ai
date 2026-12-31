@@ -1,61 +1,12 @@
-// service to debug the paperless-ngx api routes
-require('dotenv').config({ quiet: true });
-const axios = require('axios');
-const { errorText: errorMessage } = require('./safeError');
-const { PAPERLESS_ACCEPT } = require('./paperlessApi');
-const paperless_api = process.env.PAPERLESS_API_URL;
-const paperless_token = process.env.PAPERLESS_API_TOKEN;
+// Read-only answers of Paperless for the /debug routes.
+import { currentConnection } from './paperlessConnection';
+import { createPaperlessClient } from './paperlessHttp';
 
+const get = async (path: string): Promise<unknown> => {
+  const { url, token } = currentConnection();
+  return (await createPaperlessClient(url, token, 30_000).get(path)).data;
+};
 
-const getDocuments = async () => {
-    try {
-        const response = await axios.get(`${paperless_api}/documents/`, {
-            headers: {
-          'Authorization': `Token ${paperless_token}`,
-          Accept: PAPERLESS_ACCEPT,
-          'Content-Type': 'application/json'
-            }
-        });
-        return response.data;
-    }
-    catch (error) {
-        console.error('Paperless validation error:', errorMessage(error));
-        return JSON.stringify(error);
-    }
-}
-
-const getTags = async () => {
-    try {
-        const response = await axios.get(`${paperless_api}/tags/`, {
-            headers: {
-          'Authorization': `Token ${paperless_token}`,
-          Accept: PAPERLESS_ACCEPT,
-          'Content-Type': 'application/json'
-            }
-        });
-        return response.data;
-    }
-    catch (error) {
-        console.error('Paperless validation error:', errorMessage(error));
-        return JSON.stringify(error);
-    }
-}
-
-const getCorrespondents = async () => {
-    try {
-        const response = await axios.get(`${paperless_api}/correspondents/`, {
-            headers: {
-          'Authorization': `Token ${paperless_token}`,
-          Accept: PAPERLESS_ACCEPT,
-          'Content-Type': 'application/json'
-            }
-        });
-        return response.data;
-    }
-    catch (error) {
-        console.error('Paperless validation error:', errorMessage(error));
-        return JSON.stringify(error);
-    }
-}
-
-module.exports = { getDocuments, getTags, getCorrespondents };
+export const getDocuments = () => get('/documents/');
+export const getTags = () => get('/tags/');
+export const getCorrespondents = () => get('/correspondents/');

@@ -1,4 +1,5 @@
 import 'server-only';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   convertToModelMessages,
   createUIMessageStream,
@@ -165,6 +166,7 @@ function storedAnswer(texts: string[], activities: CompanionToolActivity[], hist
   );
 }
 
+/** Call it inside forModel(): the answer is stored for the Paperless it was asked about. */
 export async function streamCompanion(
   context: AgentContext,
   history: UIMessage[],
@@ -198,13 +200,13 @@ export async function streamCompanion(
     ? openAIResponsesProviderOptions(model.modelId, reasoningEffort, planModel)
     : (reasoningEffort === 'auto' ? {} : { reasoningEffort });
   const tools = toolsFor(context);
-  const persist = (steps: FinishedStep[]) => {
+  const persist = AsyncLocalStorage.bind((steps: FinishedStep[]) => {
     const activities = activitiesFromSteps(steps);
     const text = storedAnswer(steps.map((step) => step.text), activities, history);
     if (text || activities.length) {
       actionCenter.addMessage(context.sessionId, 'assistant', { text, activities, model: modelRef });
     }
-  };
+  });
   const result = streamText({
     model: model.model,
     instructions: companionSystemPrompt(),

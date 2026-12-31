@@ -50,6 +50,8 @@ import {
   chunkDiscordText,
   sanitizedFilename,
   answerDocumentQuestion,
+  conversationKey,
+  failureReply,
   buildActionApprovalPayload,
   fileUpload,
   createUserRateLimiter,
@@ -62,6 +64,7 @@ import {
   ChatTurn,
   PaperlessDocument,
 } from './companionBotInternals';
+import { bindPaperless } from './paperlessConnection';
 import { TelegramPaperlessClient } from './telegramPaperlessClient';
 import { encryptSecret } from './secretBox';
 
@@ -342,13 +345,13 @@ class DiscordBotService {
     });
 
     this.client.on(Events.InteractionCreate, (interaction: Interaction) => {
-      this.handleInteraction(interaction).catch((error) =>
+      bindPaperless({}, () => this.handleInteraction(interaction)).catch((error) =>
         console.warn(`[Discord] Interaction error: ${errorMessage(error)}`)
       );
     });
 
     this.client.on(Events.MessageCreate, (message: Message) => {
-      this.handleMessage(message).catch((error) =>
+      bindPaperless({}, () => this.handleMessage(message)).catch((error) =>
         console.warn(`[Discord] Message error: ${errorMessage(error)}`)
       );
     });
@@ -456,7 +459,7 @@ class DiscordBotService {
   }
 
   private historyKey(userId: string, channelId: string): string {
-    return `${userId}:${channelId}`;
+    return conversationKey(`${userId}:${channelId}`);
   }
 
   private isHomeChannel(channelId: string): boolean {
@@ -769,7 +772,7 @@ class DiscordBotService {
       console.warn(`[Discord] Document question failed: ${errorMessage(error)}`);
       await this.sendText(
         message.channel,
-        'I could not complete that document request. Please try again.'
+        failureReply(error, 'I could not complete that document request. Please try again.')
       );
       return;
     }
