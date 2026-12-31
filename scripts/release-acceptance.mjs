@@ -327,6 +327,22 @@ await paperless(`/documents/${invoiceId}/`, {
 });
 const untouched = await paperless(`/documents/${invoiceId}/`);
 
+const webhookKey = 'release-webhook-key-0123456789abcdef';
+const current = await responseJson(await request('/api/settings/v3', { headers: { cookie } }));
+assert.equal(current.response.status, 200, JSON.stringify(current.body));
+const saved = await responseJson(await request('/api/settings/v3', {
+  method: 'PATCH',
+  headers: authenticatedHeaders,
+  body: JSON.stringify({
+    revision: current.body.revision,
+    patch: {
+      automation: { assignCustomFields: true },
+      security: { apiKey: webhookKey, customFields: [{ value: 'Release amount', data_type: 'monetary', currency: 'EUR' }] }
+    }
+  })
+}));
+assert.equal(saved.response.status, 200, JSON.stringify(saved.body));
+
 const queue = async () => {
   const result = await responseJson(await request('/api/review-queue', { headers: { cookie } }));
   assert.equal(result.response.status, 200, JSON.stringify(result.body));
@@ -350,7 +366,9 @@ await setFiling(true);
 const refusedScan = await scan();
 assert.equal(refusedScan.stopped, true);
 assert.equal(refusedScan.failed, 1, 'a refused key stops the scan at the first document');
-assert.ok(refusedScan.error);
+assert.match(String(refusedScan.error), /Incorrect API key/);
+const failures = await responseJson(await request('/api/failures', { headers: { cookie } }));
+assert.equal(failures.body.total, 0, 'the document is not to blame for a refused key');
 await setFiling(false);
 
 const scanned = await scan();
@@ -373,18 +391,6 @@ assert.ok(filed.tags.includes((await byName('/tags/', 'Release invoice')).id));
 assert.equal(filed.custom_fields.find((field) => field.field === noteField.id)?.value, 'keep me', 'other custom fields stay');
 assert.equal(filed.custom_fields.find((field) => field.field === amountField.id)?.value, 'EUR1234.50');
 
-const webhookKey = 'release-webhook-key-0123456789abcdef';
-const settings = await responseJson(await request('/api/settings/v3', { headers: { cookie } }));
-assert.equal(settings.response.status, 200, JSON.stringify(settings.body));
-const saved = await responseJson(await request('/api/settings/v3', {
-  method: 'PATCH',
-  headers: authenticatedHeaders,
-  body: JSON.stringify({
-    revision: settings.body.revision ?? settings.body.settings?.revision,
-    patch: { security: { apiKey: webhookKey } }
-  })
-}));
-assert.equal(saved.response.status, 200, JSON.stringify(saved.body));
 const announcedId = await uploadPaperlessDocument({
   title: 'scan_0002', content: 'Second synthetic energy invoice, announced by a webhook.', filename: 'scan-0002.txt'
 });

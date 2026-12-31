@@ -64,8 +64,11 @@ networks:
 In setup, the Paperless base URL is then the Paperless service name and its
 container port, usually `http://webserver:8000` (the service name in the
 official Paperless Compose files) or `http://paperless-ngx:8000`. **Scan for
-Paperless** finds it on the shared network. This keeps Paperless private and
-does not change your Paperless stack.
+Paperless** finds it on the shared network. This keeps Paperless private.
+
+Paperless-ngx 3 only answers to host names it knows once `PAPERLESS_URL` is
+set. If the connection test reports a refused host name, add the service name
+to `PAPERLESS_ALLOWED_HOSTS` in the Paperless stack.
 
 If Paperless is not in Docker, or runs on another machine, use an address of
 that machine that the Tagvico container can reach, such as its LAN address.

@@ -44,6 +44,10 @@ Checked against the providers' own documentation and model lists on
 - **A Paperless that is still starting or briefly away no longer costs a
   scan.** Reads are retried, the schedule survives a late start, and an
   incomplete list never counts as the full one.
+- **Works with Paperless-ngx 3.6.** Paperless 3 refuses host names it was not
+  told about, such as the service name in a Compose network. Tagvico now names
+  the missing `PAPERLESS_ALLOWED_HOSTS` entry, and the bundled Compose file
+  starts with either version.
 - **A refused API key or a used-up quota stops the scan** with a clear message.
   Before, every document was marked as failed.
 - Every provider now gets the same filing instructions, including the names

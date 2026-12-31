@@ -1,11 +1,13 @@
 import axios from 'axios';
+import { describeRefusedHost } from './connectionHint';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
 
 type AxiosClient = ReturnType<typeof axios.create>;
 interface RequestFailure {
   code?: string;
   config?: { method?: string; paperlessAttempt?: number; headers?: unknown };
-  response?: { status?: number; headers?: Record<string, unknown> };
+  response?: { status?: number; headers?: Record<string, unknown>; data?: unknown };
+  message?: string;
 }
 
 const MAX_ATTEMPTS = 3;
@@ -66,6 +68,8 @@ export function createPaperlessClient(baseURL: string, token: string, timeout: n
       error.config.paperlessAttempt = attempt + 1;
       return client.request(error.config as Parameters<AxiosClient['request']>[0]);
     }
+    const refusedHost = describeRefusedHost(error.response?.status, error.response?.data, baseURL);
+    if (refusedHost) error.message = refusedHost;
     hideCredentials(error);
     throw error;
   });

@@ -34,7 +34,7 @@ const router = express.Router();
 const os = require('node:os');
 const axios = require('axios');
 const { PAPERLESS_ACCEPT, PAPERLESS_API_VERSION, MINIMUM_PAPERLESS_VERSION } = require('../services/paperlessApi');
-const { describePaperlessConnectionError } = require('../services/connectionHint');
+const { describePaperlessConnectionError, describeRefusedHost } = require('../services/connectionHint');
 const setupService = require('../services/setupService.js');
 const paperlessService = require('../services/paperlessService.js');
 const { loadThumbnail, normalizeDocumentId } = require('../services/thumbnailHelper');
@@ -2098,6 +2098,11 @@ async function probePaperlessInstance(baseUrl: string, timeout = 2500, token = '
         authenticated: false,
         error: `This Paperless-ngx instance does not support REST API version ${PAPERLESS_API_VERSION}. Tagvico requires Paperless-ngx ${MINIMUM_PAPERLESS_VERSION} or newer.`
       };
+    }
+
+    const refusedHost = describeRefusedHost(response.status, response.data, url);
+    if (refusedHost) {
+      return { url, ok: false, status: 400, version, apiVersion, requiresAuth: false, authenticated: false, error: refusedHost };
     }
 
     // Signal 1 + 4: header fingerprint or JSON resource listing.

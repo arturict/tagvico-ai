@@ -17,6 +17,7 @@ interface ProbeResult {
   success?: boolean;
   instance?: {
     ok?: boolean;
+    status?: number;
     version?: string | null;
     authenticated?: boolean;
     requiresAuth?: boolean;
@@ -72,7 +73,8 @@ export async function POST(request: Request) {
       }, { headers: { 'Cache-Control': 'no-store' } });
     }
     const detail = instance?.error ? String(instance.error) : '';
-    const unreachable = !instance?.version && !instance?.requiresAuth && !instance?.authenticated;
+    const answered = Boolean(detail && instance?.status);
+    const unreachable = !answered && !instance?.version && !instance?.requiresAuth && !instance?.authenticated;
     return Response.json({
       ok: false,
       field: instance?.requiresAuth ? 'paperless.token' : 'paperless.baseUrl',

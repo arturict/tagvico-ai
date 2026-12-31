@@ -45,6 +45,8 @@ services:
       PAPERLESS_DBPASS: ${PAPERLESS_DB_PASSWORD:-paperless-test-only}
       PAPERLESS_SECRET_KEY: ${PAPERLESS_SECRET_KEY:-tagvico-local-test-secret-change-me}
       PAPERLESS_URL: http://localhost:${PAPERLESS_HOST_PORT:-8000}
+      # Paperless-ngx 3 refuses names it does not know, such as the service name Tagvico uses.
+      PAPERLESS_ALLOWED_HOSTS: ${PAPERLESS_ALLOWED_HOSTS:-*}
       PAPERLESS_TIME_ZONE: ${TZ:-Europe/Zurich}
       PAPERLESS_OCR_LANGUAGE: ${PAPERLESS_OCR_LANGUAGE:-eng}
       PAPERLESS_ADMIN_USER: ${PAPERLESS_ADMIN_USER:-admin}
@@ -58,7 +60,7 @@ services:
       - ./test-stack/export:/usr/src/paperless/export
       - ./test-stack/consume:/usr/src/paperless/consume
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health/"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/accounts/login/"]
       interval: 15s
       timeout: 10s
       retries: 20
