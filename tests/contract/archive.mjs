@@ -4,19 +4,24 @@ import http from 'node:http';
 
 const UPSTREAM = new URL(process.env.CONTRACT_PAPERLESS_URL || 'http://localhost:4311');
 
-/** `writes` holds every request that changes something, as `{ what: "PATCH /documents/3/", body }`. */
+/**
+ * `writes` holds every request that changes something, as `{ what: "PATCH /documents/3/", body }`,
+ * and `seen` every request. `during` runs after Paperless did one and before Tagvico hears of it.
+ */
 export function startArchive(port) {
-  const archive = { port, writes: [], loseAnswer: null, change: null };
+  const archive = { port, writes: [], seen: [], loseAnswer: null, change: null, during: null };
   const server = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const what = `${request.method} ${request.url.replace(/^\/api/, '').split('?')[0]}`;
+    archive.seen.push(what);
     if (request.method !== 'GET' && request.method !== 'HEAD') archive.writes.push({ what, body: Buffer.concat(chunks).toString('utf8') });
     const { connection, 'accept-encoding': _packed, ...headers } = request.headers;
     const passed = http.request(new URL(request.url, UPSTREAM), { method: request.method, headers: { ...headers, host: UPSTREAM.host } }, async (answer) => {
       const parts = [];
       for await (const part of answer) parts.push(part);
       let body = Buffer.concat(parts);
+      await archive.during?.(what);
       if (archive.loseAnswer?.test(what)) return request.socket.destroy();
       if (archive.change && /json/.test(answer.headers['content-type'] || '')) {
         const changed = archive.change(what, JSON.parse(body.toString('utf8') || 'null'));

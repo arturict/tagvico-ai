@@ -59,11 +59,11 @@ async function leadsTo(path, target) {
  * The Blood version only reads until the owner confirms that no other Tagvico works on this
  * Paperless, and then checks for about a minute. The current version has no such step.
  */
-async function writesOpen(sameArchive) {
+async function writesOpen() {
   if (engine !== 'blood') return;
   const { data: { onlyWriter } } = await call('GET', '/api/navigation/household');
   if (onlyWriter) {
-    const confirmed = await call('POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true, sameArchive });
+    const confirmed = await call('POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true });
     assert.equal(confirmed.status, 200, confirmed.text);
   }
   for (let i = 0; i < 150; i += 1) {
@@ -345,9 +345,10 @@ test('files without a review only when asked to', async () => {
 let made = 0;
 /**
  * Uploads one document, lets a scan file it, says what came of it, and cleans up. `answers`
- * changes what the model files it as; undefined takes a field out.
+ * changes what the model files it as; undefined takes a field out. `next` runs right
+ * after the scan; `decide` gets the waiting suggestion before the document is read.
  */
-async function file(answers = {}, { mode = 'automatic', during = null, answer = null, faults = {} } = {}) {
+async function file(answers = {}, { mode = 'automatic', during = null, answer = null, faults = {}, next = null, decide = null } = {}) {
   made += 1;
   const title = `odd-${made}`;
   const usual = { ...filing };
@@ -360,17 +361,19 @@ async function file(answers = {}, { mode = 'automatic', during = null, answer = 
     Object.assign(archive, faults);
     const scan = await call('POST', '/api/scan/now', {});
     Object.assign(script, { during: null, answer: null });
-    Object.assign(archive, { loseAnswer: null, change: null });
+    Object.assign(archive, { loseAnswer: null, change: null, during: null });
+    await next?.();
+    const waiting = (await call('GET', '/api/review-queue')).data.suggestions.find((row) => row.document_id === id);
+    const decided = await decide?.(waiting, id);
     return {
-      id, title, scan,
+      id, title, scan, waiting, decided,
       document: await paperless(`/documents/${id}/`),
       changes: archive.writes.slice(from).filter(({ what }) => what.includes(`/documents/${id}/`)),
-      waiting: (await call('GET', '/api/review-queue')).data.suggestions.find((row) => row.document_id === id),
       failure: (await call('GET', '/api/failures')).data?.rows?.find((row) => row.document_id === id)
     };
   } finally {
     Object.assign(script, { during: null, answer: null });
-    Object.assign(archive, { loseAnswer: null, change: null });
+    Object.assign(archive, { loseAnswer: null, change: null, during: null });
     for (const key of Object.keys(filing)) delete filing[key];
     Object.assign(filing, usual);
     for (const row of (await call('GET', '/api/review-queue')).data.suggestions) await call('POST', `/api/review-queue/${row.id}`, { action: 'reject' });
@@ -388,6 +391,28 @@ test('sends a change once, even when the answer gets lost', { todo }, async () =
   assert.equal(failure, undefined);
 });
 
+test('keeps what a person changes while the answer is lost', { todo }, async () => {
+  const { changes, document, waiting } = await file({}, { faults: {
+    loseAnswer: /^PATCH \/documents\//,
+    during: async (what) => { if (what.startsWith('PATCH /documents/')) { archive.during = null; await paperless(what.slice(6), { method: 'PATCH', body: { title: 'By hand' } }); } }
+  } });
+  assert.equal(changes.length, 1, JSON.stringify(changes));
+  assert.equal(document.title, 'By hand');
+  assert.ok(waiting, 'a person decides');
+});
+
+test('keeps what a person changes while names are created', { todo }, async () => {
+  const [tag, sender] = await Promise.all([paperless('/tags/', { method: 'POST', body: { name: 'By hand' } }), paperless('/correspondents/', { method: 'POST', body: { name: 'Known sender' } })]);
+  let id;
+  const { document } = await file({ tags: ['Made during the scan'], correspondent: 'Made during the scan' }, {
+    during: async () => { id = (await paperless('/documents/?ordering=-id&page_size=1')).results[0].id; },
+    faults: { during: async (what) => { if (what === 'POST /tags/') { archive.during = null; await paperless(`/documents/${id}/`, { method: 'PATCH', body: { title: 'By hand', correspondent: sender.id, tags: [tag.id] } }); } } }
+  });
+  assert.equal(document.title, 'By hand');
+  assert.equal(document.correspondent, sender.id);
+  assert.deepEqual((await Promise.all(document.tags.map((entry) => nameOf('tags', entry)))).sort(), ['By hand', 'Made during the scan']);
+});
+
 test('stops writing when Review first is chosen during the analysis', { todo }, async () => {
   const { changes, document, title, waiting } = await file({}, { during: async () => { script.during = null; await save({ automation: { writeMode: 'review' } }); } });
   assert.deepEqual(changes, []);
@@ -397,16 +422,30 @@ test('stops writing when Review first is chosen during the analysis', { todo }, 
 
 test('stops when another Paperless is connected during the analysis', { todo }, async () => {
   const from = other.writes.length;
-  const { changes, document, title, scan } = await file({}, { during: async () => { script.during = null; await save({ paperless: { baseUrl: OTHER_PAPERLESS } }); } });
-  await save({ paperless: { baseUrl: APP_PAPERLESS } });
-  assert.deepEqual([...changes, ...other.writes.slice(from).filter(({ what }) => what.includes('/documents/'))], []);
+  const { changes, document, title, scan } = await file({}, {
+    during: async () => { script.during = null; await save({ paperless: { baseUrl: OTHER_PAPERLESS } }); },
+    next: async () => {
+      try {
+        const seen = other.seen.length;
+        const { status, data } = await call('GET', '/api/paperless-connection');
+        assert.deepEqual([status, data], [200, { status: 'changed', stored: APP_PAPERLESS, configured: OTHER_PAPERLESS }]);
+        for (const [method, path, body] of [['POST', '/api/scan/now', {}], ['GET', '/api/review-queue'], ['GET', '/api/actions'], ['POST', '/api/companion/sessions', {}], ['POST', `/api/history/${docs.apply}/restore`, {}]]) {
+          assert.equal((await call(method, path, body)).status, 409, path);
+        }
+        assert.equal((await call('GET', '/api/navigation/household')).status, 200);
+        assert.deepEqual(other.seen.slice(seen), [], 'the other Paperless is not even read');
+      } finally { await save({ paperless: { baseUrl: APP_PAPERLESS } }); }
+      assert.equal((await call('GET', '/api/paperless-connection')).data.status, 'ok');
+    }
+  });
+  assert.deepEqual([...changes, ...other.writes.slice(from)], []);
   assert.equal(document.title, title);
   assert.ok(!scan.data?.processed);
   await writesOpen();
 });
 
 test('counts an answer nobody can read as a failure', { todo }, async () => {
-  for (const text of ['I am sorry, I cannot help with that.', '{"title": "Half an ans', '[]']) {
+  for (const text of ['I am sorry, I cannot help with that.', '{"title": "Half an ans', '[]', '{"error":"no data"}']) {
     const { changes, scan, failure } = await file({}, { answer: { text } });
     assert.deepEqual(changes, [], text);
     assert.equal(scan.data.failed, 1, text);
@@ -425,12 +464,34 @@ test('keeps keys and document text out of error messages', { todo }, async () =>
   }
 });
 
-test('leaves out what the model is not sure of', { todo }, async () => {
-  const { document } = await file({ confidence: { title: 0.95, tags: 7, document_type: 'high' } });
+const apply = (row) => call('POST', `/api/review-queue/${row.id}`, { action: 'apply' });
+
+test('asks a person about what the model is not sure of', { todo }, async () => {
+  const { document, waiting } = await file({ confidence: { title: 0.95, tags: 7, document_type: 'high' } });
   assert.equal(document.title, filing.title);
   assert.equal(document.correspondent, null, 'no confidence given');
   assert.equal(document.document_type, null, 'not a number');
   assert.deepEqual(document.tags, [], 'more than certain');
+  const { title, correspondent, document_type, tags } = waiting.proposed_metadata;
+  assert.deepEqual([title, correspondent, document_type, tags], [undefined, filing.correspondent, filing.document_type, filing.tags]);
+  const later = await file({ confidence: { title: 0.95 } }, { decide: apply });
+  assert.equal(later.decided.status, 200, later.decided.text);
+  assert.equal(await nameOf('correspondents', later.document.correspondent), filing.correspondent);
+  for (const confidence of [undefined, {}, Object.fromEntries(Object.keys(filing.confidence).map((name) => [name, 0]))]) {
+    const silent = await file({ confidence });
+    assert.deepEqual(silent.changes, [], JSON.stringify(confidence));
+    assert.deepEqual([silent.scan.data.stagedForReview, silent.scan.data.processed], [1, 0], 'a suggestion that waits is not filed');
+    assert.equal(silent.waiting.proposed_metadata.created, filing.document_date);
+  }
+});
+
+test('stops when the provider refuses the key, and does not blame the document', { todo }, async () => {
+  const { changes, scan, failure } = await file({}, { answer: { status: 401 } });
+  assert.deepEqual(changes, []);
+  assert.equal(scan.status, 200, scan.text);
+  assert.equal(scan.data.stopped, true);
+  assert.ok(scan.data.error);
+  assert.equal(failure, undefined);
 });
 
 test('keeps what the model does not mention', async () => {
@@ -447,14 +508,17 @@ test('stores amounts and dates only when they are clear', { todo }, async () => 
   const sure = { ...filing.confidence, custom_fields: 0.95 };
   for (const [total, paid, amount, day] of [
     ["CHF 1'250.40", '31.12.2026', 'CHF1250.40', '2026-12-31'],
-    ['1.234,56 €', '2026-12-31', 'EUR1234.56', '2026-12-31'],
+    ['1.234,56 €', '31 December 2026', 'EUR1234.56', '2026-12-31'],
+    ['1.234', '03/04/2026', undefined, undefined],
+    ['125 kWh', 'August 2026', undefined, undefined],
     ['10 to 20', '2026-01-01 to 2026-02-01', undefined, undefined],
     ['USD 10 EUR 20', '03.13.2026', undefined, undefined]
   ]) {
-    const { document, scan } = await file({ confidence: sure, custom_fields: { 0: { field_name: 'Total', value: total }, 1: { field_name: 'Paid', value: paid } } });
+    const { document, scan, waiting } = await file({ confidence: sure, custom_fields: { 0: { field_name: 'Total', value: total }, 1: { field_name: 'Paid', value: paid } } });
     const stored = (name) => document.custom_fields.find((field) => field.field === ids[name])?.value;
     assert.equal(document.title, filing.title, scan.text);
     assert.deepEqual([stored('Total'), stored('Paid')], [amount, day], total);
+    assert.equal(waiting?.proposed_metadata.unclear?.length ?? 0, amount ? 0 : 2, 'a person sees what was unclear');
   }
   await save({ automation: { assignCustomFields: false }, security: { customFields: [] } });
   for (const id of Object.values(ids)) await paperless(`/custom_fields/${id}/`, { method: 'DELETE' });

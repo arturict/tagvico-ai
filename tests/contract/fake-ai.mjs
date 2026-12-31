@@ -14,7 +14,7 @@ export const filing = {
   document_date: '2026-08-03',
   language: 'en',
   custom_fields: {},
-  confidence: { title: 0.95, tags: 0.9, correspondent: 0.9, document_type: 0.95, custom_fields: 0.5, owner: 0.1 }
+  confidence: { title: 0.95, tags: 0.9, correspondent: 0.9, document_type: 0.95, document_date: 0.95, custom_fields: 0.5, owner: 0.1 }
 };
 
 /**
@@ -46,6 +46,8 @@ async function decide(body) {
     return { text: 'It waits for your approval. Nothing has changed yet.' };
   }
   if (/how many/i.test(question)) return { tool: 'count_documents', input: {} };
+  const read = question.match(/read document (\d+)/i);
+  if (read) return { tool: 'get_document', input: { documentId: Number(read[1]) } };
   const tag = question.match(/create the tag (\S+)/i);
   if (tag) return { tool: 'propose_tag_create', input: { name: tag[1], reason: 'The user asked for it.' } };
   if (/fail now/i.test(question)) return { status: 401 };

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { startArchive } from './archive.mjs';
-import { FAKE_KEY, FAKE_MODEL, startFakeAi } from './fake-ai.mjs';
+import { FAKE_KEY, FAKE_MODEL, filing, startFakeAi } from './fake-ai.mjs';
 import { paperless, paperlessToken, reset, tagNames, upload } from './paperless.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -65,11 +65,11 @@ async function up(kind, folder, port = PORT, extra = {}) {
 const writes = async (app) => (await health(app))?.paperlessWrites;
 const open = (app) => until('writes to open', 150, async () => (await writes(app)) === 'open').catch((error) => { throw new Error(`${error.message}\n${app.log}`); });
 /** Says for Blood, as the owner, that no other Tagvico works on this Paperless. */
-async function confirm(app, sameArchive) {
+async function confirm(app) {
   const { onlyWriter } = await call(app, 'GET', '/api/navigation/household');
   assert.ok(onlyWriter, 'Blood asks');
   assert.equal(await writes(app), 'locked');
-  await call(app, 'POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true, sameArchive });
+  await call(app, 'POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true });
 }
 
 async function call(app, method, route, body, expected = 200) {
@@ -92,9 +92,10 @@ function database(folder, use) {
   const db = new DatabaseSync(path.join(folder, 'documents.db'));
   try { return use(db); } finally { db.close(); }
 }
-const layout = (folder) => database(folder, (db) => db.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name").all().map((row) => `${row.type} ${row.name} ${row.sql.replace(/\s+/g, ' ')}`));
+// `paperless_identity` comes with #85; Blood adds it already, and older versions do not mind.
+const layout = (folder) => database(folder, (db) => db.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name != 'paperless_identity' ORDER BY name").all().map((row) => `${row.type} ${row.name} ${row.sql.replace(/\s+/g, ' ')}`));
 /** Every row of every table, as text, by table. */
-const rows = (folder) => database(folder, (db) => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()
+const rows = (folder) => database(folder, (db) => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != 'paperless_identity'").all()
   .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row)).sort()])));
 
 /** Rows that need documents, bots or months of use to appear by themselves. */
@@ -283,7 +284,7 @@ test('Blood writes only while it can prove its claim', async (t) => {
     await until('writes to go on', 45, async () => (await writes(first)) === 'open');
   });
 
-  await t.test('ignore tags hold for scans and for rescans', async () => {
+  await t.test('ignore tags hold for scans, for rescans, for the chat and for what waits for review', async () => {
     const tag = await paperless('/tags/', { method: 'POST', body: { name: 'Private' } });
     await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [tag.id] } });
     assert.equal((await call(first, 'POST', '/api/scan/now', {})).stagedForReview, 0);
@@ -292,21 +293,46 @@ test('Blood writes only while it can prove its claim', async (t) => {
     await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [] } });
     await call(first, 'POST', `/api/history/${doc}/rescan`, {});
     assert.equal((await call(first, 'POST', '/api/scan/now', {})).stagedForReview, 1);
+    const [suggestion] = (await call(first, 'GET', '/api/review-queue')).suggestions;
+    // What the model gets to see when somebody asks the chat to read the document.
+    const told = async () => {
+      const from = ai.requests.length;
+      const { sessionId } = await call(first, 'POST', '/api/companion/sessions', {});
+      await call(first, 'POST', '/api/companion', { sessionId, messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: `Please read document ${doc}` }] }] });
+      return JSON.stringify(ai.requests.slice(from));
+    };
+    assert.match(await told(), /electricity contract, number one/);
+    await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [tag.id] } });
+    const hidden = await told();
+    assert.ok(!hidden.includes('electricity contract, number one'), hidden);
+    assert.match(hidden, /has an ignore tag/);
+    await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' }, 409);
+    assert.deepEqual([(await paperless(`/documents/${doc}/`)).title, (await paperless(`/documents/${doc}/`)).tags], ['claim-0001', [tag.id]]);
+    await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [] } });
   });
 
-  await t.test('what belongs to one archive never reaches another', async () => {
+  await t.test('a data folder stays with its Paperless', async () => {
     const [suggestion] = (await call(first, 'GET', '/api/review-queue')).suggestions;
-    const { revision } = await call(first, 'GET', '/api/settings/v3');
-    await call(first, 'PATCH', '/api/settings/v3', { revision, patch: { paperless: { baseUrl: address(elsewhere) } } });
-    await until('the question for the new address', 20, async () => (await call(first, 'GET', '/api/navigation/household')).onlyWriter?.previous === address(way));
-    await call(first, 'POST', '/api/blood/only-writer', { address: address(elsewhere), noOtherTagvico: true }, 400);
-    await confirm(first, false);
+    const connect = async (to) => {
+      const { revision } = await call(first, 'GET', '/api/settings/v3');
+      await call(first, 'PATCH', '/api/settings/v3', { revision, patch: { paperless: { baseUrl: address(to) } } });
+    };
+    await connect(elsewhere);
+    const seen = elsewhere.seen.length;
+    await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' }, 409);
+    await call(first, 'POST', '/api/scan/now', {}, 409);
+    await call(first, 'POST', '/api/blood/only-writer', { address: address(elsewhere), noOtherTagvico: true }, 409);
+    await call(first, 'POST', '/api/paperless-connection', { answer: 'same', address: address(elsewhere) }, 501);
+    await until('the reason in the log', 20, () => /belong to the Paperless at/.test(first.log));
+    assert.equal(await writes(first), 'locked');
+    assert.equal((await call(first, 'GET', '/api/navigation/household')).onlyWriter, null);
     // The first claim was given back, so the second Blood may have been quicker.
     await stop(second);
+    await connect(way);
     await open(first);
-    await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' }, 409);
-    assert.equal((await paperless(`/documents/${doc}/`)).title, 'claim-0001');
-    assert.deepEqual(elsewhere.writes.filter(({ what }) => what.includes('/documents/')), []);
+    assert.deepEqual(elsewhere.seen.slice(seen), [], 'the other archive is left alone, not even a claim');
+    await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' });
+    assert.equal((await paperless(`/documents/${doc}/`)).title, filing.title);
   });
 
   await t.test('it lets go of a claim that somebody put on a document', async () => {
@@ -325,6 +351,13 @@ test('Blood writes only while it can prove its claim', async (t) => {
     assert.ok((await call(app, 'GET', '/api/navigation/household')).onlyWriter);
     assert.equal(await writes(app), 'locked');
     await stop(app);
+    // Without a clear answer whose records these are, nothing goes on.
+    database(copy, (db) => db.exec('UPDATE paperless_identity SET generation = 0'));
+    const lost = await up('blood', copy);
+    lost.cookie = first.cookie;
+    await call(lost, 'GET', '/api/actions', undefined, 503);
+    assert.equal((await call(lost, 'GET', '/api/paperless-connection')).status, 'unreadable');
+    await stop(lost);
   });
 
   assert.deepEqual((await claimTags()).filter((tag) => others.some((other) => other.id === tag.id)), others, 'nobody touched the tags of others');
