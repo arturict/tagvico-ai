@@ -13,7 +13,7 @@
  * expensive than input tokens. Values are intentionally conservative,
  * human-maintained snapshots of public list prices and are only used to render
  * a clearly-labelled cost ESTIMATE on the dashboard - they are never billed
- * against and never fetched at runtime.
+ * against.
  *
  * Matching is done on a normalised model id with a longest-prefix strategy so
  * that dated or provider-prefixed variants (e.g. "openai/gpt-4o-2024-08-06")
@@ -37,49 +37,48 @@ interface PricebookEntry extends ModelPrice {
   label: string;
 }
 
-// USD per 1M tokens (input / output). Snapshot of public list prices.
+// USD per 1M tokens (input / output), for prompts up to 272K tokens.
+// Checked 2026-12-31 on developers.openai.com/api/docs/pricing,
+// platform.claude.com/docs/en/models, openrouter.ai/api/v1/models and
+// docs.typesafe.ai/models.
 //
 // NOTE: This is only an OFFLINE SAFETY NET. At runtime, prices are resolved
-// live from models.dev via ./pricingCatalog and take precedence. This table is
-// consulted only when the dynamic catalog has no entry (e.g. no cache yet /
-// offline), so it does not need routine maintenance - it just guarantees the
-// most common models still price sensibly without a network connection.
+// live from models.dev via ./pricingCatalog and take precedence.
 const PRICEBOOK: PricebookEntry[] = [
   // Substring match, longest wins: a future 'gpt-6-luna-pro' needs its own
   // entry, otherwise it would be estimated at the Luna rate.
   { match: 'gpt-6-luna', label: 'GPT-6 Luna', input: 0.1, output: 0.5 },
+  { match: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', input: 1, output: 5 },
   { match: 'gpt-6-sol', label: 'GPT-6 Sol', input: 2, output: 10 },
-  { match: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', input: 1, output: 6 },
-  { match: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', input: 2.5, output: 15 },
+  { match: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', input: 2, output: 10 },
+  { match: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', input: 2, output: 10 },
+  { match: 'gpt-6-astra', label: 'GPT-6 Astra', input: 10, output: 50 },
+  { match: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', input: 8, output: 40 },
+  { match: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', input: 8, output: 40 },
+  { match: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', input: 0.2, output: 1.2 },
+  { match: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', input: 2, output: 12 },
   { match: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', input: 5, output: 30 },
-  { match: 'gpt-5.5-pro', label: 'GPT-5.5 Pro', input: 30, output: 120 },
-  { match: 'gpt-5.5', label: 'GPT-5.5', input: 2.5, output: 15 },
+  { match: 'gpt-5.5-pro', label: 'GPT-5.5 Pro', input: 30, output: 180 },
+  { match: 'gpt-5.5', label: 'GPT-5.5', input: 5, output: 30 },
   { match: 'gpt-5.4-nano', label: 'GPT-5.4 nano', input: 0.2, output: 1.25 },
   { match: 'gpt-5.4-mini', label: 'GPT-5.4 mini', input: 0.75, output: 4.5 },
   { match: 'gpt-5.4', label: 'GPT-5.4', input: 2.5, output: 15 },
   { match: 'gpt-4o-mini', label: 'GPT-4o mini', input: 0.15, output: 0.6 },
   { match: 'gpt-4o', label: 'GPT-4o', input: 2.5, output: 10 },
   { match: 'gpt-4.1-mini', label: 'GPT-4.1 mini', input: 0.4, output: 1.6 },
-  { match: 'gpt-4.1-nano', label: 'GPT-4.1 nano', input: 0.1, output: 0.4 },
-  { match: 'gpt-4.1', label: 'GPT-4.1', input: 3, output: 12 },
-  { match: 'gpt-5-nano', label: 'GPT-5 nano', input: 0.05, output: 0.4 },
-  { match: 'gpt-5-mini', label: 'GPT-5 mini', input: 0.25, output: 2 },
-  { match: 'gpt-5', label: 'GPT-5', input: 1.25, output: 10 },
-  { match: 'o4-mini', label: 'o4-mini', input: 1.1, output: 4.4 },
-  { match: 'o3-mini', label: 'o3-mini', input: 1.1, output: 4.4 },
-  { match: 'claude-3-5-haiku', label: 'Claude 3.5 Haiku', input: 0.8, output: 4 },
-  { match: 'claude-3-haiku', label: 'Claude 3 Haiku', input: 0.25, output: 1.25 },
-  { match: 'claude-haiku', label: 'Claude Haiku', input: 0.8, output: 4 },
-  { match: 'claude-3-5-sonnet', label: 'Claude 3.5 Sonnet', input: 3, output: 15 },
-  { match: 'claude-sonnet', label: 'Claude Sonnet', input: 3, output: 15 },
-  { match: 'claude-opus', label: 'Claude Opus', input: 15, output: 75 },
-  { match: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', input: 0.1, output: 0.4 },
-  { match: 'gemini-2.0-flash-lite', label: 'Gemini 2.0 Flash Lite', input: 0.075, output: 0.3 },
-  { match: 'gemini-flash-lite', label: 'Gemini Flash Lite', input: 0.1, output: 0.4 },
-  { match: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', input: 0.3, output: 2.5 },
-  { match: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash', input: 0.1, output: 0.4 },
-  { match: 'gemini-flash', label: 'Gemini Flash', input: 0.3, output: 2.5 },
-  { match: 'gemini-pro', label: 'Gemini Pro', input: 1.25, output: 10 }
+  { match: 'gpt-4.1', label: 'GPT-4.1', input: 2, output: 8 },
+  { match: 'claude-haiku-5', label: 'Claude Haiku 5.5', input: 0.1, output: 0.5 },
+  { match: 'claude-haiku-4', label: 'Claude Haiku 4.5', input: 1, output: 5 },
+  { match: 'claude-sonnet-5', label: 'Claude Sonnet 5', input: 2, output: 10 },
+  { match: 'claude-opus-5', label: 'Claude Opus 5', input: 4, output: 20 },
+  { match: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', input: 0.3, output: 2.5 },
+  { match: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', input: 1.5, output: 7.5 },
+  { match: 'mistral-5-flash', label: 'Mistral 5 Flash', input: 0.084, output: 0.24 },
+  { match: 'qwen4-35b-a3b', label: 'Qwen4 35B', input: 0.02, output: 0.15 },
+  { match: 'glm-5.3-flash', label: 'GLM-5.3 Flash', input: 0.15, output: 0.5 },
+  { match: 'gpt-oss:20b', label: 'gpt-oss 20B', input: 0.07, output: 0.3 },
+  // TypeSafe bills input only; the price from 2027-01-01 on.
+  { match: 'jev-', label: 'TypeSafe Jev', input: 0.042, output: 0 }
 ];
 
 // Sensible fallback when the exact model is unknown but a cloud provider is in
@@ -103,19 +102,16 @@ interface ResolvedPrice {
 }
 
 function normalizeModelId(model: unknown): string {
-  return String(model ?? '')
-    .toLowerCase()
-    .trim()
-    // strip a leading provider namespace, e.g. "openai/gpt-4o" -> "gpt-4o"
-    .replace(/^[a-z0-9.-]+\//, '')
-    // drop a ":free"/":nitro" style suffix used by some routers
-    .replace(/:[a-z0-9-]+$/, '');
+  return pricingCatalog.normalizeKey(model);
 }
+
+/** Providers that always bill; a model name like "mistral" is no local model there. */
+const CLOUD_PROVIDERS = new Set(['openai', 'openrouter', 'chatgpt', 'codex', 'copilot', 'opencode', 'ollama-cloud', 'typesafe']);
 
 function isLocalModel(provider: unknown, normalizedModel: string): boolean {
   const p = String(provider ?? '').toLowerCase();
   if (p === 'ollama') return true;
-  if (p === 'openai' || p === 'anthropic' || p === 'azure') return false;
+  if (CLOUD_PROVIDERS.has(p)) return false;
   // Common local/self-hosted model families that cost nothing to run.
   return /(^|[-])(llama|mistral|mixtral|phi|deepseek-r1)([-]|$)/.test(normalizedModel);
 }
@@ -133,8 +129,8 @@ function resolvePrice(model: unknown, provider?: unknown): ResolvedPrice {
   // Prefer the live models.dev catalog (cached, offline-safe). Falls through to
   // the curated static book below when the catalog has no entry yet.
   try {
-    const live = pricingCatalog.lookupPrice(model);
-    if (live && (live.input > 0 || live.output > 0)) {
+    const live = pricingCatalog.lookupPrice(model, provider);
+    if (live) {
       return { input: live.input, output: live.output, label: live.label, source: 'live' };
     }
   } catch {

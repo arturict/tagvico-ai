@@ -24,6 +24,7 @@ import { PaperlessConnection } from './paperless-connection';
 import { PaperlessDiscovery } from './paperless-discovery';
 import { idleAuth, providerAuthFromStatus, type ProviderAuth } from './provider-auth';
 import { ProviderPicker } from './provider-picker';
+import { isRecommendedModel } from './recommended-model';
 import { legacyChannelAnchors, settingsSectionTitles } from './sections';
 import { SettingSwitch } from './setting-switch';
 import { SettingsRow, SettingsSection } from './settings-section';
@@ -48,9 +49,6 @@ const sections = [
 
 /** Provider errors can carry a pasted JSON body; show only the readable first line. */
 const plainError = (message: string) => message.split('\n')[0].replace(/:\s*[{[].*$/, '').slice(0, 220);
-
-/** The recommended default for filing; shown as such wherever a provider offers it. */
-const isRecommendedModel = (modelId: string) => /(^|\/)gpt-6-luna$/i.test(modelId);
 
 
 type HouseholdProps = {
@@ -650,6 +648,7 @@ function OwnerSettingsWorkspace({
               onSelect={selectModel}
             />
           </SettingsRow>
+          {settings.ai.modelNotice ? <InlineStatus kind="error">{settings.ai.modelNotice}</InlineStatus> : null}
           {recommendedModel && recommendedModel.id !== settings.ai.activeModelId ? <SettingsRow
             title={`${recommendedModel.name} is recommended for filing`}
           >

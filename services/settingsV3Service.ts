@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { modelNotice } from './modelLifecycle';
 import { ZodError } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -286,6 +287,7 @@ async function getSettings() {
     ai: {
       activeProviderInstanceId: configuredProvider,
       activeModelId,
+      modelNotice: modelNotice(configuredProvider, activeModelId)?.message || null,
       modelOptions: {
         reasoningEffort: effective.AI_REASONING_EFFORT || 'auto'
       },

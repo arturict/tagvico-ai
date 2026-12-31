@@ -6,10 +6,12 @@ import { runtimeConfiguration } from './credential-store';
 import type { RuntimeModel } from './types';
 import { RESOURCE } from '../../../../services/chatgptPlanAuthService';
 import { chatgptPlanFetch } from '../../../../services/chatgptPlanFetch';
+import { gatewayHeaders } from '../../../../services/gatewayHeaders';
 import codexService from '../../../../services/codexService';
 import copilotService from '../../../../services/copilotService';
 
-export function resolveRuntimeModel(selection?: CompanionModelSelection | null): RuntimeModel {
+/** `session` names the conversation for gateways that route by it. */
+export function resolveRuntimeModel(selection?: CompanionModelSelection | null, session?: string): RuntimeModel {
   const selected = runtimeConfiguration(selection);
   if (!selected.model) throw new Error(`No model configured for ${selected.provider}`);
   if (selected.provider === 'chatgpt') {
@@ -55,7 +57,8 @@ export function resolveRuntimeModel(selection?: CompanionModelSelection | null):
   const compatible = createOpenAICompatible({
     name: selected.provider,
     baseURL,
-    apiKey: selected.apiKey || 'ollama'
+    apiKey: selected.apiKey || 'ollama',
+    headers: gatewayHeaders(baseURL, session)
   });
   return { kind: 'ai-sdk', provider: selected.provider, modelId: selected.model, model: compatible.chatModel(selected.model) };
 }

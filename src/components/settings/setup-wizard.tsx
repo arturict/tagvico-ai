@@ -6,6 +6,7 @@ import { ChatGPTPlanSignIn } from './chatgpt-plan-sign-in';
 import { InlineStatus } from './inline-status';
 import { PaperlessDiscovery } from './paperless-discovery';
 import { ProviderPicker } from './provider-picker';
+import { isRecommendedModel } from './recommended-model';
 import type { ProviderDescriptor } from './types';
 
 type SetupState = {
@@ -36,11 +37,14 @@ const DRAFT_KEY = 'tagvicoSetupDraftV3';
 
 /**
  * The model to preselect after a runtime check: GPT-6 Luna wherever the
- * catalog lists it, else the runtime's own default for the ChatGPT plan.
+ * catalog lists it, else the first suggested model it lists, else the
+ * runtime's own default for the ChatGPT plan.
  */
-function preferredModel(models: SetupModel[], providerId: string) {
-  return models.find((model) => /(^|\/)gpt-6-luna$/i.test(model.id))
-    || (providerId === 'chatgpt' ? models.find((model) => model.isDefault) : undefined);
+function preferredModel(models: SetupModel[], provider: ProviderDescriptor | undefined) {
+  const suggested = (provider?.suggestedModels || []).map((suggestion) => suggestion.id);
+  return models.find((model) => isRecommendedModel(model.id))
+    || models.find((model) => suggested.includes(model.id))
+    || (provider?.instanceId === 'chatgpt' ? models.find((model) => model.isDefault) : undefined);
 }
 
 function providerDefaults(provider: ProviderDescriptor | undefined) {
@@ -254,8 +258,8 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
             ? 'Runtime and selected model verified with a safe test tool call. You can continue.'
             : 'Runtime account and selected model verified in its live catalog. You can continue.'
         });
-      } else if (!requestedModelId && preferredModel(discovered, state.providerId)) {
-        const preselected = preferredModel(discovered, state.providerId) as SetupModel;
+      } else if (!requestedModelId && preferredModel(discovered, provider)) {
+        const preselected = preferredModel(discovered, provider) as SetupModel;
         setState((current) => ({ ...current, modelId: preselected.id }));
         if (state.providerId === 'chatgpt') {
           // One-click ChatGPT: verify the preselected model right away.
@@ -553,7 +557,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
         >
           <option value="">Choose a model</option>
           {models.map((model) => <option key={model.id} value={model.id}>
-            {model.name}{/(^|\/)gpt-6-luna$/i.test(model.id) ? ' (recommended)' : model.isDefault ? ' (runtime default)' : ''}
+            {model.name}{isRecommendedModel(model.id) ? ' (recommended)' : model.isDefault ? ' (runtime default)' : ''}
           </option>)}
         </select>
       </label> : null}

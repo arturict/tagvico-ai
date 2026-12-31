@@ -3,9 +3,8 @@
 import { useMemo } from 'react';
 import { ModelPicker as Picker } from '@/components/model-picker/model-picker';
 import type { PickerModel, PickerProvider } from '@/components/model-picker/types';
+import { isRecommendedModel } from './recommended-model';
 import type { ModelDescriptor, ProviderDescriptor } from './types';
-
-const isRecommended = (modelId: string) => /(^|\/)gpt-6-luna$/i.test(modelId);
 
 /**
  * The Settings row for the model Tagvico uses for filing and chat: the shared
@@ -45,7 +44,7 @@ export function ModelPicker({
     id: model.id,
     name: model.name,
     badges: [
-      isRecommended(model.id) ? 'Recommended' : '',
+      isRecommendedModel(model.id) ? 'Recommended' : '',
       model.isDefault ? 'Default' : ''
     ].filter(Boolean)
   })), [activeProviderId, models]);

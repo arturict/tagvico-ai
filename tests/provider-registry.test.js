@@ -56,7 +56,7 @@ test('standard provider endpoints are safe prefilled defaults instead of require
   assert.equal(defaults.openrouter, 'https://openrouter.ai/api/v1');
   assert.equal(defaults.ollama, 'http://localhost:11434');
   assert.equal(defaults['ollama-cloud'], 'https://ollama.com');
-  assert.equal(defaults.opencode, 'https://opencode.ai/zen/go/v1');
+  assert.equal(defaults.opencode, 'https://opencode.ai/inference/go/openai/v1');
 });
 
 test('unknown provider instances are preserved as unavailable instead of silently masquerading as a known provider', () => {
@@ -94,20 +94,20 @@ test('normalization keeps runtime ordering, defaults and unique model IDs', () =
 
 test('model discovery bounds response bytes and normalized catalog entries', async () => {
   assert.equal(registry.normalizeModels(
-    Array.from({ length: 600 }, (_, index) => ({
+    Array.from({ length: 2_100 }, (_, index) => ({
       id: `model-${index}`,
       name: `Model ${index}`,
       isDefault: false,
       options: []
     }))
-  ).length, 500);
+  ).length, 2_000);
 
   const originalFetch = global.fetch;
   global.fetch = async () => new Response('{}', {
     status: 200,
     headers: {
       'Content-Type': 'application/json',
-      'Content-Length': String(1024 * 1024 + 1)
+      'Content-Length': String(8 * 1024 * 1024 + 1)
     }
   });
   try {
@@ -116,7 +116,7 @@ test('model discovery bounds response bytes and normalized catalog entries', asy
         registry.getProviderDefinition('compatible'),
         { COMPATIBLE_BASE_URL: 'http://provider.test/v1' }
       ),
-      /response exceeds the 1048576-byte limit/
+      /response exceeds the 8388608-byte limit/
     );
   } finally {
     global.fetch = originalFetch;
@@ -124,7 +124,7 @@ test('model discovery bounds response bytes and normalized catalog entries', asy
 
   global.fetch = async () => new Response(new ReadableStream({
     start(controller) {
-      controller.enqueue(new Uint8Array(1024 * 1024));
+      controller.enqueue(new Uint8Array(8 * 1024 * 1024));
       controller.enqueue(new Uint8Array(1));
       controller.close();
     }
@@ -138,7 +138,7 @@ test('model discovery bounds response bytes and normalized catalog entries', asy
         registry.getProviderDefinition('compatible'),
         { COMPATIBLE_BASE_URL: 'http://provider.test/v1' }
       ),
-      /response exceeds the 1048576-byte limit/
+      /response exceeds the 8388608-byte limit/
     );
   } finally {
     global.fetch = originalFetch;

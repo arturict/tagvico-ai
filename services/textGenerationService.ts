@@ -1,6 +1,8 @@
 // One short text completion from any configured text provider, independent of
 // AI_PROVIDER. The TypeSafe provider uses it for the two things a decision model
 // cannot do: write a title and name a sender that is not in the archive yet.
+import { gatewayHeaders } from './gatewayHeaders';
+import { acceptsNoReasoning, isGpt6Model, isOpenAIReasoningModel } from './openaiModelParameters';
 import providerRegistry from './providerRegistry';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
 
@@ -13,6 +15,16 @@ export function textProviderIds(): string[] {
   return providerRegistry.getProviderDefinitions()
     .filter((definition) => TEXT_ADAPTERS.has(definition.runtimeAdapter))
     .map((definition) => definition.id);
+}
+
+/**
+ * OpenAI's reasoning models refuse `max_tokens`, and their thinking counts
+ * towards the limit: without headroom a short answer comes back empty.
+ */
+function lengthLimit(model: string, maxTokens: number) {
+  if (!isOpenAIReasoningModel(model)) return { max_tokens: maxTokens };
+  if (isGpt6Model(model) && acceptsNoReasoning(model)) return { max_completion_tokens: maxTokens, reasoning_effort: 'none' };
+  return { max_completion_tokens: maxTokens + 2_000, reasoning_effort: 'low' };
 }
 
 export async function generateWith(providerId: string, prompt: string, options: { model?: string; maxTokens?: number } = {}): Promise<TextResult> {
@@ -49,8 +61,8 @@ export async function generateWith(providerId: string, prompt: string, options: 
   const apiKey = providerRegistry.secretFor(definition, environment);
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-    body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], max_tokens: options.maxTokens || 600 }),
+    headers: { 'Content-Type': 'application/json', ...gatewayHeaders(baseUrl), ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], ...lengthLimit(model, options.maxTokens || 600) }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
   if (!response.ok) throw new Error(`${definition.name} returned HTTP ${response.status}`);

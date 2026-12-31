@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const { getDefaultModel } = require('./providerCatalogService');
+
 type LoginState = {
   loginId: string;
   completed: boolean;
@@ -18,7 +20,7 @@ type ManagedLoginState = LoginState & {
   terminationPromise?: Promise<void>;
   resolveTermination?: () => void;
 };
-const appConfig = { codex: { home: process.env.CODEX_HOME || 'data/codex', model: process.env.CODEX_MODEL || 'gpt-5.4-mini' } };
+const appConfig = { codex: { home: process.env.CODEX_HOME || 'data/codex', model: process.env.CODEX_MODEL || getDefaultModel('codex') } };
 // eslint-disable-next-line no-control-regex -- strips terminal colour codes
 const ANSI = /\u001b\[[0-9;]*m/g;
 const CODEX_LOGIN_TIMEOUT_MS = Math.min(

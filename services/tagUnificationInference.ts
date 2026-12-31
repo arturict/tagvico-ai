@@ -6,6 +6,7 @@ import type {
 } from '../contracts/tagUnification';
 import { tagUnificationModelOutputSchema } from '../contracts/tagUnification';
 import providerDiscoveryService from './providerDiscoveryService';
+import { gatewayHeaders } from './gatewayHeaders';
 import providerRegistry from './providerRegistry';
 import { getEffectiveProviderEnvironment } from './settingsV3Service';
 import codexService from './codexService';
@@ -126,6 +127,7 @@ async function aiSdkAnalyze(
     const provider = sdk.createOpenAICompatible({
       name: `tagvico-${definition.id}`,
       baseURL: definition.runtimeAdapter === 'native-ollama' ? `${base}/v1` : base,
+      headers: gatewayHeaders(base),
       apiKey: providerRegistry.secretFor(definition, env) || 'tagvico'
     });
     model = provider.chatModel(input.modelId);
@@ -174,7 +176,7 @@ async function analyze(
   } else if (definition.runtimeAdapter === 'copilot-sdk') {
     output = parseJsonObject(await copilotService.generateText(
       `${prompt}\n\nReturn exactly one JSON object and no code fence.`,
-      { model: input.modelId }
+      { model: input.modelId, reasoningEffort: input.reasoningEffort }
     ));
   } else {
     output = await aiSdkAnalyze(definition, input, env, prompt);

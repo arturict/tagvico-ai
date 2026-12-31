@@ -57,8 +57,6 @@ export async function reconcile(): Promise<void> {
       () => require('./openaiService'),
       () => require('./ollamaService'),
       () => require('./customService'),
-      () => require('./azureService'),
-      () => require('./anthropicService'),
       () => require('./typesafeService')
     ];
     for (const load of providerServices) {

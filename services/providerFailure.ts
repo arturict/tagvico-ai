@@ -24,6 +24,8 @@ const UNREACHABLE = new Set([
   'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET'
 ]);
 
+const UNKNOWN_MODEL = /\b(?:unknown|no such|invalid|unsupported) model\b|\bmodel\b.{0,60}\b(?:not supported|not found|not available|no longer available|does not exist|was retired|deprecated)\b/i;
+
 function fromStatus(status: number): ProviderFailure | null {
   if (REJECTED_STATUS.has(status)) return 'rejected';
   // 403 is not final: some providers use it for one document their content
@@ -38,6 +40,8 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
   for (let depth = 0; current && depth < 6; depth += 1) {
     const { message, status, statusCode, code, cause, lastError } = current as ErrorLike;
     const known = fromStatus(Number(status ?? statusCode));
+    // Several providers answer an unknown or retired model with HTTP 400.
+    if (known === 'document' && UNKNOWN_MODEL.test(String(message ?? ''))) return 'rejected';
     if (known) return known;
     if (UNREACHABLE.has(String(code))) return 'unavailable';
     messages.push(typeof current === 'string' ? current : String(message ?? ''));
@@ -46,6 +50,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
   // The Codex and Copilot runtimes and some services only pass on text.
   const text = messages.join('\n');
   const status = /\b(?:HTTP|status(?: code)?)[ :]+(\d{3})\b/i.exec(text);
+  if (UNKNOWN_MODEL.test(text)) return 'rejected';
   if (status) return fromStatus(Number(status[1])) || 'document';
   if (/not configured|not signed in|not initialized|sign in again|invalid api key|choose an? .*model/i.test(text)) return 'rejected';
   if (/rate limit|too many requests|overloaded|timed? ?out|connection error|cannot connect|fetch failed/i.test(text)) return 'unavailable';

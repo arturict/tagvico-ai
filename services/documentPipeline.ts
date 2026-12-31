@@ -5,6 +5,7 @@
 // webhook all use it, so they follow the same rules and never work on the same
 // document at the same time.
 
+import { modelNotice } from './modelLifecycle';
 import { classifyProviderFailure, requestedWaitMs } from './providerFailure';
 
 const config = require('../config/config');
@@ -72,6 +73,11 @@ export const retryDelay = { baseMs: 2_000 };
 const MAX_RETRY_WAIT_MS = 60_000;
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+/** Adds why the saved model stopped working when its provider retired it. */
+function withModelNotice(message: string): string {
+  const notice = modelNotice(config.aiProvider, config.aiModel);
+  return notice?.retired ? `${notice.message} (${message})` : message;
+}
 const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export const scanControl: ScanControl = { running: false, stopRequested: false, startedAt: null, source: null, last: null };
@@ -233,6 +239,7 @@ async function handleDocument(
         return outcome;
       } catch (error) {
         const failure = classifyProviderFailure(error);
+        const reason = failure === 'rejected' ? withModelNotice(errorMessage(error)) : errorMessage(error);
         console.error(`[ERROR] processing document ${document.id} (attempt ${attempt}/${config.maxRetries}):`, errorMessage(error));
         if (failure !== 'rejected' && attempt < config.maxRetries) {
           if (failure === 'unavailable') await sleep(waitBeforeRetry(attempt, error));
@@ -242,10 +249,10 @@ async function handleDocument(
         // Nothing is wrong with this document, so a scan leaves it for the next
         // one. A webhook has no next run: there it must show up as failed.
         if (failure !== 'rejected' || source === 'webhook') {
-          await documentModel.addFailedDocument(document.id, document.title, 'ai_failed', 'ai', errorMessage(error));
+          await documentModel.addFailedDocument(document.id, document.title, 'ai_failed', 'ai', reason);
           await documentModel.completeRescanRequest(document.id);
         }
-        return { status: 'failed', error: errorMessage(error), ...(failure === 'document' ? {} : { provider: failure }) };
+        return { status: 'failed', error: reason, ...(failure === 'document' ? {} : { provider: failure }) };
       }
     }
   });

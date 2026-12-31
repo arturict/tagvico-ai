@@ -171,7 +171,7 @@ export async function streamCompanion(
   signal: AbortSignal,
   selection: CompanionModelSelection
 ) {
-  const model = resolveRuntimeModel(selection);
+  const model = resolveRuntimeModel(selection, context.sessionId);
   const modelRef = { providerInstanceId: model.provider, modelId: model.modelId };
   if (model.kind === 'text-adapter') {
     const stream = createUIMessageStream({

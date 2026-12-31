@@ -2,13 +2,18 @@ import { promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
 import axios from 'axios';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
-import { AzureOpenAI, OpenAI } from 'openai';
+import { OpenAI } from 'openai';
 import type { ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 import dotenv from 'dotenv';
 import { resolveDataDirectory } from './dataDirectory';
-import { chatCompletionsToolReasoningEffort, isOpenAIReasoningModel as isReasoningModel } from './openaiModelParameters';
+import {
+  chatCompletionsToolReasoningEffort,
+  isOpenAIReasoningModel as isReasoningModel,
+  toolsNeedResponsesApi
+} from './openaiModelParameters';
+import { gatewayHeaders } from './gatewayHeaders';
 const runtimeConfig = require('../config/config');
-const { normalizeProvider } = require('./providerCatalogService');
+const { getDefaultModel, normalizeProvider, OPENCODE_BASE_URL } = require('./providerCatalogService');
 
 type SetupConfig = Record<string, string>;
 const SETUP_VALIDATION_TIMEOUT_MS = 15_000;
@@ -17,6 +22,14 @@ const SETUP_VALIDATION_TIMEOUT_MS = 15_000;
 // than a hosted API call, so the setup check must not fail on a cold start.
 const OLLAMA_SETUP_VALIDATION_TIMEOUT_MS = 120_000;
 const SETUP_TOOL_NAME = 'confirm_tagvico_tool_support';
+const SETUP_TOOL_PROMPT = `Call ${SETUP_TOOL_NAME} with supported set to true.`;
+const SETUP_TOOL_DESCRIPTION = 'Confirms that the selected model can call tools required by Tagvico.';
+const SETUP_TOOL_PARAMETERS = {
+  type: 'object',
+  properties: { supported: { type: 'boolean' } },
+  required: ['supported'],
+  additionalProperties: false
+};
 const SETUP_TOOL_REASONING_TOKEN_BUDGET = 2048;
 const SETUP_TOOL_STANDARD_TOKEN_BUDGET = 64;
 
@@ -24,52 +37,36 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function tokenLimitParam(
-  model: string,
-  forceCompletionTokens = false,
-  forceStandardTokens = false
-) {
-  if (forceStandardTokens) {
-    return { max_tokens: SETUP_TOOL_STANDARD_TOKEN_BUDGET };
-  }
-  return forceCompletionTokens || isReasoningModel(model)
+function tokenLimitParam(model: string) {
+  return isReasoningModel(model)
     ? { max_completion_tokens: SETUP_TOOL_REASONING_TOKEN_BUDGET }
     : { max_tokens: SETUP_TOOL_STANDARD_TOKEN_BUDGET };
 }
 
 function toolValidationRequest(
   model: string,
-  options: {
-    forceCompletionTokens?: boolean;
-    forceStandardTokens?: boolean;
-    reasoningEffort?: boolean;
-  } = {}
+  options: { reasoningEffort?: boolean } = {}
 ) {
   const reasoningModel = isReasoningModel(model);
   return {
     model,
     messages: [{
       role: 'user' as const,
-      content: 'Call confirm_tagvico_tool_support with supported set to true.'
+      content: SETUP_TOOL_PROMPT
     }],
     tools: [{
       type: 'function' as const,
       function: {
         name: SETUP_TOOL_NAME,
-        description: 'Confirms that the selected model can call tools required by Tagvico.',
-        parameters: {
-          type: 'object',
-          properties: { supported: { type: 'boolean' } },
-          required: ['supported'],
-          additionalProperties: false
-        }
+        description: SETUP_TOOL_DESCRIPTION,
+        parameters: SETUP_TOOL_PARAMETERS
       }
     }],
     tool_choice: {
       type: 'function' as const,
       function: { name: SETUP_TOOL_NAME }
     },
-    ...tokenLimitParam(model, options.forceCompletionTokens, options.forceStandardTokens),
+    ...tokenLimitParam(model),
     ...(reasoningModel && options.reasoningEffort
       // The pinned openai 4.x types predate the "none" effort that GPT-6 Luna
       // and Sol need here; the API accepts it.
@@ -201,7 +198,27 @@ class SetupService {
     if (apiKey) {
       try {
         const openai = new OpenAI({ apiKey, timeout: SETUP_VALIDATION_TIMEOUT_MS });
-        const model = selectedModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano';
+        const model = selectedModel || process.env.OPENAI_MODEL || getDefaultModel('openai');
+        if (toolsNeedResponsesApi(model)) {
+          const answer = await openai.responses.create({
+            model,
+            input: SETUP_TOOL_PROMPT,
+            tools: [{
+              type: 'function',
+              name: SETUP_TOOL_NAME,
+              description: SETUP_TOOL_DESCRIPTION,
+              parameters: SETUP_TOOL_PARAMETERS,
+              strict: true
+            }],
+            tool_choice: { type: 'function', name: SETUP_TOOL_NAME },
+            reasoning: { effort: 'low' },
+            max_output_tokens: SETUP_TOOL_REASONING_TOKEN_BUDGET,
+            store: false
+          });
+          return answer.output.some((item) => item.type === 'function_call'
+            && item.name === SETUP_TOOL_NAME
+            && hasSupportedSetupArguments(item.arguments));
+        }
         const response = await openai.chat.completions.create(toolValidationRequest(
           model,
           { reasoningEffort: true }
@@ -220,7 +237,7 @@ class SetupService {
 
   async validateOpenRouterConfig(
     apiKey?: string,
-    model = 'openai/gpt-5.4-nano',
+    model = getDefaultModel('openrouter'),
     baseUrl = process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1'
   ): Promise<boolean> {
     if (!apiKey) {
@@ -265,6 +282,7 @@ class SetupService {
       const openai = new OpenAI({ 
         apiKey: config.apiKey, 
         baseURL: config.baseURL,
+        defaultHeaders: gatewayHeaders(config.baseURL),
         timeout: SETUP_VALIDATION_TIMEOUT_MS
       });
       const completion = await openai.chat.completions.create(toolValidationRequest(config.model));
@@ -278,7 +296,8 @@ class SetupService {
   async getOllamaModels(url: string, apiKey = '') {
     try {
       const response = await axios.get(`${url.replace(/\/$/, '')}/api/tags`, {
-        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined
+        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+        timeout: SETUP_VALIDATION_TIMEOUT_MS
       });
       return Array.isArray(response.data?.models) ? response.data.models : [];
     } catch (error) {
@@ -292,22 +311,17 @@ class SetupService {
   async validateOllamaConfig(url: string, model?: string, apiKey = '') {
     try {
       const response = await axios.post(`${url.replace(/\/$/, '')}/api/chat`, {
-        model: model || 'llama3.2',
+        model: model || getDefaultModel('ollama'),
         messages: [{
           role: 'user',
-          content: `Call ${SETUP_TOOL_NAME} with supported set to true.`
+          content: SETUP_TOOL_PROMPT
         }],
         tools: [{
           type: 'function',
           function: {
             name: SETUP_TOOL_NAME,
-            description: 'Confirms that the selected model can call tools required by Tagvico.',
-            parameters: {
-              type: 'object',
-              properties: { supported: { type: 'boolean' } },
-              required: ['supported'],
-              additionalProperties: false
-            }
+            description: SETUP_TOOL_DESCRIPTION,
+            parameters: SETUP_TOOL_PARAMETERS
           }
         }],
         stream: false,
@@ -328,46 +342,6 @@ class SetupService {
       console.error('Ollama validation error:', errorMessage(error));
       return false;
     }
-  }
-
-  async validateAzureConfig(apiKey: string, endpoint: string, deploymentName: string, apiVersion: string) {
-    console.log('Endpoint: ', endpoint);
-    if (apiKey && endpoint && deploymentName && apiVersion) {
-      try {
-        const openai = new AzureOpenAI({
-          apiKey,
-          endpoint,
-          deployment: deploymentName,
-          apiVersion,
-          timeout: SETUP_VALIDATION_TIMEOUT_MS
-        });
-        // Azure deployment names are operator-defined and need not reveal the
-        // underlying reasoning-model family.
-        let response;
-        try {
-          response = await openai.chat.completions.create(toolValidationRequest(
-            deploymentName,
-            { forceCompletionTokens: true }
-          ));
-        } catch (error) {
-          if (!/max_completion_tokens|unsupported (?:parameter|argument)|unknown (?:parameter|argument)/i.test(errorMessage(error))) {
-            throw error;
-          }
-          response = await openai.chat.completions.create(toolValidationRequest(
-            deploymentName,
-            { forceStandardTokens: true }
-          ));
-        }
-        const now = new Date();
-        const timestamp = now.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
-        console.log(`[DEBUG] [${timestamp}] OpenAI request sent`);
-        return hasSetupToolCall(response);
-      } catch (error) {
-        console.error('OpenAI validation error:', errorMessage(error));
-        return false;
-      }
-    }
-    return false;
   }
 
   async validateConfig(config: SetupConfig): Promise<boolean> {
@@ -391,7 +365,7 @@ class SetupService {
     if (aiProvider === 'openrouter') {
       const openRouterValid = await this.validateOpenRouterConfig(
         config.OPENROUTER_API_KEY || config.OPENAI_API_KEY,
-        config.OPENROUTER_MODEL || config.AI_MODEL || 'openai/gpt-6-luna',
+        config.OPENROUTER_MODEL || config.AI_MODEL || getDefaultModel('openrouter'),
         config.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1'
       );
       if (!openRouterValid) {
@@ -422,7 +396,7 @@ class SetupService {
       }
     } else if (aiProvider === 'opencode') {
       const opencodeValid = await this.validateCustomConfig(
-        config.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
+        config.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
         config.OPENCODE_API_KEY,
         config.OPENCODE_MODEL
       );
@@ -437,16 +411,6 @@ class SetupService {
       );
       if (!customValid) {
         throw new Error('Invalid OpenAI-compatible AI configuration');
-      }
-    } else if (aiProvider === 'azure') {
-      const azureValid = await this.validateAzureConfig(
-        config.AZURE_API_KEY,
-        config.AZURE_ENDPOINT,
-        config.AZURE_DEPLOYMENT_NAME,
-        config.AZURE_API_VERSION
-      );
-      if (!azureValid) {
-        throw new Error('Invalid Azure configuration');
       }
     }
 
@@ -470,10 +434,9 @@ class SetupService {
   }
 
   async saveTagPolicy(policy: SetupConfig) {
-    const current = (await this.loadConfig()) || {};
-    const next = { ...current, ...policy };
-    await this.persistConfig(next);
-    return next;
+    let saved: SetupConfig = {};
+    await this.savePartialConfig(policy, { validateCurrent: (current) => { saved = { ...current, ...policy }; } });
+    return saved;
   }
 
   async savePartialConfig(

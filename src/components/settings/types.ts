@@ -95,6 +95,8 @@ export type SettingsResponse = {
   ai: {
     activeProviderInstanceId: string;
     activeModelId: string;
+    /** Set when the provider switched the saved model off or will do so. */
+    modelNotice?: string | null;
     modelOptions: Record<string, string | boolean>;
     providers: ProviderDescriptor[];
   };

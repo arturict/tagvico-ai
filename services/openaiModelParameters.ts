@@ -3,9 +3,10 @@
  * o-series), shared by every path that sends an OpenAI model id to Chat
  * Completions or the Responses API, directly or through OpenRouter.
  *
- * Source: OpenAI's GPT-6 migration guide (developers.openai.com, checked
- * 2026-09-23). Reasoning models reject temperature, top_p and logprobs unless
- * the reasoning effort is "none"; Tagvico simply omits them for these models.
+ * Source: OpenAI's GPT-6 migration guide and the model pages under
+ * developers.openai.com/api/docs/models (checked 2026-12-31). Reasoning models
+ * reject temperature, top_p and logprobs unless the reasoning effort is
+ * "none"; Tagvico simply omits them for these models.
  */
 
 /** Model id without a routing prefix such as `openai/` (OpenRouter). */
@@ -19,16 +20,24 @@ export function isOpenAIReasoningModel(model: unknown): boolean {
   return /^gpt-(?:[5-9]|\d{2,})(?:[.-]|$)/.test(id) && !id.startsWith('gpt-5-chat');
 }
 
+/** GPT-6 and later share one set of effort values. */
 export function isGpt6Model(model: unknown): boolean {
-  return /^gpt-6(?:[.-]|$)/.test(bareModelId(model));
+  return /^gpt-(?:[6-9]|\d{2,})(?:[.-]|$)/.test(bareModelId(model));
+}
+
+/**
+ * The GPT-6 models whose pages list the effort "none". GPT-6.1 Sol, GPT-6.2 Sol
+ * and every Astra reject it, so an unknown newer model is treated the same way.
+ */
+export function acceptsNoReasoning(model: unknown): boolean {
+  return !isGpt6Model(model) || /^gpt-6(?:-luna|-sol|\.1-terra)(?:-|$)/.test(bareModelId(model));
 }
 
 /**
  * Maps Tagvico's provider-neutral AI_REASONING_EFFORT onto a value the model
  * accepts, or undefined for "auto" (let the provider default apply).
- * GPT-6 accepts none, low, medium, high, xhigh and max; "minimal" and
- * Tagvico's "ultra" are not OpenAI values, and GPT-6 Astra cannot skip
- * reasoning. Other models receive the configured value unchanged.
+ * "minimal" and Tagvico's "ultra" are not GPT-6 values, and most GPT-6 models
+ * cannot skip reasoning. Other models receive the configured value unchanged.
  */
 export function openAIReasoningEffort(model: unknown, effort: unknown): string | undefined {
   const value = String(effort || 'auto');
@@ -36,17 +45,21 @@ export function openAIReasoningEffort(model: unknown, effort: unknown): string |
   if (!isGpt6Model(model)) return value;
   if (value === 'minimal') return 'low';
   if (value === 'ultra') return 'max';
-  if (value === 'none' && bareModelId(model).startsWith('gpt-6-astra')) return 'low';
+  if (value === 'none' && !acceptsNoReasoning(model)) return 'low';
   return value;
 }
 
 /**
  * Effort for a Chat Completions request that carries tools. GPT-6 Luna and Sol
- * accept tools there only at "none"; reasoning with tools needs the Responses
- * API. Earlier reasoning models accept tools at "low".
+ * accept tools there only at "none"; earlier reasoning models accept "low".
  */
 export function chatCompletionsToolReasoningEffort(model: unknown): 'none' | 'low' {
-  return isGpt6Model(model) && !bareModelId(model).startsWith('gpt-6-astra') ? 'none' : 'low';
+  return isGpt6Model(model) && acceptsNoReasoning(model) ? 'none' : 'low';
+}
+
+/** From GPT-6.1 on, OpenAI accepts tools only on the Responses API. */
+export function toolsNeedResponsesApi(model: unknown): boolean {
+  return isGpt6Model(model) && !/^gpt-6-(?:luna|sol)(?:-|$)/.test(bareModelId(model));
 }
 
 /**

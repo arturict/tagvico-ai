@@ -40,8 +40,6 @@ const paperlessService = require('../services/paperlessService.js');
 const { loadThumbnail, normalizeDocumentId } = require('../services/thumbnailHelper');
 const openaiService = require('../services/openaiService.js');
 const ollamaService = require('../services/ollamaService.js');
-const azureService = require('../services/azureService.js');
-const anthropicService = require('../services/anthropicService.js');
 const codexService = require('../services/codexService.js');
 const codexAuthService = require('../services/codexAuthService.js');
 const chatgptPlanAuthService = require('../services/chatgptPlanAuthService.js').default;
@@ -64,6 +62,8 @@ const JWT_SECRET = getJwtSecret();
 const customService = require('../services/customService.js');
 const config = require('../config/config.js');
 const providerCatalogService = require('../services/providerCatalogService');
+const providerRegistry = require('../services/providerRegistry');
+const { getDefaultModel, OPENCODE_BASE_URL } = providerCatalogService;
 const documentPipeline = require('../services/documentPipeline');
 const { isValidApiKey } = require('../services/apiKey');
 const dashboardMetrics = require('../services/dashboardMetrics');
@@ -1565,8 +1565,6 @@ function resetRuntimeServices() {
   paperlessService.reset?.();
   openaiService.reset?.();
   ollamaService.reset?.();
-  azureService.reset?.();
-  anthropicService.reset?.();
   codexService.reset?.();
   copilotService.reset?.();
   customService.reset?.();
@@ -1635,23 +1633,23 @@ function buildConfigForSave(payload: Record<string, RequestValue>, options: Save
     OPENROUTER_BASE_URL: injectedEnvironmentValue('OPENROUTER_BASE_URL') || providerPayload.openrouterBaseUrl || currentConfig.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1',
     OPENROUTER_MODEL: providerPayload.provider === 'openrouter' ? providerPayload.selectedModel : currentConfig.OPENROUTER_MODEL || providerPayload.selectedModel,
     OPENAI_API_KEY: providerPayload.provider === 'openai' ? providerPayload.openaiApiKey : currentConfig.OPENAI_API_KEY || '',
-    OPENAI_MODEL: providerPayload.provider === 'openai' ? providerPayload.selectedModel : currentConfig.OPENAI_MODEL || 'gpt-6-luna',
-    ANTHROPIC_API_KEY: providerPayload.provider === 'anthropic' ? providerPayload.anthropicApiKey : currentConfig.ANTHROPIC_API_KEY || '',
-    ANTHROPIC_MODEL: providerPayload.provider === 'anthropic' ? providerPayload.selectedModel : currentConfig.ANTHROPIC_MODEL || 'claude-haiku-4-5',
+    OPENAI_MODEL: providerPayload.provider === 'openai' ? providerPayload.selectedModel : currentConfig.OPENAI_MODEL || getDefaultModel('openai'),
+    ANTHROPIC_API_KEY: currentConfig.ANTHROPIC_API_KEY || '',
+    ANTHROPIC_MODEL: currentConfig.ANTHROPIC_MODEL || '',
     CHATGPT_MODEL: providerPayload.provider === 'chatgpt' ? providerPayload.selectedModel : currentConfig.CHATGPT_MODEL || '',
-    CODEX_MODEL: providerPayload.provider === 'codex' ? providerPayload.selectedModel : currentConfig.CODEX_MODEL || 'gpt-5.4-mini',
+    CODEX_MODEL: providerPayload.provider === 'codex' ? providerPayload.selectedModel : currentConfig.CODEX_MODEL || getDefaultModel('codex'),
     AI_PROCESSING_MODE: ['standard', 'flex', 'batch'].includes(String(payload.aiProcessingMode)) ? String(payload.aiProcessingMode) : (currentConfig.AI_PROCESSING_MODE || 'standard'),
     OLLAMA_API_URL: providerPayload.ollamaUrl || currentConfig.OLLAMA_API_URL || 'http://localhost:11434',
     OLLAMA_API_KEY: providerPayload.provider === 'ollama' ? providerPayload.ollamaApiKey : currentConfig.OLLAMA_API_KEY || '',
-    OLLAMA_MODEL: providerPayload.provider === 'ollama' ? providerPayload.selectedModel : currentConfig.OLLAMA_MODEL || 'llama3.2',
+    OLLAMA_MODEL: providerPayload.provider === 'ollama' ? providerPayload.selectedModel : currentConfig.OLLAMA_MODEL || getDefaultModel('ollama'),
     OLLAMA_CLOUD_API_KEY: providerPayload.provider === 'ollama-cloud' ? providerPayload.ollamaCloudApiKey : currentConfig.OLLAMA_CLOUD_API_KEY || '',
     OLLAMA_CLOUD_API_URL: providerPayload.ollamaCloudUrl || currentConfig.OLLAMA_CLOUD_API_URL || 'https://ollama.com',
-    OLLAMA_CLOUD_MODEL: providerPayload.provider === 'ollama-cloud' ? providerPayload.selectedModel : currentConfig.OLLAMA_CLOUD_MODEL || 'gpt-oss:20b-cloud',
+    OLLAMA_CLOUD_MODEL: providerPayload.provider === 'ollama-cloud' ? providerPayload.selectedModel : currentConfig.OLLAMA_CLOUD_MODEL || getDefaultModel('ollama-cloud'),
     OPENCODE_API_KEY: providerPayload.provider === 'opencode' ? providerPayload.opencodeApiKey : currentConfig.OPENCODE_API_KEY || '',
-    OPENCODE_BASE_URL: providerPayload.opencodeBaseUrl || currentConfig.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
-    OPENCODE_MODEL: providerPayload.provider === 'opencode' ? providerPayload.selectedModel : currentConfig.OPENCODE_MODEL || 'deepseek-v4-flash',
+    OPENCODE_BASE_URL: providerPayload.opencodeBaseUrl || currentConfig.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
+    OPENCODE_MODEL: providerPayload.provider === 'opencode' ? providerPayload.selectedModel : currentConfig.OPENCODE_MODEL || getDefaultModel('opencode'),
     COPILOT_GITHUB_TOKEN: providerPayload.provider === 'copilot' ? providerPayload.copilotGitHubToken : currentConfig.COPILOT_GITHUB_TOKEN || '',
-    COPILOT_MODEL: providerPayload.provider === 'copilot' ? providerPayload.selectedModel : currentConfig.COPILOT_MODEL || 'gpt-5.4-mini',
+    COPILOT_MODEL: providerPayload.provider === 'copilot' ? providerPayload.selectedModel : currentConfig.COPILOT_MODEL || getDefaultModel('copilot'),
     COMPATIBLE_BASE_URL: providerPayload.compatibleBaseUrl || currentConfig.COMPATIBLE_BASE_URL || '',
     COMPATIBLE_API_KEY: providerPayload.compatibleApiKey || currentConfig.COMPATIBLE_API_KEY || '',
     COMPATIBLE_MODEL: providerPayload.provider === 'compatible' ? providerPayload.selectedModel : currentConfig.COMPATIBLE_MODEL || '',
@@ -3341,7 +3339,7 @@ router.get('/api/health', async (req: Req, res: Res) => {
  *               aiProvider:
  *                 type: string
  *                 description: Selected AI provider for document analysis
- *                 enum: ["openai", "ollama", "custom", "azure"]
+ *                 enum: ["openrouter", "openai", "chatgpt", "ollama", "ollama-cloud", "opencode", "copilot", "compatible", "codex", "typesafe"]
  *                 example: "openai"
  *               openaiKey:
  *                 type: string
@@ -3754,18 +3752,6 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
           error: 'OpenAI-compatible connection failed. Please check base URL, key, and model.'
         });
       }
-    } else if (effectiveProvider === 'azure') {
-      const isValid = await setupService.validateAzureConfig(
-        effectiveSetupConfig.AZURE_API_KEY,
-        effectiveSetupConfig.AZURE_ENDPOINT,
-        effectiveSetupConfig.AZURE_DEPLOYMENT_NAME,
-        effectiveSetupConfig.AZURE_API_VERSION
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'Azure connection failed. Please check URL, API key, deployment name, and API version.'
-        });
-      }
     }
 
     const config = buildConfigForSave(req.body, {
@@ -4143,24 +4129,11 @@ router.post('/api/compatible/models', allowDuringSetup, express.json({ limit: '8
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       return res.status(400).json({ success: false, error: 'Base URL must use HTTP or HTTPS.' });
     }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 7000);
-    try {
-      const response = await fetch(`${baseUrl}/models`, {
-        headers: req.body?.apiKey ? { Authorization: `Bearer ${String(req.body.apiKey)}` } : {},
-        signal: controller.signal
-      });
-      if (!response.ok) throw new Error(`Endpoint returned HTTP ${response.status}`);
-      const payload = await response.json() as { data?: unknown[]; models?: unknown[] };
-      const entries = Array.isArray(payload.data) ? payload.data : Array.isArray(payload.models) ? payload.models : [];
-      const models = entries.slice(0, 500).map((entry) => entry as Record<string, unknown> | null).map((entry) => ({
-        id: String(entry?.id || entry?.model || ''),
-        name: String(entry?.name || entry?.display_name || entry?.id || entry?.model || '')
-      })).filter((entry) => entry.id);
-      res.json({ success: true, models });
-    } finally {
-      clearTimeout(timeout);
-    }
+    const models = await providerRegistry.discoverOpenAIModels(providerRegistry.getProviderDefinition('compatible'), {
+      COMPATIBLE_BASE_URL: baseUrl,
+      COMPATIBLE_API_KEY: String(req.body?.apiKey || '')
+    });
+    res.json({ success: true, models: models.map(({ id, name }: { id: string; name: string }) => ({ id, name })) });
   } catch (error) {
     res.status(502).json({ success: false, error: errorMessage(error) || 'Could not load models from compatible endpoint' });
   }

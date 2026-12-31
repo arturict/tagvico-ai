@@ -55,3 +55,24 @@ test('catalog labels from the cache never contain raw HTML markup', () => {
     assert.doesNotMatch(entry.label, /[<>"'`]/);
   }
 });
+
+test('a price belongs to the provider that charges it', () => {
+  const { models, providers } = catalog.buildCatalog({
+    openai: { models: { 'gpt-6-luna': { name: 'GPT-6 Luna', cost: { input: 0.1, output: 0.5 } } } },
+    'cheap-reseller': { models: { 'gpt-6-luna': { name: 'Luna', cost: { input: 0.01, output: 0.02 } } } },
+    'free-trial': { models: { 'openai/gpt-6-luna': { name: 'Luna', cost: { input: 0, output: 0 } } } },
+    openrouter: { models: { 'mistralai/mistral-5-flash': { name: 'Mistral 5 Flash', cost: { input: 0.084, output: 0.24 } }, 'google/gemma-4-31b-it:free': { name: 'Gemma', cost: { input: 0, output: 0 } } } },
+    'ollama-cloud': { models: { 'gpt-oss:20b': { name: 'gpt-oss:20b', cost: { input: 0.07, output: 0.3 } }, 'gpt-oss:120b': { name: 'gpt-oss:120b', cost: { input: 0.15, output: 0.6 } } } }
+  });
+  assert.equal(models['gpt-6-luna'].input, 0.1, "the maker's price beats a cheaper reseller and a free listing");
+  assert.deepEqual([models['gpt-oss:20b'].input, models['gpt-oss:120b'].input], [0.07, 0.15], 'a size tag is part of the model');
+
+  fs.writeFileSync(cachePath, JSON.stringify({ fetchedAt: Date.now(), source: 'test', models, providers }));
+  delete require.cache[require.resolve('../dist/services/pricingCatalog')];
+  delete require.cache[require.resolve('../dist/services/modelPricing')];
+  const pricing = require('../dist/services/modelPricing');
+  assert.equal(pricing.resolvePrice('gpt-oss:20b-cloud', 'ollama-cloud').input, 0.07);
+  assert.equal(pricing.resolvePrice('mistralai/mistral-5-flash', 'openrouter').input, 0.084, 'a hosted Mistral model is not a free local one');
+  const free = pricing.resolvePrice('google/gemma-4-31b-it:free', 'openrouter');
+  assert.deepEqual([free.input, free.output, free.source], [0, 0, 'live']);
+});

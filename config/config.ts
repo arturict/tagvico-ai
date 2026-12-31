@@ -1,6 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const {
+  OPENCODE_BASE_URL,
   getDefaultModel,
   getEffectiveModel,
   normalizeOpenAIModel,
@@ -117,17 +118,13 @@ module.exports = {
     apiKey: process.env.OPENAI_API_KEY,
     model: normalizeOpenAIModel(process.env.OPENAI_MODEL || getDefaultModel('openai'))
   },
-  anthropic: {
-    apiKey: process.env.ANTHROPIC_API_KEY || '',
-    model: process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5'
-  },
   chatgpt: {
     // Empty: the plan's lightest listed model (see chatgptPlanService).
     model: process.env.CHATGPT_MODEL || '',
     timeoutMs: Math.max(10000, parseInt(process.env.CHATGPT_TIMEOUT_MS || '120000', 10))
   },
   codex: {
-    model: process.env.CODEX_MODEL || 'gpt-5.4-mini',
+    model: process.env.CODEX_MODEL || getDefaultModel('codex'),
     home: process.env.CODEX_HOME || path.join(dataDir, 'codex'),
     timeoutMs: Math.max(10000, parseInt(process.env.CODEX_TIMEOUT_MS || '120000', 10))
   },
@@ -183,7 +180,7 @@ module.exports = {
   },
   opencode: {
     apiKey: process.env.OPENCODE_API_KEY || '',
-    apiUrl: process.env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
+    apiUrl: process.env.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
     model: process.env.OPENCODE_MODEL || getDefaultModel('opencode')
   },
   copilot: {
@@ -209,12 +206,6 @@ module.exports = {
     apiUrl: process.env.COMPATIBLE_BASE_URL || process.env.CUSTOM_BASE_URL || '',
     apiKey: process.env.COMPATIBLE_API_KEY || process.env.CUSTOM_API_KEY || '',
     model: process.env.COMPATIBLE_MODEL || process.env.CUSTOM_MODEL || ''
-  },
-  azure: {
-    apiKey: process.env.AZURE_API_KEY || '',
-    endpoint: process.env.AZURE_ENDPOINT || '',
-    deploymentName: process.env.AZURE_DEPLOYMENT_NAME || '',
-    apiVersion: process.env.AZURE_API_VERSION || '2023-05-15'
   },
   customFields: process.env.CUSTOM_FIELDS || '',
   aiProvider: normalizeProvider(process.env.AI_PROVIDER || 'openrouter'),
