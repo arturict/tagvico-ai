@@ -2,7 +2,7 @@ import { promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
 import axios from 'axios';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
-import { OpenAI } from 'openai';
+import type { ClientOptions, OpenAI } from 'openai';
 import type { ChatCompletionReasoningEffort } from 'openai/resources/chat/completions';
 import dotenv from 'dotenv';
 import { resolveDataDirectory } from './dataDirectory';
@@ -32,6 +32,9 @@ const SETUP_TOOL_PARAMETERS = {
 };
 const SETUP_TOOL_REASONING_TOKEN_BUDGET = 2048;
 const SETUP_TOOL_STANDARD_TOKEN_BUDGET = 64;
+
+// Only setup talks to OpenAI from here; loading the SDK for every start is not worth it.
+const openAiClient = (options: ClientOptions): OpenAI => new (require('openai').OpenAI)(options);
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -197,7 +200,7 @@ class SetupService {
   async validateOpenAIConfig(apiKey?: string, selectedModel?: string): Promise<boolean> {
     if (apiKey) {
       try {
-        const openai = new OpenAI({ apiKey, timeout: SETUP_VALIDATION_TIMEOUT_MS });
+        const openai = openAiClient({ apiKey, timeout: SETUP_VALIDATION_TIMEOUT_MS });
         const model = selectedModel || process.env.OPENAI_MODEL || getDefaultModel('openai');
         if (toolsNeedResponsesApi(model)) {
           const answer = await openai.responses.create({
@@ -245,7 +248,7 @@ class SetupService {
     }
 
     try {
-      const openai = new OpenAI({
+      const openai = openAiClient({
         apiKey,
         baseURL: baseUrl,
         timeout: SETUP_VALIDATION_TIMEOUT_MS,
@@ -279,7 +282,7 @@ class SetupService {
       hasApiKey: Boolean(apiKey)
     });
     try {
-      const openai = new OpenAI({ 
+      const openai = openAiClient({ 
         apiKey: config.apiKey, 
         baseURL: config.baseURL,
         defaultHeaders: gatewayHeaders(config.baseURL),

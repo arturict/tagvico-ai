@@ -38,8 +38,7 @@ const { describePaperlessConnectionError } = require('../services/connectionHint
 const setupService = require('../services/setupService.js');
 const paperlessService = require('../services/paperlessService.js');
 const { loadThumbnail, normalizeDocumentId } = require('../services/thumbnailHelper');
-const openaiService = require('../services/openaiService.js');
-const ollamaService = require('../services/ollamaService.js');
+const providerRuntimeResolver = require('../services/providerRuntimeResolver');
 const codexService = require('../services/codexService.js');
 const codexAuthService = require('../services/codexAuthService.js');
 const chatgptPlanAuthService = require('../services/chatgptPlanAuthService.js').default;
@@ -59,7 +58,6 @@ const { resolveDataDirectory } = require('../services/dataDirectory');
 const { allowsMutationOrigin } = require('../services/csrfOrigin');
 const { isLocalProxyRequest } = require('../services/proxyAddress');
 const JWT_SECRET = getJwtSecret();
-const customService = require('../services/customService.js');
 const config = require('../config/config.js');
 const providerCatalogService = require('../services/providerCatalogService');
 const providerRegistry = require('../services/providerRegistry');
@@ -97,7 +95,6 @@ function packageVersion(): string {
 type SetupProviderStatus = { ok: boolean; models: string[]; error?: string };
 interface NamedItem { id: number; name: string; model?: string; size?: number; modified_at?: string }
 interface SaveOptions { currentConfig?: Record<string, string | undefined>; apiToken?: string; jwtToken?: string; processedCustomFields?: UnknownRecord[] }
-interface TokenMetric { promptTokens: number; completionTokens: number; totalTokens: number }
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -904,7 +901,8 @@ router.get('/api/history', async (req: Req, res: Res) => {
       limit: length,
       offset: start
     });
-    const allTags = await paperlessService.getTags();
+    const shownTags = historyPage.rows.flatMap((doc: UnknownRecord) => JSON.parse(String(doc.tags || '[]')).map(Number));
+    const allTags = await paperlessService.cachedTags(shownTags);
     const tagMap = new Map<number, NamedItem>(allTags.map((tag: NamedItem) => [tag.id, tag]));
 
     const filteredDocs = historyPage.rows.map((doc: UnknownRecord) => {
@@ -939,14 +937,13 @@ router.get('/api/history', async (req: Req, res: Res) => {
 
 router.get('/api/history/filters', async (_req: Req, res: Res) => {
   try {
-    const [allTags, historyDocuments] = await Promise.all([
-      paperlessService.getTags(),
-      documentModel.getAllHistory()
+    const [allTags, correspondents] = await Promise.all([
+      paperlessService.cachedTags(),
+      documentModel.getHistoryCorrespondents()
     ]);
-    const allCorrespondents = [...new Set<string>(
-      historyDocuments.map((doc: UnknownRecord) => String(doc.correspondent || '')).filter(Boolean)
-    )].sort((left, right) => left.localeCompare(right));
-    res.json({ tags: allTags, correspondents: allCorrespondents });
+    const byName = new Intl.Collator().compare;
+    allTags.sort((left: NamedItem, right: NamedItem) => byName(left.name, right.name));
+    res.json({ tags: allTags, correspondents: correspondents.sort(byName) });
   } catch (error) {
     console.error('[ERROR] loading history filters:', error);
     res.status(500).json({ error: 'Error loading history filters' });
@@ -1252,8 +1249,7 @@ router.get('/api/review/progress', isAuthenticated, (req: Req, res: Res) => {
  */
 router.post('/api/reset-all-documents', async (req: Req, res: Res) => {
   try {
-    const history = await documentModel.getAllHistory();
-    const ids = [...new Set(history.map((row: UnknownRecord) => Number(row.document_id)).filter(Number.isInteger))];
+    const ids = await documentModel.getHistoryDocumentIds();
     const queued = [];
     for (const id of ids) {
       if (await documentModel.requestRescan(id, 'history-bulk')) queued.push(id);
@@ -1563,11 +1559,7 @@ function persistWriteMode(payload: UnknownRecord, ensureDefault = false) {
 
 function resetRuntimeServices() {
   paperlessService.reset?.();
-  openaiService.reset?.();
-  ollamaService.reset?.();
-  codexService.reset?.();
-  copilotService.reset?.();
-  customService.reset?.();
+  providerRuntimeResolver.resetRuntimeServices();
 }
 
 async function provisionControlledTags() {
@@ -2614,7 +2606,7 @@ async function loadDashboardSummary() {
     correspondentCount,
     documentCount,
     processedDocumentCount,
-    metrics,
+    tokens,
     processingTimeStats,
     tokenDistribution,
     documentTypes
@@ -2623,16 +2615,13 @@ async function loadDashboardSummary() {
     paperlessService.getCorrespondentCount(),
     paperlessService.getDocumentCount(),
     documentModel.getProcessedDocumentsCount(),
-    documentModel.getMetrics() as Promise<TokenMetric[]>,
+    documentModel.getTokenTotals(),
     documentModel.getProcessingTimeStats(),
     documentModel.getTokenDistribution(),
     documentModel.getDocumentTypeStats()
   ]);
 
-  const averagePromptTokens = metrics.length > 0 ? Math.round(metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.promptTokens, 0) / metrics.length) : 0;
-  const averageCompletionTokens = metrics.length > 0 ? Math.round(metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.completionTokens, 0) / metrics.length) : 0;
-  const averageTotalTokens = metrics.length > 0 ? Math.round(metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.totalTokens, 0) / metrics.length) : 0;
-  const tokensOverall = metrics.length > 0 ? metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.totalTokens, 0) : 0;
+  const average = (sum: number) => tokens.count ? Math.round(sum / tokens.count) : 0;
 
   const paperless_data = {
     tagCount,
@@ -2644,11 +2633,11 @@ async function loadDashboardSummary() {
     documentTypes
   };
   const openai_data = {
-    averagePromptTokens,
-    averageCompletionTokens,
-    averageTotalTokens,
-    tokensOverall,
-    metricCount: metrics.length,
+    averagePromptTokens: average(tokens.prompt),
+    averageCompletionTokens: average(tokens.completion),
+    averageTotalTokens: average(tokens.total),
+    tokensOverall: tokens.total,
+    metricCount: tokens.count,
     model: configFile.aiModel,
     provider: configFile.aiProvider
   };
@@ -4222,7 +4211,7 @@ router.post('/api/tags/unmanaged/cleanup', express.json(), async (req: Req, res:
 
 router.get('/api/tag-exceptions', async (req: Req, res: Res) => {
   const rows = tagExceptionService.list(String(req.query.status || 'pending'));
-  const tagNames = new Map<number, string>((await paperlessService.getTags()).map((tag: NamedItem) => [Number(tag.id), tag.name]));
+  const tagNames = new Map<number, string>((await paperlessService.cachedTags()).map((tag: NamedItem) => [Number(tag.id), tag.name]));
   const valid = new Set(tagGroupService.getConfig().vocabulary.map(tagGroupService.normalizeTag));
   const enriched = await Promise.all(rows.map(async (row: UnknownRecord) => {
     try {

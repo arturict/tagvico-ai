@@ -574,13 +574,12 @@ const documentModel = {
     }
   },
 
-  async getMetrics() {
-    try {
-      return db.prepare('SELECT * FROM openai_metrics').all();
-    } catch (error) {
-      console.error('[ERROR] getting metrics:', error);
-      return [];
-    }
+  async getTokenTotals(): Promise<{ count: number; prompt: number; completion: number; total: number }> {
+    return db.prepare(`
+      SELECT COUNT(*) AS count, COALESCE(SUM(promptTokens), 0) AS prompt,
+        COALESCE(SUM(completionTokens), 0) AS completion, COALESCE(SUM(totalTokens), 0) AS total
+      FROM openai_metrics
+    `).get();
   },
 
   async getProcessedDocuments() {
@@ -896,13 +895,12 @@ const documentModel = {
     }
   },
 
-  async getAllHistory() {
-    try {
-      return db.prepare('SELECT * FROM history_documents').all();
-    } catch (error) {
-      console.error('[ERROR] getting history:', error);
-      return [];
-    }
+  async getHistoryCorrespondents(): Promise<string[]> {
+    return db.prepare(`SELECT DISTINCT correspondent FROM history_documents WHERE correspondent <> ''`).pluck().all();
+  },
+
+  async getHistoryDocumentIds(): Promise<number[]> {
+    return db.prepare('SELECT DISTINCT document_id FROM history_documents').pluck().all();
   },
 
   async getHistoryDocumentsCount() {
@@ -1329,10 +1327,10 @@ const documentModel = {
     try {
       return db.prepare(`
         SELECT 
-          strftime('%H', processed_at) as hour,
+          strftime('%H', processed_at, 'localtime') as hour,
           COUNT(*) as count
         FROM processed_documents 
-        WHERE date(processed_at) = date('now')
+        WHERE date(processed_at, 'localtime') = date('now', 'localtime')
         GROUP BY hour
         ORDER BY hour
       `).all();

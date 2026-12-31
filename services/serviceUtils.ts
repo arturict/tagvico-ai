@@ -1,175 +1,34 @@
-const tiktoken = require('tiktoken');
+// services/serviceUtils.ts
+//
+// Token counting for the TOKEN_LIMIT guard. The limit is a budget the user
+// sets, far below what the models accept, so an estimate is enough and the
+// same rule works for every provider.
 
-function getErrorMessage(error: unknown): string {
-    if (error instanceof Error) return error.message;
-    return String(error);
+const CHARACTERS_PER_TOKEN = 4;
+const TOKENS_PER_MESSAGE = 4;
+
+function calculateTokens(text: string): number {
+  return Math.ceil(text.length / CHARACTERS_PER_TOKEN);
 }
 
-// Map non-OpenAI models to compatible OpenAI encodings or use estimation
-function getCompatibleModel(model: string | undefined | null): string | null {
-    const normalizedModel: string = String(model || '').split('/').pop() || '';
-    const openaiModels = [
-        // GPT-4o family
-        'gpt-4o', 'chatgpt-4o-latest', 'gpt-4o-mini', 'gpt-4o-audio-preview',
-        'gpt-4o-audio-preview-2024-12-17', 'gpt-4o-audio-preview-2024-10-01',
-        'gpt-4o-mini-audio-preview', 'gpt-4o-mini-audio-preview-2024-12-17',
-        
-        // GPT-4.1 family
-        'gpt-4.1', 'gpt-4.1-mini', 'gpt-4.1-nano',
-        
-        // GPT-3.5 family
-        'gpt-3.5-turbo', 'gpt-3.5-turbo-16k', 'gpt-3.5-turbo-instruct',
-        
-        // GPT-4 family
-        'gpt-4', 'gpt-4-32k', 'gpt-4-1106-preview', 'gpt-4-0125-preview',
-        'gpt-4-turbo-2024-04-09', 'gpt-4-turbo', 'gpt-4-turbo-preview',
-        
-        // GPT-4.5 family
-        'gpt-4.5-preview-2025-02-27', 'gpt-4.5-preview', 'gpt-4.5',
-        
-        // O-series models
-        'o1', 'o1-2024-12-17', 'o1-preview', 'o1-mini', 'o3-mini', 'o3', 'o4-mini',
-        
-        // Legacy models that tiktoken might support
-        'text-davinci-003', 'text-davinci-002'
-    ];
-    
-    // If it's a known OpenAI model, return as-is
-    if (openaiModels.some(openaiModel => normalizedModel.includes(openaiModel))) {
-        return normalizedModel;
-    }
-    
-    // For all other models (Llama, Claude, etc.), return null to use estimation
-    return null;
+/** Tokens of a system prompt and the prompts sent with it. */
+function calculateTotalPromptTokens(systemPrompt: string, additionalPrompts: (string | null | undefined)[] = []): number {
+  const prompts = [systemPrompt, ...additionalPrompts.filter((prompt): prompt is string => Boolean(prompt))];
+  return prompts.reduce((total, prompt) => total + calculateTokens(prompt) + TOKENS_PER_MESSAGE, 0);
 }
 
-// Estimate tokens for non-OpenAI models using character-based approximation
-function estimateTokensForNonOpenAI(text: string): number {
-    // Rough approximation: 1 token ≈ 4 characters for most models
-    // This is conservative and works reasonably well for Llama models
-    return Math.ceil(text.length / 4);
-}
-
-// Calculate tokens for a given text
-async function calculateTokens(text: string, model: string = process.env.OPENAI_MODEL || "gpt-4o-mini"): Promise<number> {
-    try {
-        const compatibleModel = getCompatibleModel(model);
-        
-        if (!compatibleModel) {
-            // Non-OpenAI model - use character-based estimation
-            console.log(`[DEBUG] Using character-based token estimation for model: ${model}`);
-            return estimateTokensForNonOpenAI(text);
-        }
-        
-        // OpenAI model - use tiktoken
-        const tokenizer = tiktoken.encoding_for_model(compatibleModel);
-        const tokens = tokenizer.encode(text);
-        const tokenCount = tokens.length;
-        tokenizer.free();
-        
-        return tokenCount;
-        
-    } catch (error) {
-        console.warn(`[WARNING] Tiktoken failed for model ${model}, falling back to character estimation:`, getErrorMessage(error));
-        return estimateTokensForNonOpenAI(text);
-    }
-}
-
-// Calculate total tokens for a system prompt and additional prompts
-async function calculateTotalPromptTokens(
-    systemPrompt: string,
-    additionalPrompts: (string | null | undefined)[] = [],
-    model: string = process.env.OPENAI_MODEL || "gpt-4o-mini"
-): Promise<number> {
-    let totalTokens = 0;
-
-    // Count tokens for system prompt
-    totalTokens += await calculateTokens(systemPrompt, model);
-
-    // Count tokens for additional prompts
-    for (const prompt of additionalPrompts) {
-        if (prompt) { // Only count if prompt exists
-            totalTokens += await calculateTokens(prompt, model);
-        }
-    }
-
-    // Add tokens for message formatting (approximately 4 tokens per message)
-    const messageCount = 1 + additionalPrompts.filter(p => p).length; // Count system + valid additional prompts
-    totalTokens += messageCount * 4;
-
-    return totalTokens;
-}
-
-// Truncate text to fit within token limit
-async function truncateToTokenLimit(text: string, maxTokens: number, model: string = process.env.OPENAI_MODEL || "gpt-4o-mini"): Promise<string> {
-    try {
-        const compatibleModel = getCompatibleModel(model);
-        
-        if (!compatibleModel) {
-            // Non-OpenAI model - use character-based estimation
-            console.log(`[DEBUG] Using character-based truncation for model: ${model}`);
-            
-            const estimatedTokens = estimateTokensForNonOpenAI(text);
-            
-            if (estimatedTokens <= maxTokens) {
-                return text;
-            }
-            
-            // Truncate based on character estimation (conservative approach)
-            const maxChars = maxTokens * 4; // 4 chars per token approximation
-            const truncatedText = text.substring(0, maxChars);
-            
-            // Try to break at a word boundary if possible
-            const lastSpaceIndex = truncatedText.lastIndexOf(' ');
-            if (lastSpaceIndex > maxChars * 0.8) { // Only if we don't lose too much text
-                return truncatedText.substring(0, lastSpaceIndex);
-            }
-            
-            return truncatedText;
-        }
-        
-        // OpenAI model - use tiktoken
-        const tokenizer = tiktoken.encoding_for_model(compatibleModel);
-        const tokens = tokenizer.encode(text);
-      
-        if (tokens.length <= maxTokens) {
-            tokenizer.free();
-            return text;
-        }
-      
-        const truncatedTokens = tokens.slice(0, maxTokens);
-        // tiktoken decodes to UTF-8 bytes, and the cut can fall inside a
-        // character, so drop an incomplete character at the end.
-        const truncatedText = new TextDecoder().decode(tokenizer.decode(truncatedTokens)).replace(/\uFFFD+$/, '');
-        tokenizer.free();
-
-        return truncatedText;
-        
-    } catch (error) {
-        console.warn(`[WARNING] Token truncation failed for model ${model}, falling back to character estimation:`, getErrorMessage(error));
-        
-        // Fallback to character-based estimation
-        const estimatedTokens = estimateTokensForNonOpenAI(text);
-        
-        if (estimatedTokens <= maxTokens) {
-            return text;
-        }
-        
-        const maxChars = maxTokens * 4;
-        const truncatedText = text.substring(0, maxChars);
-        
-        // Try to break at a word boundary if possible
-        const lastSpaceIndex = truncatedText.lastIndexOf(' ');
-        if (lastSpaceIndex > maxChars * 0.8) {
-            return truncatedText.substring(0, lastSpaceIndex);
-        }
-        
-        return truncatedText;
-    }
+/** Shortens a text to a token budget, at a space if one is close to the end. */
+function truncateToTokenLimit(text: string, maxTokens: number): string {
+  if (calculateTokens(text) <= maxTokens) return text;
+  const cut = text.slice(0, Math.max(0, maxTokens) * CHARACTERS_PER_TOKEN)
+    // Do not leave half of a character that takes two code units.
+    .replace(/[\uD800-\uDBFF]$/, '');
+  const lastSpace = cut.lastIndexOf(' ');
+  return lastSpace > cut.length * 0.8 ? cut.slice(0, lastSpace) : cut;
 }
 
 module.exports = {
-    calculateTokens,
-    calculateTotalPromptTokens,
-    truncateToTokenLimit
+  calculateTokens,
+  calculateTotalPromptTokens,
+  truncateToTokenLimit
 };

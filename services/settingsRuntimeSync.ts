@@ -51,21 +51,7 @@ export async function reconcile(): Promise<void> {
       // until the next restart.
       require('./paperlessService').reset();
     }
-    // Provider clients capture the key and address they were created with.
-    // Dropping them is cheap and makes a saved provider change take effect now.
-    const providerServices: Array<() => { reset?: () => void }> = [
-      () => require('./openaiService'),
-      () => require('./ollamaService'),
-      () => require('./customService'),
-      () => require('./typesafeService')
-    ];
-    for (const load of providerServices) {
-      try {
-        load().reset?.();
-      } catch (error) {
-        console.warn('[Settings] Could not refresh a provider client:', error instanceof Error ? error.message : String(error));
-      }
-    }
+    require('./providerRuntimeResolver').resetRuntimeServices();
     for (const listener of listeners) {
       try {
         await listener();

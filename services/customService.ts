@@ -140,7 +140,7 @@ class CustomOpenAIService {
         { customPrompt, externalData: validatedExternalApiData }
       );
 
-      const totalPromptTokens = await calculateTotalPromptTokens(systemPrompt, [], model);
+      const totalPromptTokens = calculateTotalPromptTokens(systemPrompt);
 
       const maxTokens = Number(config.tokenLimit);
       const reservedTokens = totalPromptTokens + Number(config.responseTokens);
@@ -156,7 +156,7 @@ class CustomOpenAIService {
       console.log(`[DEBUG] Use existing data: ${config.useExistingData}, Restrictions applied based on useExistingData setting`);
       console.log(`[DEBUG] External API data: ${validatedExternalApiData ? 'included' : 'none'}`);
 
-      const truncatedContent = await truncateToTokenLimit(content, availableTokens, model);
+      const truncatedContent = truncateToTokenLimit(content, availableTokens);
 
       // console.log('######################################################################');
       // console.log(`[DEBUG] Content length: ${content.length}, Truncated content length: ${truncatedContent.length}`);
@@ -261,11 +261,11 @@ class CustomOpenAIService {
       : String(apiData);
 
     // Calculate tokens for the data
-      const dataTokens = await calculateTokens(dataString, this.model);
+      const dataTokens = calculateTokens(dataString);
 
     if (dataTokens > maxTokens) {
       console.warn(`[WARNING] External API data (${dataTokens} tokens) exceeds limit (${maxTokens}), truncating`);
-      return await truncateToTokenLimit(dataString, maxTokens, this.model);
+      return truncateToTokenLimit(dataString, maxTokens);
     }
 
     console.log(`[DEBUG] External API data validated: ${dataTokens} tokens`);
@@ -293,7 +293,7 @@ class CustomOpenAIService {
       }
 
       // Calculate total prompt tokens including musthavePrompt
-      const totalPromptTokens = await calculateTotalPromptTokens(
+      const totalPromptTokens = calculateTotalPromptTokens(
         prompt + musthavePrompt // Combined system prompt
       );
 
@@ -303,7 +303,7 @@ class CustomOpenAIService {
       const availableTokens = maxTokens - reservedTokens;
 
       // Truncate content if necessary
-      const truncatedContent = await truncateToTokenLimit(content, availableTokens);
+      const truncatedContent = truncateToTokenLimit(content, availableTokens);
 
       // Make API request
       const response = await this.createCompletion({

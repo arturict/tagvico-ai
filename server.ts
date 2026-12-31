@@ -33,7 +33,7 @@ const { createRateLimiter } = require('./services/rateLimiter');
 const { blockLegacyPublicImages, removeLegacyPublicThumbnailCache } = require('./services/staticPathSecurity');
 const telemetryService = require('./services/telemetryService');
 const telegramBotService = require('./services/telegramBotService');
-const discordBotService = require('./services/discordBotService');
+const settingsRuntimeSync = require('./services/settingsRuntimeSync');
 const actionSyncService = require('./services/actionSyncService');
 
 // Each logger also copies everything written to the console into its file.
@@ -50,6 +50,20 @@ new Logger({
   timestamp: true,
   maxFileSize: 1024 * 1024 * 10
 });
+
+// discord.js is large, so the bot is loaded when it is first switched on. After
+// that it follows the settings by itself.
+let discordBotService: { start(): void; stop(): Promise<void> } | null = null;
+function startDiscordBot() {
+  if (discordBotService || config.discord?.enabled !== 'yes') return;
+  try {
+    const service: { start(): void; stop(): Promise<void> } = require('./services/discordBotService');
+    discordBotService = service;
+    service.start();
+  } catch (error) {
+    console.warn('[Discord] Bot startup error (server continues):', errorMessage(error));
+  }
+}
 
 const app = express();
 
@@ -385,7 +399,7 @@ async function gracefulShutdown(signal: NodeJS.Signals) {
   try {
     await Promise.all([
       telegramBotService.stop(),
-      discordBotService.stop(),
+      discordBotService?.stop(),
     ]);
     console.log('[DEBUG] Closing database...');
     await documentModel.closeDatabase();
@@ -433,9 +447,8 @@ async function startServer() {
       console.log(`Server running on port ${port}`);
       telemetryService.start();
       telegramBotService.start();
-      try { discordBotService.start(); } catch (error) {
-        console.warn('[Discord] Bot startup error (server continues):', error instanceof Error ? error.message : String(error));
-      }
+      startDiscordBot();
+      settingsRuntimeSync.onSettingsChange(startDiscordBot);
       startScanning();
     });
   } catch (error) {

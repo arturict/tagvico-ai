@@ -5,7 +5,6 @@ import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
 const config = require('../config/config');
  
 const triggerTagPolicy = require('./triggerTagPolicy');
-import { parse, isValid, parseISO, format } from 'date-fns';
  
 const { compareMetadata } = require('./metadataDiff');
 
@@ -29,6 +28,9 @@ function errorResponse(error: unknown): { status?: number; headers?: unknown; da
   }
   return {};
 }
+
+/** A deleted tag stays in the history, so look for an unknown one at most this often. */
+const DISPLAY_REFRESH_MS = 30_000;
 
 class PaperlessService {
   client: AxiosClient;
@@ -64,10 +66,14 @@ class PaperlessService {
   /** The date as Paperless expects it, or null when the text is not a date. */
   normalizeDocumentDate(value: unknown): string | null {
     const text = String(value || '').trim();
-    for (const date of [parseISO(text), parse(text, 'dd.MM.yyyy', new Date()), parse(text, 'dd-MM-yyyy', new Date())]) {
-      if (isValid(date)) return format(date, 'yyyy-MM-dd');
-    }
-    return null;
+    const iso = /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ].*)?)?)?$/.exec(text);
+    const dayFirst = /^(\d{1,2})[.-](\d{1,2})[.-](\d{4})$/.exec(text);
+    const [year, month = '01', day = '01'] = iso ? iso.slice(1) : dayFirst ? dayFirst.slice(1).reverse() : [];
+    if (!year) return null;
+    const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    // An impossible day such as 31 February moves to another date.
+    const parsed = new Date(`${date}T00:00:00Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(date) ? date : null;
   }
 
   /**
@@ -114,6 +120,21 @@ class PaperlessService {
     if (this.tagCache.size === 0 || (now - this.lastTagRefresh) > this.CACHE_LIFETIME) {
       await this.refreshTagCache();
     }
+  }
+
+  /**
+   * Tags for display, without asking Paperless every time. Pass the ids that
+   * are about to be shown: one the cache does not know yet refreshes it.
+   */
+  async cachedTags(shownIds: number[] = []): Promise<NamedResource[]> {
+    this.initialize();
+    await this.ensureTagCache();
+    const tags = [...this.tagCache.values()];
+    const known = new Set(tags.map((tag) => tag.id));
+    const outdated = Date.now() - this.lastTagRefresh > DISPLAY_REFRESH_MS;
+    if (!outdated || shownIds.every((id) => known.has(id))) return tags;
+    await this.refreshTagCache();
+    return [...this.tagCache.values()];
   }
 
   clearTagCache() {

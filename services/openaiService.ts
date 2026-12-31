@@ -122,7 +122,7 @@ class OpenAIService extends ProviderAdapter {
         { customPrompt, externalData: validatedExternalApiData }
       );
 
-      const totalPromptTokens = await calculateTotalPromptTokens(systemPrompt, [], model);
+      const totalPromptTokens = calculateTotalPromptTokens(systemPrompt);
 
       const maxTokens = Number(config.tokenLimit);
       const reservedTokens = totalPromptTokens + Number(config.responseTokens);
@@ -138,7 +138,7 @@ class OpenAIService extends ProviderAdapter {
       console.log(`[DEBUG] Use existing data: ${config.useExistingData}, Restrictions applied based on useExistingData setting`);
       console.log(`[DEBUG] External API data: ${validatedExternalApiData ? 'included' : 'none'}`);
 
-      const truncatedContent = await truncateToTokenLimit(content, availableTokens, model);
+      const truncatedContent = truncateToTokenLimit(content, availableTokens);
 
 
       const userMessage = {
@@ -242,11 +242,11 @@ class OpenAIService extends ProviderAdapter {
       : String(apiData);
 
     // Calculate tokens for the data
-    const dataTokens = await calculateTokens(dataString, this.configuredModel());
+    const dataTokens = calculateTokens(dataString);
 
     if (dataTokens > maxTokens) {
       console.warn(`[WARNING] External API data (${dataTokens} tokens) exceeds limit (${maxTokens}), truncating`);
-      return await truncateToTokenLimit(dataString, maxTokens, this.configuredModel());
+      return truncateToTokenLimit(dataString, maxTokens);
     }
 
     console.log(`[DEBUG] External API data validated: ${dataTokens} tokens`);
@@ -274,7 +274,7 @@ class OpenAIService extends ProviderAdapter {
       }
 
       // Calculate total prompt tokens including musthavePrompt
-      const totalPromptTokens = await calculateTotalPromptTokens(
+      const totalPromptTokens = calculateTotalPromptTokens(
         prompt + musthavePrompt // Combined system prompt
       );
 
@@ -284,7 +284,7 @@ class OpenAIService extends ProviderAdapter {
       const availableTokens = maxTokens - reservedTokens;
 
       // Truncate content if necessary
-      const truncatedContent = await truncateToTokenLimit(content, availableTokens);
+      const truncatedContent = truncateToTokenLimit(content, availableTokens);
       const model = this.configuredModel();
       // Make API request
       const responsePayload: Record<string, unknown> = {
