@@ -803,7 +803,9 @@ const documentModel = {
     }
   },
 
-  async saveOriginalSnapshot(documentId: number, snapshot: OriginalSnapshot = {}) {
+  /** Keeps the first snapshot of a document, unless `replace` says the old one is from another Paperless. */
+  async saveOriginalSnapshot(documentId: number, snapshot: OriginalSnapshot = {}, { replace = false } = {}) {
+    if (replace) db.prepare('DELETE FROM original_documents WHERE document_id = ?').run(documentId);
     const tags = JSON.stringify(snapshot.tags || []);
     const customFields = JSON.stringify(snapshot.custom_fields || []);
     const snapshotJson = JSON.stringify(snapshot);
@@ -1197,6 +1199,16 @@ const documentModel = {
         SELECT document_id FROM review_suggestions
       )
     `).all().map((row: { document_id: number | string }) => Number(row.document_id));
+  },
+
+  /** When each local record of a document was made. */
+  async getLocalRecordTimes(documentId: number): Promise<string[]> {
+    const tables = {
+      processed_documents: 'processed_at', history_documents: 'created_at', original_documents: 'created_at', ocr_queue: 'added_at',
+      failed_documents: 'failed_at', ignored_documents: 'created_at', rescan_requests: 'requested_at', review_suggestions: 'created_at'
+    };
+    return Object.entries(tables).flatMap(([table, column]) =>
+      db.prepare(`SELECT DISTINCT ${column} FROM ${table} WHERE document_id = ?`).pluck().all(documentId));
   },
 
   async purgeLocalDocument(documentId: number) {
