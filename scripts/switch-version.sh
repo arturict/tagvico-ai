@@ -4,32 +4,34 @@
 #   /path/to/tagvico-ai/scripts/switch-version.sh blood    the Blood version (pre-alpha)
 #   /path/to/tagvico-ai/scripts/switch-version.sh node     back to the current version
 #   /path/to/tagvico-ai/scripts/switch-version.sh status
-# It only adds or removes docker-compose.blood.yml in COMPOSE_FILE in .env. Data, settings, port
-# and address stay the same. Before going to Blood it copies the data folder.
+# Data, settings, port and address stay the same. Before going to Blood it copies the data and
+# compares the copy. It reports success only after the new version answered; if anything goes
+# wrong before that, the version that ran before runs again. What stays is one setting:
+# docker-compose.blood.yml in COMPOSE_FILE in .env.
 set -eu
 
+service=tagvico-ai
+patience=${TAGVICO_SWITCH_TIMEOUT:-180}
 source=$(cd "$(dirname "$0")/.." && pwd)
 overlay=docker-compose.blood.yml
 [ "$source" = "$PWD" ] || overlay=$source/$overlay
 
+refuse() { echo "$1 Nothing was changed." >&2; exit 1; }
 saved() { [ -f .env ] && sed -n "s/^$1=//p" .env | tail -n 1 | tr -d "\"'" || true; }
-# Replaces one setting of .env and keeps every other line and the file's permissions.
+
+# Replaces one setting of .env and keeps every other line, the owner and the permissions. The
+# new file is complete before it takes the place of the old one.
 save() {
-  touch .env
-  rest=$(grep -v "^$1=" .env || true)
-  { [ -z "$rest" ] || printf '%s\n' "$rest"; [ -z "$2" ] || printf '%s=%s\n' "$1" "$2"; } > .env.switch
-  cat .env.switch > .env
-  rm -f .env.switch
+  file=$(readlink -f .env 2>/dev/null || echo .env)
+  if [ -f "$file" ]; then cp -p "$file" "$file.switch"; else [ -n "$2" ] || return 0; (umask 077 && : > "$file.switch"); fi &&
+  { if [ -f "$file" ]; then sed "/^$1=/d" "$file"; fi && { [ -z "$2" ] || printf '%s=%s\n' "$1" "$2"; }; } > "$file.switch" &&
+  mv "$file.switch" "$file"
 }
 
-if [ -n "${COMPOSE_FILE:-}" ]; then
-  echo "COMPOSE_FILE is set in this shell and would win over .env. Unset it first." >&2
-  exit 1
-fi
+[ -z "${COMPOSE_FILE:-}" ] || refuse "COMPOSE_FILE is set in this shell and would win over .env. Unset it first."
 files=$(saved COMPOSE_FILE)
 own=$(printf '%s' "$files" | tr ':' '\n' | grep -v 'docker-compose\.blood\.yml$' | paste -sd: -)
 if [ "$own" = "$files" ]; then now=node; else now=blood; fi
-
 if [ -z "$own" ]; then
   # What Compose picks by itself, because COMPOSE_FILE turns that off.
   for name in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
@@ -40,39 +42,131 @@ if [ -z "$own" ]; then
     break
   done
 fi
-if [ -z "$own" ]; then echo "There is no Compose file in $PWD. Run this in the folder of your Tagvico installation." >&2; exit 1; fi
+[ -n "$own" ] || refuse "There is no Compose file in $PWD. Run this in the folder of your Tagvico installation."
+
+# Docker Compose for one of the two versions, whatever .env says.
+for_version() {
+  version=$1
+  shift
+  if [ "$version" = blood ]; then COMPOSE_FILE="$own:$overlay" TAGVICO_SOURCE="$source" docker compose "$@"; else COMPOSE_FILE="$own" docker compose "$@"; fi
+}
+name_of() { if [ "$1" = blood ]; then echo "the Blood version (pre-alpha)"; else echo "the current version"; fi; }
+container() { for_version "$1" ps -aq "$service"; }
+
+# Where the data folder really is: "volume <name>" or "bind <path>"; empty when it is on neither.
+storage() {
+  docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$folder\"}}{{.Type}} {{if .Name}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}" "$1"
+}
+
+# Waits until the right version answers inside its container. Gives up early when it keeps ending.
+healthy() {
+  end=$(($(date +%s) + patience))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    at=$(container "$1") || at=
+    if [ -n "$at" ]; then
+      answer=$(docker exec "$at" sh -c 'curl -fsS -m 5 "http://localhost:${TAGVICO_AI_PORT:-${PORT:-3000}}/health"' 2>/dev/null) || answer=
+      case "$answer" in *'"engine":"blood"'*) speaks=blood ;; *'"status":"healthy"'*) speaks=node ;; *) speaks= ;; esac
+      [ "$speaks" != "$1" ] || return 0
+      [ "$(docker inspect -f '{{.RestartCount}}' "$at" 2>/dev/null || echo 0)" -lt 3 ] || return 1
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# Puts back what was there before, says how that went, and ends.
+undo() {
+  trap '' INT TERM HUP
+  set +e
+  echo "$1 Going back to $(name_of "$now")." >&2
+  [ -z "${copying:-}" ] || rm -rf "$copying"
+  case "$before" in
+    running)
+      if for_version "$now" up -d "$service" >&2 && healthy "$now"; then
+        echo "$(name_of "$now") runs again. Your settings were not changed." >&2
+      else
+        echo "It did not start again. Look at: docker compose logs $service" >&2
+      fi
+      ;;
+    stopped) for_version "$now" up --no-start "$service" >&2; echo "It was stopped before, so it stays stopped. Your settings were not changed." >&2 ;;
+    none) for_version "$now" rm -sf "$service" >&2; echo "It had no container before, so none is left. Your data and settings were not changed." >&2 ;;
+  esac
+  [ -z "${copy:-}" ] || echo "The copy of your data is in $PWD/$copy." >&2
+  exit 1
+}
+
+change_to() {
+  target=$1
+  for_version node config -q && for_version blood config -q || refuse "Docker Compose cannot use these files."
+  id=$(container "$now") || refuse "Docker could not say whether Tagvico runs."
+  case "$id" in *"
+"*) refuse "There is more than one $service container." ;; esac
+  # This takes minutes the first time, and Tagvico goes on running meanwhile.
+  [ "$target" = node ] || for_version blood build "$service" || refuse "The Blood version could not be built."
+
+  if [ -z "$id" ]; then before=none
+  else
+    up=$(docker inspect -f '{{.State.Running}}' "$id") || refuse "Docker could not say whether Tagvico runs."
+    if [ "$up" = true ]; then before=running; else before=stopped; fi
+  fi
+  trap 'undo "The change was interrupted."' INT TERM HUP
+  # Without a container, for example after "docker compose down", one is made but not started. It
+  # shows which volume the data is on, whatever that is called.
+  if [ "$before" = none ]; then
+    for_version "$now" up --no-start --no-deps "$service" || undo "The place of your data could not be found."
+    id=$(container "$now") && [ -n "$id" ] || undo "The place of your data could not be found."
+  fi
+  folder=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | sed -n 's/^TAGVICO_DATA_DIR=//p') || folder=
+  folder=${folder:-/app/data}
+  place=$(storage "$id") || place=
+  [ -n "$place" ] || undo "The data folder $folder is not on a volume of its own, so it could get lost."
+  [ "$before" != running ] || for_version "$now" stop "$service" || undo "Tagvico could not be stopped."
+
+  if [ "$target" = blood ]; then
+    copying=tagvico-backup-$(date +%Y%m%d-%H%M%S)
+    (umask 077 && mkdir "$copying") || { copying=; undo "The folder for a copy of your data could not be made."; }
+    (umask 077 && docker cp "$id:$folder" - > "$copying/data.tar") || undo "Your data could not be copied."
+    names=$(tar -tf "$copying/data.tar" 2>/dev/null) || undo "The copy of your data is not complete."
+    printf '%s\n' "$names" | grep -q '/documents\.db$' || undo "There is no Tagvico data on $place. Start the current version once, or run this in the folder of your installation."
+    docker cp "$id:$folder" - 2>/dev/null | cmp -s - "$copying/data.tar" || undo "The copy of your data is not the same as your data."
+    copy=$copying
+    copying=
+    echo "Your data was copied to $PWD/$copy/data.tar and compared. It contains your keys; keep it private."
+  fi
+
+  for_version "$target" up --no-start "$service" || undo "$(name_of "$target") could not be prepared."
+  id=$(container "$target") && [ -n "$id" ] || undo "$(name_of "$target") could not be prepared."
+  [ "$(storage "$id")" = "$place" ] || undo "$(name_of "$target") would not use the same data."
+  for_version "$target" up -d "$service" || undo "$(name_of "$target") did not start."
+  if ! healthy "$target"; then
+    echo "Its last lines:" >&2
+    for_version "$target" logs --no-log-prefix --tail 8 "$service" >&2 || true
+    undo "$(name_of "$target") did not answer."
+  fi
+
+  if [ "$target" = blood ]; then
+    { [ "$source" = "$PWD" ] || save TAGVICO_SOURCE "$source"; } && save COMPOSE_FILE "$own:$overlay" || undo "The setting in .env could not be saved."
+  else
+    # A list Compose would find by itself needs no setting.
+    case "$own" in *:*) keep=$own ;; compose.y*ml | docker-compose.y*ml) keep= ;; *) keep=$own ;; esac
+    save COMPOSE_FILE "$keep" && save TAGVICO_SOURCE "" || undo "The setting in .env could not be saved."
+  fi
+  trap - INT TERM HUP
+}
 
 case "${1:-status}" in
   status)
     echo "This installation is set to: $now"
     ;;
-  blood)
-    [ "$now" = node ] || { echo "Already set to blood."; exit 0; }
-    if [ -n "$(docker compose ps -aq tagvico-ai 2>/dev/null)" ]; then
-      docker compose stop tagvico-ai
-      copy=tagvico-backup-$(date +%Y%m%d-%H%M%S)
-      (umask 077 && mkdir "$copy")
-      docker compose cp tagvico-ai:/app/data "$copy/"
-      echo "Your data was copied to $PWD/$copy. It contains your keys; keep it private."
-    fi
-    save COMPOSE_FILE "$own:$overlay"
-    [ "$source" = "$PWD" ] || save TAGVICO_SOURCE "$source"
-    if ! docker compose up -d --build tagvico-ai; then
-      echo "The Blood version did not start. Going back to the current version." >&2
-      save COMPOSE_FILE "$files"
-      save TAGVICO_SOURCE ""
-      docker compose up -d tagvico-ai
-      exit 1
-    fi
-    echo "Tagvico now runs the Blood version (pre-alpha). Back: $0 node"
-    ;;
-  node)
-    [ "$now" = blood ] || { echo "Already set to node."; exit 0; }
-    # A list Compose would find by itself needs no setting.
-    case "$own" in *:*) save COMPOSE_FILE "$own" ;; compose.y*ml|docker-compose.y*ml) save COMPOSE_FILE "" ;; *) save COMPOSE_FILE "$own" ;; esac
-    save TAGVICO_SOURCE ""
-    docker compose up -d tagvico-ai
-    echo "Tagvico now runs the current version."
+  blood | node)
+    if [ "$now" = "$1" ]; then echo "Already set to $1. Start it with: docker compose up -d"; exit 0; fi
+    change_to "$1"
+    echo "Tagvico now runs $(name_of "$1"), and it answers."
+    [ "$1" = node ] || cat <<END
+It only reads for now. Open Tagvico and confirm there that no other Tagvico works on the same
+Paperless: this version cannot find that out by itself.
+Back: $0 node
+END
     ;;
   *)
     echo "Use: $0 blood | node | status" >&2
