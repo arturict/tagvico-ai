@@ -7,6 +7,7 @@
 
 import { modelNotice } from './modelLifecycle';
 import { classifyProviderFailure, requestedWaitMs } from './providerFailure';
+import { applySavedSettings } from './settingsRuntimeSync';
 
 const config = require('../config/config');
 const AIServiceFactory = require('./aiServiceFactory');
@@ -334,6 +335,7 @@ async function scan(source: ScanSource): Promise<ScanResult> {
 /** Runs one scan, or returns null when another one is running. */
 export async function runScan(source: ScanSource): Promise<ScanResult | null> {
   if (scanControl.running) return null;
+  applySavedSettings();
   Object.assign(scanControl, { running: true, stopRequested: false, startedAt: new Date().toISOString(), source });
   const finish = (result: ScanResult) => { scanControl.last = { ...result, source, finishedAt: new Date().toISOString() }; };
   try {
@@ -357,6 +359,7 @@ async function drainWebhookQueue() {
   let vocabulary: Vocabulary | null = null;
   for (let next = webhookQueue.shift(); next; next = webhookQueue.shift()) {
     const { document, customPrompt } = next;
+    applySavedSettings();
     try {
       vocabulary ||= await loadVocabulary();
       await handleDocument(document, vocabulary, 'webhook', customPrompt);

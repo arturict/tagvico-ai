@@ -35,6 +35,7 @@ const os = require('node:os');
 const axios = require('axios');
 const { PAPERLESS_ACCEPT, PAPERLESS_API_VERSION, MINIMUM_PAPERLESS_VERSION } = require('../services/paperlessApi');
 const { describePaperlessConnectionError, describeRefusedHost } = require('../services/connectionHint');
+const { applySavedSettings } = require('../services/settingsRuntimeSync');
 const setupService = require('../services/setupService.js');
 const paperlessService = require('../services/paperlessService.js');
 const { loadThumbnail, normalizeDocumentId } = require('../services/thumbnailHelper');
@@ -1438,6 +1439,7 @@ router.post('/api/scan/now', async (req: Req, res: Res) => {
     return res.status(409).json({ error: 'A document scan is already running.' });
   }
   try {
+    applySavedSettings();
     if (!await setupService.isConfigured()) {
       return res.status(409).json({ error: 'Setup is not complete' });
     }

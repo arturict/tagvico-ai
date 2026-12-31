@@ -32,7 +32,8 @@ const tokenResult = await responseJson(await fetch(`${paperlessUrl}/api/token/`,
 assert.equal(tokenResult.response.status, 200, JSON.stringify(tokenResult.body));
 assert.match(String(tokenResult.body.token || ''), /^[a-f0-9]{40}$/);
 const paperlessToken = String(tokenResult.body.token);
-const paperlessHeaders = { authorization: `Token ${paperlessToken}` };
+// The API version Tagvico uses; the task format differs in later ones.
+const paperlessHeaders = { authorization: `Token ${paperlessToken}`, accept: 'application/json; version=9' };
 
 const paperlessUsers = await responseJson(await fetch(
   `${paperlessUrl}/api/users/?username=${encodeURIComponent(paperlessUsername)}`,
