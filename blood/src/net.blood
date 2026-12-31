@@ -9,6 +9,8 @@ pub struct Reply {
     pub date: i64
     pub location: str
     pub error: str
+    /// The body as it came, only when the call asked for it.
+    pub raw: Vec<u8>
 }
 
 pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
@@ -36,6 +38,7 @@ pub struct Call {
     pub extra: Vec<(str, str)> = []
     pub timeout_ms: u64 = 15000
     pub max_bytes: u64 = 10485760
+    pub binary: bool = false
 }
 
 priv fn prepare(call: Call) -> http.ClientRequest fails { http.InvalidHeader } {
@@ -49,13 +52,13 @@ priv fn prepare(call: Call) -> http.ClientRequest fails { http.InvalidHeader } {
 }
 
 priv fn failed(error: str) -> Reply {
-    Reply { status: 0, body: .Null, text: "", date: 0, location: "", error: error.clone() }
+    Reply { status: 0, body: .Null, text: "", date: 0, location: "", error: error.clone(), raw: [] }
 }
 
 pub fn send(call: Call) -> Reply needs { http.Client } {
     let req = prepare(call) catch { _bad => return failed("A setting holds characters that cannot be sent in a header") }
     let resp = http.Client.execute(req) catch { e => return failed(e.describe()) }
-    let text = resp.text() ?? ""
+    let text = if call.binary { "" } else { resp.text() ?? "" }
     let date: i64 = if resp.header("date") is .Some(d) { tagvico.text.http_date(d) } else { 0 }
     Reply {
         status: resp.status
@@ -64,6 +67,7 @@ pub fn send(call: Call) -> Reply needs { http.Client } {
         date
         location: resp.header("location") ?? ""
         error: ""
+        raw: if call.binary { resp.bytes().to_vec() } else { [] }
     }
 }
 

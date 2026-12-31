@@ -41,6 +41,26 @@ pub fn squash(s: str) -> str {
 
 pub fn same(a: str, b: str) -> bool { std.text.lower(squash(a)) == std.text.lower(squash(b)) }
 
+/// The part of `s` before the first `sep`, or all of it.
+pub fn before(s: str, sep: str) -> str {
+    let at = (try s.find(sep)).ok() ?? s.len()
+    s[0..at].clone()
+}
+
+/// The part of `s` after the last `sep`, or all of it.
+pub fn after(s: str, sep: str) -> str {
+    let out = s.clone()
+    while (try out.find(sep)).ok() is .Some(at) { out = out[at + sep.len()..].clone() }
+    out
+}
+
+/// Without the slashes at its end.
+pub fn slashless(raw: str) -> str {
+    let out = raw.trim().clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
 pub fn is_date(s: str) -> bool {
     s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-' && (try std.time.parse_date(s)).is_ok()
 }

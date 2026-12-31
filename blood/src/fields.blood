@@ -1,0 +1,91 @@
+/// Paperless custom fields: which answers of the model fit the field they name.
+namespace tagvico.fields
+
+fn number_like(raw: str) -> bool {
+    let t = raw.trim().replace(",", ".")
+    !t.is_empty() && (try std.num.parse_f64(t)).is_ok()
+}
+
+fn money_like(raw: str) -> bool {
+    let t = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !letter && b != ' ' && b != '\'' && b < 0x80 { t.push(raw[i..i + 1]) }
+    }
+    number_like(t)
+}
+
+fn whole(raw: str) -> bool { tagvico.js.to_int(tagvico.js.text(raw)).is_some() }
+
+/// The value to store for a field, or `.None` when it does not fit. A select stores the option's
+/// id, so its label is looked up.
+pub fn accept(field: std.json.Value, value: std.json.Value) -> Option<std.json.Value> {
+    if value.is_null() { return .Some(.Null) }
+    let raw = tagvico.js.to_text(value)
+    let ok = match tagvico.js.s(field, "data_type") {
+        "integer" => whole(raw)
+        "float" => number_like(raw)
+        "monetary" => money_like(raw)
+        "boolean" => raw.trim() == "true" || raw.trim() == "false" || raw.trim() == "True" || raw.trim() == "False"
+        "date" => return if tagvico.text.document_date(raw) is .Some(d) { .Some(tagvico.js.text(d)) } else { .None }
+        "url" => raw.starts_with("https://") || raw.starts_with("http://")
+        "documentlink" => return if whole(raw) { .Some(tagvico.js.numbers(tagvico.js.ints([value.clone()]))) } else { .None }
+        "select" => {
+            for o in tagvico.js.arr(tagvico.js.get(field, "extra_data"), "select_options") {
+                if o.is_object() { if tagvico.js.s(o, "label") == raw { return .Some(tagvico.js.get(o, "id")) } }
+                else if tagvico.js.to_text(o) == raw { return .Some(o.clone()) }
+            }
+            false
+        }
+        _ => !value.is_object() && !tagvico.js.is_list(value)
+    }
+    if ok { .Some(value.clone()) } else { .None }
+}
+
+/// The document's fields with the model's fitting answers put in. Fields the model did not name
+/// stay exactly as they are.
+pub fn merge(api: tagvico.paperless.Api, found: std.json.Value, live: std.json.Value) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
+    let known = api.all("/custom_fields/")?
+    let ids: Vec<i64> = []
+    let values: Vec<std.json.Value> = []
+    for f in tagvico.js.arr(live, "custom_fields") { ids.push(tagvico.js.n(f, "field")); values.push(tagvico.js.get(f, "value")) }
+    for (key, entry) in entries(found) {
+        if !entry.is_object() || !tagvico.js.has(entry, "value") { continue }
+        let name = tagvico.js.s(entry, "field_name")
+        if name.is_empty() { name = tagvico.js.s(entry, "name") }
+        if name.is_empty() { name = key.clone() }
+        let said = tagvico.js.s(entry, "value")
+        // Unanswered: empty, or the example text from the prompt sent back.
+        if said.trim().is_empty() || said.starts_with("Fill in the value") { continue }
+        for k in known {
+            if !tagvico.text.same(tagvico.js.s(k, "name"), name) { continue }
+            let .Some(v) = accept(k, tagvico.js.get(entry, "value")) else { continue }
+            let id = tagvico.js.n(k, "id")
+            let at: Option<u64> = .None
+            for i in 0..ids.len() { if ids[i] == id { at = .Some(i) } }
+            if at is .Some(i) { values[i] = v.clone() } else { ids.push(id); values.push(v.clone()) }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..ids.len() { out.push(tagvico.js.obj([("field", tagvico.js.num(ids[i])), ("value", values[i].clone())])) }
+    tagvico.js.list(out)
+}
+
+fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for x in tagvico.js.items(v) { out.push(("", x.clone())) }
+    for k in tagvico.js.keys(v) { out.push((k.clone(), tagvico.js.get(v, k))) }
+    out
+}
+
+test "stores option ids and refuses values that do not fit" {
+    let select = tagvico.js.parse(r#"{"data_type":"select","extra_data":{"select_options":[{"id":"a1","label":"Paid"}]}}"#) ?? .Null
+    assert (accept(select, tagvico.js.text("Paid")) ?? .Null).encode() == "\"a1\""
+    assert accept(select, tagvico.js.text("Open")).is_none()
+    let money = tagvico.js.parse(r#"{"data_type":"monetary"}"#) ?? .Null
+    assert accept(money, tagvico.js.text("CHF 1'250.40")).is_some()
+    assert accept(money, tagvico.js.text("a lot")).is_none()
+    let date = tagvico.js.parse(r#"{"data_type":"date"}"#) ?? .Null
+    assert (accept(date, tagvico.js.text("31.12.2026")) ?? .Null).encode() == "\"2026-12-31\""
+}

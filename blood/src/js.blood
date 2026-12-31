@@ -90,6 +90,8 @@ pub fn b(v: std.json.Value, key: str) -> bool {
     }
 }
 
+pub fn is_list(v: std.json.Value) -> bool { match v { .List { .. } => true, _ => false } }
+
 /// The elements of a list; empty for anything else.
 pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
