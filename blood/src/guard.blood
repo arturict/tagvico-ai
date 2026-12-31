@@ -64,7 +64,7 @@ pub fn claim(api: tagvico.paperless.Api, me: str) -> Lease needs { http.Client }
             mine = tagvico.js.n(t, "id")
             kept = ((try std.text.parse_i64(until)).ok() ?? 0) > now
         } else if ((try std.text.parse_i64(until)).ok() ?? 0) > now {
-            fail tagvico.Fault.new(409, "Another Tagvico (Blood version, $who) already uses this Paperless. Stop it first; two versions must never write to the same Paperless.")
+            fail tagvico.Fault.new(409, "Another Tagvico (Blood version, $who) already uses this Paperless. Stop it first; two versions must never write to the same Paperless. If it crashed, its claim ends by itself within 12 minutes.")
         }
     }
     let until = now + LEASE_SECONDS

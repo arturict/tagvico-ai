@@ -392,6 +392,23 @@ Upgrading to 3.5: the bundled `docker-compose.yml` now passes the `TELEGRAM_*` a
 
 The container is replaceable, while configuration, processing history, the local admin account, encrypted member tokens, and the installation secret live in the `tagvico_ai_data` volume. Back up and restore that volume as one unit; changing or losing the JWT secret makes encrypted member tokens unreadable.
 
+## Try the Blood version (pre-alpha)
+
+[`blood/`](blood/README.md) holds a rewrite of Tagvico in the
+[Blood](https://github.com/anomalyco/blood) language. **It is a pre-alpha for
+testing.** The version described on this page stays the default, and nothing
+changes unless you switch. Both use the same data, settings, port and address.
+From the folder with your Compose file, and with a checkout of this repository:
+
+```bash
+/path/to/tagvico-ai/scripts/switch-version.sh blood   # copies your data first
+/path/to/tagvico-ai/scripts/switch-version.sh node    # back to this version
+```
+
+Bots, OCR and several AI providers are missing there; see the
+[list of what works](blood/PARITY.md). The two versions refuse to run on the
+same data or the same Paperless at the same time.
+
 ## Troubleshooting
 
 - **Setup page does not load after first start.** Confirm the container is healthy with `docker compose ps` and `docker compose logs tagvico-ai`. The health endpoint is `http://localhost:8080/health`.

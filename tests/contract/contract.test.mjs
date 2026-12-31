@@ -268,6 +268,40 @@ test('ignores and un-ignores documents', async () => {
   assert.equal((await call('DELETE', `/api/ignored/${docs.reject}`)).status, 404);
 });
 
+const save = async (patch) => {
+  const { data } = await call('GET', '/api/settings/v3');
+  const saved = await call('PATCH', '/api/settings/v3', { revision: data.revision, patch });
+  assert.equal(saved.status, 200, saved.text);
+  return saved;
+};
+
+test('lets scripts in with the API key', async () => {
+  const key = 'contract-api-key-'.padEnd(48, 'x');
+  const saved = await save({ security: { apiKey: key } });
+  assert.ok(!saved.text.includes(key));
+  const as = (value) => call('GET', '/api/history?draw=1&start=0&length=10', undefined, { as: '', headers: { 'x-api-key': value } });
+  // The current version takes a few seconds to pick up a new key.
+  let status;
+  for (let i = 0; i < 20 && status !== 200; i += 1) {
+    if (i) await new Promise((done) => setTimeout(done, 1000));
+    status = (await as(key)).status;
+  }
+  assert.equal(status, 200);
+  assert.ok([302, 307, 401].includes((await as(`${key}x`)).status));
+});
+
+test('files without a review only when asked to', async () => {
+  await save({ automation: { writeMode: 'automatic' } });
+  const id = await upload('scan-0003', 'Contract Power Ltd. Invoice for electricity, June 2026. Total 70.00. Pay by 2026-07-01.');
+  const scan = await call('POST', '/api/scan/now', {});
+  assert.equal(scan.status, 200, scan.text);
+  assert.equal((await paperless(`/documents/${id}/`)).title, filing.title);
+  assert.ok(!(await call('GET', '/api/review-queue')).data.suggestions.some((row) => row.document_id === id));
+  assert.equal((await paperless(`/documents/${docs.apply}/`)).title, 'scan-0001', 'nothing else was touched');
+  await save({ automation: { writeMode: 'review' } });
+  await paperless(`/documents/${id}/`, { method: 'DELETE' });
+});
+
 /* ---------- actions ---------- */
 
 test('creates, changes and syncs an action', async () => {
@@ -290,6 +324,15 @@ test('creates, changes and syncs an action', async () => {
   assert.equal(data.stats.done, 1);
   assert.equal((await call('GET', '/api/actions/00000000-0000-4000-8000-000000000000')).status, 404);
   assert.equal((await call('PATCH', `/api/actions/${id}`, { status: 'open' }, { headers: { origin: 'https://elsewhere.example' } })).status, 403);
+});
+
+test('shows a document thumbnail to signed-in people only', async (t) => {
+  if ((await call('GET', '/health')).data.engine !== 'blood') return t.skip('the current version does not pass /thumb on from its public port');
+  const image = await call('GET', `/thumb/${docs.apply}`);
+  assert.equal(image.status, 200);
+  assert.match(image.headers.get('content-type'), /^image\//);
+  assert.equal((await call('GET', '/thumb/999999')).status, 404);
+  assert.ok([302, 307, 401].includes((await call('GET', `/thumb/${docs.apply}`, undefined, { as: '' })).status));
 });
 
 /* ---------- household ---------- */

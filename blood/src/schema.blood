@@ -1,5 +1,5 @@
 /// The database layout a new installation gets: a dump of what the current version creates at
-/// schema version 7. `tests/contract/schema.mjs` compares the two, so a schema change in the
+/// schema version 7. `tests/contract/switch.test.mjs` compares the two, so a schema change in the
 /// current version shows up as a failing check instead of as a broken switch.
 namespace tagvico.db
 

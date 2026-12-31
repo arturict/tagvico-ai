@@ -311,7 +311,7 @@ fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.house
     if a.is("PUT", "/api/household/members/*/paperless") { return .Some(json(profile_token(a, c, db, w)?)) }
     if a.is("GET", "/thumb/*") {
         let api = tagvico.sync.api_for(db, c, h, me)?
-        let r = tagvico.net.send(tagvico.net.Call { method: .Get, url: "${api.url}/documents/${a.id(1)}/thumb/", auth: "Token ${api.token}", accept: "image/*", max_bytes: 5242880, binary: true })
+        let r = tagvico.net.send(tagvico.net.Call { method: .Get, url: "${api.url}/documents/${a.id(1)}/thumb/", auth: "Token ${api.token}", accept: "*/*", max_bytes: 5242880, binary: true })
         if !r.ok() { fail tagvico.Fault.missing("Thumbnail not found") }
         return .Some(Answer { status: 200, kind: if r.raw.len() > 1 && r.raw[0] == 0x89 { "image/png" } else { "image/webp" }, text: "", raw: r.raw.clone(), headers: [("Cache-Control", "private, max-age=300")] })
     }

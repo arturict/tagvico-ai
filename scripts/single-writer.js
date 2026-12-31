@@ -14,7 +14,7 @@ const LOOK_MS = 30_000;
 const KEEP_VETO_LOOKS = 4;
 
 const FOLDER_TAKEN = 'The Blood version of Tagvico is using this data folder. Stop it first; two versions must never write to the same data.';
-const PAPERLESS_TAKEN = 'The Blood version of Tagvico is using this Paperless. Stop it first; two versions must never write to the same Paperless.';
+const PAPERLESS_TAKEN = 'The Blood version of Tagvico is using this Paperless. Stop it first; two versions must never write to the same Paperless. If it crashed, its claim ends by itself within 12 minutes.';
 
 const dataFolder = (env = process.env) => env.TAGVICO_DATA_DIR || path.join(process.cwd(), 'data');
 

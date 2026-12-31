@@ -60,6 +60,7 @@ case "${1:-status}" in
     if ! docker compose up -d --build tagvico-ai; then
       echo "The Blood version did not start. Going back to the current version." >&2
       save COMPOSE_FILE "$files"
+      save TAGVICO_SOURCE ""
       docker compose up -d tagvico-ai
       exit 1
     fi

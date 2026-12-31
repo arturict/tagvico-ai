@@ -36,7 +36,7 @@ layer WorkerHandler.Site: http.WorkerHandler needs { tagvico.db.Sqlite, tagvico.
 fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 /// Prepares the data folder, serves until told to stop, and answers the exit code.
-fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State } fails { tagvico.Fault } {
+fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State } fails { tagvico.Fault } {
     std.sys.Fs.make_dir_all(tagvico.conf.Boot.data_dir()) catch { e => fail tagvico.Fault.new(500, "Cannot use ${tagvico.conf.Boot.data_dir()}: ${e.kind}") }
     // Before anything is read or written: the folder must be ours alone.
     let folder = tagvico.guard.take_folder()?

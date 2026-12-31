@@ -32,9 +32,10 @@ small, .muted { color: var(--muted); font-size: 13px; }
 .shell { display: grid; grid-template-columns: 230px minmax(0, 1fr); min-height: 100dvh; }
 .side { display: flex; flex-direction: column; gap: 2px; padding: 16px 10px; background: var(--side); border-right: 1px solid var(--line); position: sticky; top: 0; height: 100dvh; }
 .brand { display: flex; align-items: center; gap: 8px; padding: 0 8px 14px; font-weight: 600; }
-.brand img { width: 24px; height: 24px; }
+.brand span { display: grid; justify-items: start; gap: 2px; }
+.brand img { width: 28px; height: 28px; padding: 2px; background: #ffffff; border-radius: 6px; }
 .stamp { font-size: 12px; font-weight: 500; color: var(--warn); border: 1px solid currentColor; border-radius: 6px; padding: 0 6px; white-space: nowrap; }
-.side a { display: flex; justify-content: space-between; padding: 8px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
+.side a { display: flex; justify-content: space-between; gap: 6px; padding: 8px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
 .side a:hover, .side a[aria-current] { background: var(--soft); }
 .side .foot { margin-top: auto; display: grid; gap: 6px; padding: 0 8px; }
 main { padding: 28px 24px 60px; display: grid; gap: 20px; align-content: start; width: 100%; max-width: 900px; margin: 0 auto; }

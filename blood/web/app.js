@@ -13,7 +13,11 @@ function h(tag, props = {}, ...children) {
     else if (key in node && key !== 'list' && key !== 'role') node[key] = value;
     else node.setAttribute(key, value === true ? '' : value);
   }
-  node.append(...children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false));
+  return put(node, children);
+}
+/** Replaces what is in `node`. Lists are flattened; null, undefined and false are left out. */
+function put(node, ...children) {
+  node.replaceChildren(...children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false));
   return node;
 }
 
@@ -82,7 +86,7 @@ const changes = (diff) => h('div', { className: 'scroll' }, h('table', {},
 async function setup() {
   const { open, providers } = await api('GET', '/api/setup/v3').catch((error) => ({ open: false, providers: [], error }));
   if (!open) {
-    app.replaceChildren(h('div', { className: 'center' }, stamp(), h('h1', {}, 'Setup is closed'),
+    put(app, h('div', { className: 'center' }, stamp(), h('h1', {}, 'Setup is closed'),
       h('p', {}, 'Set ALLOW_REMOTE_SETUP=yes, restart Tagvico, finish setup here and remove the setting again.')));
     return;
   }
@@ -91,11 +95,11 @@ async function setup() {
   const pick = select('AI provider', 'provider', usable.map((entry) => [entry.instanceId, entry.name]), 'openrouter');
   const draw = () => {
     const entry = usable.find((one) => one.instanceId === pick.querySelector('select').value);
-    values.replaceChildren(h('small', {}, entry.description), providerFields(entry), modelField(entry, ''));
+    put(values, h('small', {}, entry.description), providerFields(entry), modelField(entry, ''));
   };
   pick.addEventListener('change', draw);
   draw();
-  app.replaceChildren(h('div', { className: 'center' }, stamp(), h('h1', {}, 'Set up Tagvico'),
+  put(app, h('div', { className: 'center' }, stamp(), h('h1', {}, 'Set up Tagvico'),
     h('p', { className: 'muted' }, 'This is the Blood version, a pre-alpha for testing. New installations wait for your review before anything in Paperless changes.'),
     form('Check and finish', async (data) => {
       const entry = usable.find((one) => one.instanceId === data.provider);
@@ -128,7 +132,7 @@ const modelField = (entry, value) => {
 
 function login() {
   const code = h('div', { hidden: true }, field('Six-digit code', { name: 'otp', inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 6 }));
-  app.replaceChildren(h('div', { className: 'center' }, h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Sign in to Tagvico'), stamp()),
+  put(app, h('div', { className: 'center' }, h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Sign in to Tagvico'), stamp()),
     form('Sign in', async (data) => {
       try { await api('POST', '/api/auth/login', data); } catch (error) {
         if (/MFA/.test(error.message)) { code.hidden = false; code.querySelector('input').focus(); }
@@ -142,7 +146,7 @@ function login() {
 
 /* ---------- frame ---------- */
 
-const PAGES = { companion: ['Chat', chat], inbox: ['Inbox', inbox], actions: ['Actions', actions], history: ['History', history], household: ['Household', household], settings: ['Settings', settings] };
+const PAGES = { companion: ['Chat', chat], inbox: ['Inbox', inbox], actions: ['Actions', actions], history: ['History', past], household: ['Household', household], settings: ['Settings', settings] };
 
 async function frame() {
   const at = location.pathname.split('/')[1];
@@ -151,16 +155,16 @@ async function frame() {
   const [title, view] = PAGES[here] || PAGES.companion;
   document.title = `${title} · Tagvico (Blood pre-alpha)`;
   const main = h('main', {}, empty('Loading…'));
-  app.replaceChildren(h('div', { className: 'shell' },
+  put(app, h('div', { className: 'shell' },
     nav.writeLock && h('div', { className: 'lock', role: 'status' }, `Changes to Paperless are paused: ${nav.writeLock}`),
     h('nav', { className: 'side', 'aria-label': 'Main' },
-      h('div', { className: 'brand' }, h('img', { src: '/tagvico-icon.png', alt: '' }), 'Tagvico', stamp()),
+      h('div', { className: 'brand' }, h('img', { src: '/tagvico-icon.png', alt: '' }), h('span', {}, 'Tagvico', stamp())),
       Object.entries(PAGES).filter(([key]) => key !== 'settings' || nav.role === 'owner').map(([key, [text]]) =>
         h('a', { href: `/${key}`, 'aria-current': key === here ? 'page' : null }, text, key === 'inbox' && nav.needsYouCount > 0 && h('span', { className: 'muted' }, String(nav.needsYouCount)))),
       h('div', { className: 'foot' }, h('small', {}, 'Go back any time: scripts/switch-version.sh node'),
         button('Sign out', async () => { await fetch('/api/auth/logout', { method: 'POST', redirect: 'manual' }); location.href = '/login'; }))),
     main));
-  const reload = async () => { try { await view(main, reload); } catch (error) { main.replaceChildren(h('h1', {}, title), h('p', { className: 'bad', role: 'alert' }, error.message)); } };
+  const reload = async () => { try { await view(main, reload); } catch (error) { put(main, h('h1', {}, title), h('p', { className: 'bad', role: 'alert' }, error.message)); } };
   await reload();
 }
 
@@ -190,26 +194,26 @@ async function chat(main) {
 
   const drawList = async () => {
     const { sessions } = await api('GET', '/api/companion/sessions');
-    list.replaceChildren(...sessions.map((entry) => h('button', { type: 'button', title: entry.title, 'aria-current': entry.id === session ? 'true' : null, onclick: () => open(entry.id).catch((error) => say(error.message)) }, entry.title)));
+    put(list, ...sessions.map((entry) => h('button', { type: 'button', title: entry.title, 'aria-current': entry.id === session ? 'true' : null, onclick: () => open(entry.id).catch((error) => say(error.message)) }, entry.title)));
   };
   const drawCards = async () => {
     const { approvals } = await api('GET', `/api/companion/approvals?sessionId=${encodeURIComponent(session)}`);
-    cards.replaceChildren(...approvals.filter((entry) => entry.status === 'pending').map((entry) => approval(entry, drawCards)));
+    put(cards, ...approvals.filter((entry) => entry.status === 'pending').map((entry) => approval(entry, drawCards)));
   };
   const answer = (text, activities) => h('div', { className: 'said' },
     (activities || []).map((one) => h('small', { className: one.status === 'failed' ? 'bad' : '' }, one.detail ? `${one.label}: ${one.detail}` : one.label)), prose(text || ''));
   const open = async (id) => {
     session = id;
-    history_replace(id);
+    history.replaceState(null, '', `/companion?session=${encodeURIComponent(id)}`);
     const { messages } = await api('GET', `/api/companion/sessions/${encodeURIComponent(id)}`);
-    talk.replaceChildren(...messages.map((entry) => entry.role === 'user' ? h('div', { className: 'me' }, entry.content.text) : answer(entry.content.text, entry.content.activities)));
+    put(talk, ...messages.map((entry) => entry.role === 'user' ? h('div', { className: 'me' }, entry.content.text) : answer(entry.content.text, entry.content.activities)));
     if (!messages.length) talk.append(empty('Ask a question about your documents, or ask Tagvico to propose a change. Nothing changes before you approve it.'));
     await Promise.all([drawList(), drawCards()]);
   };
   const ask = async () => {
     const text = box.value.trim();
     if (!text) return;
-    if (talk.firstChild?.tagName === 'P') talk.replaceChildren();
+    if (talk.firstChild?.tagName === 'P') put(talk);
     const wait = h('p', { className: 'muted' }, 'Thinking. The answer appears when it is complete.');
     talk.append(h('div', { className: 'me' }, text), wait);
     box.value = '';
@@ -226,7 +230,7 @@ async function chat(main) {
   const composer = h('form', { className: 'ask' }, box, send);
   composer.addEventListener('submit', (event) => { event.preventDefault(); busy(send, ask); });
   box.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!send.disabled) composer.requestSubmit(); } });
-  main.replaceChildren(h('h1', {}, 'Chat'), h('div', { className: 'chat' },
+  put(main, h('h1', {}, 'Chat'), h('div', { className: 'chat' },
     h('div', { className: 'stack' }, button('New chat', async () => open((await api('POST', '/api/companion/sessions', {})).sessionId)), list),
     h('div', { className: 'stack' },
       h('div', { className: 'row' }, h('span', { className: 'grow' }),
@@ -235,7 +239,6 @@ async function chat(main) {
       talk, cards, composer)));
   await open(session);
 }
-function history_replace(id) { window.history.replaceState(null, '', `/companion?session=${encodeURIComponent(id)}`); }
 
 /* ---------- inbox ---------- */
 
@@ -243,7 +246,9 @@ const KINDS = { 'action.create': 'Create an action', 'action.update': 'Change an
 const decider = () => nav.role === 'owner' || nav.role === 'adult';
 
 function approval(entry, done) {
-  const decide = (decision, text) => async () => { await api('POST', `/api/approvals/${entry.id}`, { decision }); say(text); await done(); };
+  const decide = (decision, text) => async () => {
+    try { await api('POST', `/api/approvals/${entry.id}`, { decision }); say(text); } finally { await done(); }
+  };
   const doc = entry.payload?.documentId || entry.payload?.paperlessDocumentId;
   return h('section', { className: 'card' }, h('h2', {}, KINDS[entry.action_type] || entry.action_type), doc && h('p', {}, docLink(doc)),
     h('div', { className: 'scroll' }, h('table', {}, h('tbody', {}, Object.entries(entry.payload || {}).flatMap(([key, value]) => key === 'patch' && value ? Object.entries(value) : [[key, value]])
@@ -253,8 +258,12 @@ function approval(entry, done) {
 
 async function inbox(main, reload) {
   const [{ approvals }, queue] = await Promise.all([api('GET', '/api/approvals'), api('GET', '/api/review-queue')]);
+  // Tags a document already has are stored as numbers.
+  const { tags } = queue.suggestions.length ? await api('GET', '/api/history/filters').catch(() => ({ tags: [] })) : { tags: [] };
+  const named = (value) => Array.isArray(value) ? value.map((one) => tags.find((tag) => tag.id === one)?.name || one) : value;
+  const readable = (diff) => (diff || []).map((row) => row.field === 'tags' ? { ...row, before: named(row.before), after: named(row.after) } : row);
   const decide = (row, action, text) => async () => { await api('POST', `/api/review-queue/${row.id}`, { action }); say(text); await reload(); };
-  main.replaceChildren(
+  put(main, 
     h('div', { className: 'row' }, h('h1', { className: 'grow' }, 'Inbox'), nav.role !== 'viewer' && button('Scan now', async () => {
       say('Scanning. This can take a while.');
       const done = await api('POST', '/api/scan/now', {});
@@ -263,7 +272,7 @@ async function inbox(main, reload) {
     })),
     h('section', { className: 'stack' }, h('h2', {}, 'Filing suggestions'), queue.suggestions.length ? queue.suggestions.map((row) => h('article', { className: 'card' },
       h('div', { className: 'row' }, thumb(row.document_id), h('div', { className: 'grow' }, h('h2', {}, row.title || `Document ${row.document_id}`), docLink(row.document_id, 'Open in Paperless'))),
-      changes(row.diff), row.last_error && h('p', { className: 'bad' }, row.last_error),
+      changes(readable(row.diff)), row.last_error && h('p', { className: 'bad' }, row.last_error),
       queue.canMutate ? h('div', { className: 'row' }, button('Apply', decide(row, 'apply', 'Applied in Paperless'), 'main'), button('Reject', decide(row, 'reject', 'Rejected. The document stays as it is.'))) : empty('An owner or adult decides this.')))
       : empty(queue.reviewMode ? 'Nothing waits for review.' : 'Automatic mode is on, so new filing is applied without a review.')),
     h('section', { className: 'stack' }, h('h2', {}, 'Proposed by the assistant'), approvals.length ? approvals.map((entry) => approval(entry, reload)) : empty('No open proposals.')));
@@ -287,7 +296,7 @@ async function actionList(main, reload) {
       item.dueAt && h('span', { className: item.dueAt < today && item.status !== 'done' ? 'bad' : '' }, ` Due ${item.dueAt.slice(0, 10)}`)));
   const live = cases.filter((item) => !['done', 'dismissed'].includes(item.status));
   const rest = cases.filter((item) => ['done', 'dismissed'].includes(item.status));
-  main.replaceChildren(h('h1', {}, 'Actions'),
+  put(main, h('h1', {}, 'Actions'),
     live.length ? h('div', { className: 'stack' }, live.map(card)) : empty('No open actions.'),
     nav.role !== 'viewer' && h('details', {}, h('summary', {}, 'New action'), form('Create', async (data) => {
       await api('POST', '/api/actions', { ...data, paperlessDocumentId: Number(data.paperlessDocumentId), dueAt: data.dueAt || null, assigneeMemberId: data.assigneeMemberId || null });
@@ -301,7 +310,7 @@ async function action(main, id, again) {
   const item = await api('GET', `/api/actions/${encodeURIComponent(id)}`);
   const patch = (path, body) => async () => { await api('PATCH', path, body); await reload(); };
   const write = nav.role !== 'viewer';
-  main.replaceChildren(h('a', { href: '/actions' }, 'All actions'), h('h1', {}, item.title),
+  put(main, h('a', { href: '/actions' }, 'All actions'), h('h1', {}, item.title),
     h('div', { className: 'row' }, thumb(item.paperlessDocumentId), h('div', { className: 'grow' }, h('p', {}, docLink(item.paperlessDocumentId)),
       h('p', { className: item.syncStatus === 'synced' ? 'good' : 'warn' }, item.syncStatus === 'synced' ? 'Saved in Paperless too' : `Not in Paperless yet${item.syncError ? `: ${item.syncError}` : ''}`)),
       write && button('Send to Paperless', async () => { await api('POST', `/api/actions/${id}/sync`, {}); await reload(); }),
@@ -320,17 +329,17 @@ async function action(main, id, again) {
 
 /* ---------- history ---------- */
 
-async function history(main, reload) {
+async function past(main, reload) {
   const params = new URLSearchParams(location.search);
   const start = Number(params.get('start')) || 0;
   const search = params.get('q') || '';
   const [page, failed, ignored] = await Promise.all([
     api('GET', `/api/history?draw=1&start=${start}&length=20&${new URLSearchParams({ 'search[value]': search })}`), api('GET', '/api/failures?limit=50'), api('GET', '/api/ignored?limit=50')]);
-  const move = (next) => { window.history.pushState(null, '', `/history?${new URLSearchParams({ q: search, start: next })}`); return reload(); };
+  const move = (next) => { history.pushState(null, '', `/history?${new URLSearchParams({ q: search, start: next })}`); return reload(); };
   const run = (path, text, method = 'POST') => async () => { await api(method, path, method === 'POST' ? {} : undefined); say(text); await reload(); };
   const write = nav.role !== 'viewer';
-  main.replaceChildren(h('h1', {}, 'History'),
-    form('Search', async (data) => { window.history.pushState(null, '', `/history?${new URLSearchParams({ q: data.q })}`); await reload(); }, field('Title or correspondent', { name: 'q', type: 'search', value: search })),
+  put(main, h('h1', {}, 'History'),
+    form('Search', async (data) => { history.pushState(null, '', `/history?${new URLSearchParams({ q: data.q })}`); await reload(); }, field('Title or correspondent', { name: 'q', type: 'search', value: search })),
     page.data.length ? page.data.map((row) => h('article', { className: 'card' },
       h('div', { className: 'row' }, h('strong', { className: 'grow' }, row.title), h('small', {}, when(row.created_at))),
       h('div', { className: 'row' }, h('span', { className: 'muted' }, row.correspondent), row.tags.map((tag) => h('span', { className: 'tag' }, tag.name)), docLink(row.document_id, 'Open in Paperless')),
@@ -354,7 +363,7 @@ async function household(main, again) {
   nav = await api('GET', '/api/navigation/household');
   const owner = nav.role === 'owner';
   const roles = [['adult', 'Adult'], ['member', 'Member'], ['viewer', 'Viewer']];
-  main.replaceChildren(h('h1', {}, nav.household.name || 'Household'), empty('Owners and adults approve changes. Members can plan actions. Viewers only read.'),
+  put(main, h('h1', {}, nav.household.name || 'Household'), empty('Owners and adults approve changes. Members can plan actions. Viewers only read.'),
     nav.members.map((one) => h('section', { className: 'card' }, h('div', { className: 'row' }, h('h2', { className: 'grow' }, one.displayName), h('span', { className: 'tag' }, one.role), h('small', {}, `${one.openCount} open`)),
       h('small', {}, one.paperlessConfigured ? 'Uses their own Paperless token' : 'Uses the shared Paperless token'),
       (owner || one.id === nav.currentMemberId) && h('details', {}, h('summary', {}, 'Own Paperless token'), form('Save token', async (data) => { await api('PUT', `/api/household/members/${one.id}/paperless`, data.token ? { token: data.token } : { removeToken: true }); say(data.token ? 'Token saved' : 'Token removed'); await again(); },
@@ -377,9 +386,9 @@ async function settings(main, again) {
   const entry = () => now.ai.providers.find((one) => one.instanceId === pick.querySelector('select').value);
   const draw = () => {
     const one = entry();
-    values.replaceChildren(...(one.available ? [providerFields(one), modelField(one, one.instanceId === now.ai.activeProviderInstanceId ? now.ai.activeModelId : ''), h('div', {}, button('Load models', async () => {
+    put(values, ...(one.available ? [providerFields(one), modelField(one, one.instanceId === now.ai.activeProviderInstanceId ? now.ai.activeModelId : ''), h('div', {}, button('Load models', async () => {
       const { models } = await api('GET', `/api/providers/${one.instanceId}/models`);
-      document.getElementById('models').replaceChildren(...models.map((model) => h('option', { value: model.id }, model.name)));
+      put(document.getElementById('models'), ...models.map((model) => h('option', { value: model.id }, model.name)));
       say(`${models.length} models found. Type to choose one.`);
     }))].flat(Infinity) : [empty(one.description)]));
   };
@@ -387,7 +396,7 @@ async function settings(main, again) {
   draw();
   const a = now.automation;
   const t = now.tags;
-  main.replaceChildren(h('h1', {}, 'Settings'),
+  put(main, h('h1', {}, 'Settings'),
     part('AI model', 'Document text goes to the provider you choose here.', form('Save', async (data) => {
       const one = entry();
       if (!one.available) throw new Error('This provider is not available in the Blood version yet.');
@@ -416,4 +425,4 @@ async function settings(main, again) {
 
 const start = { setup, login }[location.pathname.split('/')[1]] || frame;
 window.addEventListener('popstate', () => { frame().catch(() => {}); });
-Promise.resolve(start()).catch((error) => app.replaceChildren(h('div', { className: 'center' }, stamp(), h('p', { className: 'bad', role: 'alert' }, error.message))));
+Promise.resolve(start()).catch((error) => put(app, h('div', { className: 'center' }, stamp(), h('p', { className: 'bad', role: 'alert' }, error.message))));
