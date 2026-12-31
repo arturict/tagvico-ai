@@ -58,6 +58,8 @@ pub fn give(db: tagvico.db.Conn, body: std.json.Value) -> std.json.Value needs {
     let answer = tagvico.js.s(body, "answer")
     if !(answer == "same" || answer == "different") { fail tagvico.Fault.bad("Send \"answer\" as \"same\" or \"different\".") }
     let _ = open(db, body)?
+    if !tagvico.state.State.begin("answer") { fail tagvico.Fault.new(409, "Somebody is answering this right now. Reload the page.") }
+    defer { tagvico.state.State.drop("answer") }
     let copy = if answer == "different" { saved_copy(db)? } else { "" }
     db.script("BEGIN IMMEDIATE")?
     errdefer db.rollback()

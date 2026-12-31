@@ -50,6 +50,10 @@ async function decide(body) {
   if (read) return { tool: 'get_document', input: { documentId: Number(read[1]) } };
   const tag = question.match(/create the tag (\S+)/i);
   if (tag) return { tool: 'propose_tag_create', input: { name: tag[1], reason: 'The user asked for it.' } };
+  const about = question.match(/create an action for document (\d+)/i);
+  if (about) return { tool: 'propose_action', input: { paperlessDocumentId: Number(about[1]), title: 'Made by the chat' } };
+  const gone = question.match(/delete the tag (\S+)/i);
+  if (gone) return { tool: 'propose_tag_delete', input: { tagName: gone[1], reason: 'The user asked for it.' } };
   if (/fail now/i.test(question)) return { status: 401 };
   return { text: 'Hello from the contract model.' };
 }

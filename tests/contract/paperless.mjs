@@ -50,6 +50,13 @@ export async function upload(title, text) {
   throw new Error('Paperless did not take the test document in time');
 }
 
+/** Another Paperless user, whose tags may have the same names as those of others. */
+export async function person(username) {
+  const { results } = await paperless(`/users/?username__iexact=${username}`);
+  return (results[0] || await paperless('/users/', { method: 'POST', body: { username, password: 'Not used by anybody 1', is_active: true } })).id;
+}
+export const newTag = (name, owner = null) => paperless('/tags/', { method: 'POST', body: { name, owner, matching_algorithm: 0 } });
+
 export async function tagNames() {
   return (await paperless('/tags/?page_size=200')).results.map((tag) => tag.name);
 }
