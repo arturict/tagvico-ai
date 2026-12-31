@@ -16,7 +16,7 @@ export function startArchive(port) {
     const what = `${request.method} ${request.url.replace(/^\/api/, '').split('?')[0]}`;
     archive.seen.push(what);
     if (request.method !== 'GET' && request.method !== 'HEAD') archive.writes.push({ what, body: Buffer.concat(chunks).toString('utf8') });
-    const { connection, 'accept-encoding': _packed, ...headers } = request.headers;
+    const { connection: _own, 'accept-encoding': _packed, ...headers } = request.headers;
     const passed = http.request(new URL(request.url, UPSTREAM), { method: request.method, headers: { ...headers, host: UPSTREAM.host } }, async (answer) => {
       const parts = [];
       for await (const part of answer) parts.push(part);
