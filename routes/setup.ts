@@ -1798,6 +1798,11 @@ router.get('/setup', async (req: Req, res: Res) => {
  *                     type: string
  *                   description: Array of tag names assigned to the document
  *                   example: ["Invoice", "ACME Corp", "2023"]
+ *                 connection:
+ *                   type: string
+ *                   description: The Paperless this came from. Send it along when saving.
+ *       400:
+ *         description: The id is not a document id
  *       401:
  *         description: Unauthorized - user not authenticated
  *         headers:
@@ -1811,8 +1816,8 @@ router.get('/setup', async (req: Req, res: Res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
- *       500:
- *         description: Server error or Paperless connection error
+ *       502:
+ *         description: Paperless did not answer, or not with the names of all tags and the correspondent
  *         content:
  *           application/json:
  *             schema:
@@ -2958,9 +2963,9 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *                   type: string
  *                 example: ["Invoice", "Finance", "Acme Corp"]
  *               id:
- *                 type: string
- *                 description: Optional document ID for tracking metrics
- *                 example: "doc_123"
+ *                 type: integer
+ *                 description: The Paperless document the text belongs to. Its ignore tags are checked first, and the token usage is recorded for it.
+ *                 example: 123
  *     responses:
  *       200:
  *         description: Document analysis results
@@ -2969,24 +2974,13 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *             schema:
  *               type: object
  *               properties:
- *                 correspondent:
- *                   type: string
- *                   description: Detected correspondent name
- *                   example: "Acme Corp"
- *                 title:
- *                   type: string
- *                   description: Suggested document title
- *                   example: "Acme Corp Invoice - August 2023"
- *                 tags:
- *                   type: array
- *                   description: Suggested tags for the document
- *                   items:
- *                     type: string
- *                   example: ["Invoice", "Finance"]
- *                 documentType:
- *                   type: string
- *                   description: Detected document type
- *                   example: "Invoice"
+ *                 document:
+ *                   type: object
+ *                   description: Suggested title, tags, correspondent, document_type, document_date, language, custom_fields and confidence
+ *                   example: { "title": "Acme Corp Invoice - August 2023", "tags": ["Invoice"], "correspondent": "Acme Corp" }
+ *                 truncated:
+ *                   type: boolean
+ *                   description: True when the text was cut to the token limit
  *                 metrics:
  *                   type: object
  *                   description: Token usage metrics (when using OpenAI)
@@ -3006,6 +3000,14 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       404:
+ *         description: Paperless does not have a document with this id
+ *       409:
+ *         description: The document has an ignore tag, so its text is not sent to an AI provider
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       502:
  *         description: The AI provider or Paperless did not answer. The text names the reason without repeating the request.
  *         content:
@@ -3018,6 +3020,7 @@ router.post('/manual/analyze', express.json(), async (req: Req, res: Res) => {
   if (!content || typeof content !== 'string') {
     return res.status(400).json({ error: 'Valid content string is required' });
   }
+  if (id && !normalizeDocumentId(id)) return res.status(400).json({ error: 'Invalid document id' });
   try {
     if (id) await assertMayProcess(await paperlessService.getDocument(id as number, 'id,tags'));
     const names = async (list: Promise<NamedItem[]>) => (await list).map(({ name }) => name);
@@ -3122,8 +3125,10 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *                   items:
  *                     type: string
  *                   example: ["Failed to create tag: Invalid tag name"]
- *       500:
- *         description: Server error
+ *       409:
+ *         description: Tagvico uses another Paperless than the one in `connection`
+ *       502:
+ *         description: Paperless did not answer or did not accept the change
  *         content:
  *           application/json:
  *             schema:
