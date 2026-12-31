@@ -6,7 +6,8 @@ const UPSTREAM = new URL(process.env.CONTRACT_PAPERLESS_URL || 'http://localhost
 
 /**
  * `writes` holds every request that changes something, as `{ what: "PATCH /documents/3/", body }`,
- * and `seen` every request. `during` runs after Paperless did one and before Tagvico hears of it.
+ * and `seen` every request. `during` runs after Paperless did one and before Tagvico hears of it;
+ * `change(what, data, url)` may return another answer than the one Paperless gave.
  */
 export function startArchive(port) {
   const archive = { port, writes: [], seen: [], loseAnswer: null, change: null, during: null };
@@ -24,7 +25,7 @@ export function startArchive(port) {
       await archive.during?.(what);
       if (archive.loseAnswer?.test(what)) return request.socket.destroy();
       if (archive.change && /json/.test(answer.headers['content-type'] || '')) {
-        const changed = archive.change(what, JSON.parse(body.toString('utf8') || 'null'));
+        const changed = archive.change(what, JSON.parse(body.toString('utf8') || 'null'), request.url);
         if (changed !== undefined) body = Buffer.from(JSON.stringify(changed));
       }
       const { 'transfer-encoding': _chunked, connection: _connection, ...rest } = answer.headers;

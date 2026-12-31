@@ -23,7 +23,7 @@ pages.
 | OpenAI-compatible endpoints | works | both |
 | OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services |
 | Health, thumbnails, scripts with `x-api-key` | works | both (key: Blood by hand) |
-| One version at a time per data folder, with and without file locks | works | both, in both directions, and 60 starts at the same moment |
+| One version at a time per data folder, with and without file locks | works | both, in both directions, and 120 starts at the same moment |
 | One Paperless per data folder: with another address everything stops until the owner answers | works | both, and one answer counts for both |
 | A change says for which Paperless it was made; old pages, approvals and late answers get 409 | works | both |
 | Ignore and trigger tags of any owner, tags nobody can see | works | both |

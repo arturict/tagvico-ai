@@ -551,8 +551,10 @@ test('keeps local records when the list of documents is short', { skip: engine =
 });
 
 test('Blood stops when a list is shorter than Paperless says', { skip: engine !== 'blood' }, async () => {
+  // Not the list of claims, which Blood reads every 10 seconds: a short one rightly pauses all writing until the next look.
+  const claims = (url) => url.includes('tagvico-blood-lease');
   for (const list of ['/tags/', '/documents/']) {
-    const { scan, changes, waiting } = await file({}, { mode: 'review', faults: { change: (what, data) => what === `GET ${list}` && data?.results ? { ...data, count: data.count + 1, next: null } : undefined } });
+    const { scan, changes, waiting } = await file({}, { mode: 'review', faults: { change: (what, data, url) => what === `GET ${list}` && !claims(url) && data?.results ? { ...data, count: data.count + 1, next: null } : undefined } });
     assert.ok(scan.status >= 500, `${list} ${scan.text}`);
     assert.deepEqual(changes, []);
     assert.equal(waiting, undefined);
