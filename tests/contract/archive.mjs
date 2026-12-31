@@ -1,0 +1,34 @@
+// Stands between Tagvico and the throwaway Paperless. It writes down what Tagvico changes and can
+// lose an answer or shorten a list, as a slow network or a busy server would.
+import http from 'node:http';
+
+const UPSTREAM = new URL(process.env.CONTRACT_PAPERLESS_URL || 'http://localhost:4311');
+
+/** `writes` holds every request that changes something, as `{ what: "PATCH /documents/3/", body }`. */
+export function startArchive(port) {
+  const archive = { port, writes: [], loseAnswer: null, change: null };
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const what = `${request.method} ${request.url.replace(/^\/api/, '').split('?')[0]}`;
+    if (request.method !== 'GET' && request.method !== 'HEAD') archive.writes.push({ what, body: Buffer.concat(chunks).toString('utf8') });
+    const { connection, 'accept-encoding': _packed, ...headers } = request.headers;
+    const passed = http.request(new URL(request.url, UPSTREAM), { method: request.method, headers: { ...headers, host: UPSTREAM.host } }, async (answer) => {
+      const parts = [];
+      for await (const part of answer) parts.push(part);
+      let body = Buffer.concat(parts);
+      if (archive.loseAnswer?.test(what)) return request.socket.destroy();
+      if (archive.change && /json/.test(answer.headers['content-type'] || '')) {
+        const changed = archive.change(what, JSON.parse(body.toString('utf8') || 'null'));
+        if (changed !== undefined) body = Buffer.from(JSON.stringify(changed));
+      }
+      const { 'transfer-encoding': _chunked, connection: _connection, ...rest } = answer.headers;
+      response.writeHead(answer.statusCode, { ...rest, 'content-length': body.length });
+      response.end(body);
+    });
+    passed.on('error', () => request.socket.destroy());
+    passed.end(Buffer.concat(chunks));
+  });
+  archive.close = () => new Promise((done) => { server.closeAllConnections(); server.close(done); });
+  return new Promise((resolve) => server.listen(port, '0.0.0.0', () => { archive.port = server.address().port; resolve(archive); }));
+}

@@ -2,17 +2,28 @@
 // It needs a fresh, not yet set up Tagvico and the throwaway Paperless. See README.md here.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { FAKE_KEY, FAKE_MODEL, filing, startFakeAi } from './fake-ai.mjs';
+import { startArchive } from './archive.mjs';
+import { FAKE_KEY, FAKE_MODEL, filing, script, startFakeAi } from './fake-ai.mjs';
 import { paperless, paperlessToken, reset, tagNames, upload } from './paperless.mjs';
 
 const BASE = process.env.CONTRACT_BASE_URL || 'http://localhost:4310';
 const AI_PORT = Number(process.env.CONTRACT_AI_PORT || 4399);
-// The addresses as Tagvico sees them; inside a container these differ from the ones above.
-const APP_AI = process.env.CONTRACT_APP_AI_URL || `http://localhost:${AI_PORT}/v1`;
-const APP_PAPERLESS = process.env.CONTRACT_APP_PAPERLESS_URL || process.env.CONTRACT_PAPERLESS_URL || 'http://localhost:4311';
+// This machine as Tagvico sees it; from inside a container that is another name.
+const HERE = process.env.CONTRACT_APP_HOST || 'localhost';
+const APP_AI = `http://${HERE}:${AI_PORT}/v1`;
+// Tagvico reaches the throwaway Paperless through archive.mjs here, under two addresses.
+const APP_PAPERLESS = `http://${HERE}:${AI_PORT + 1}`;
+const OTHER_PAPERLESS = `http://${HERE}:${AI_PORT + 2}`;
 const OWNER = { username: 'contract-owner', password: 'contract password 1' };
 
+const { engine } = await (await fetch(`${BASE}/health`)).json();
+// What the current version only does right once #85 is merged. The checks run and show their
+// result, but do not fail the suite for it unless CONTRACT_STRICT=yes.
+const todo = engine !== 'blood' && process.env.CONTRACT_STRICT !== 'yes' ? 'waits for #85' : undefined;
+
 let ai;
+let archive;
+let other;
 let cookie = '';
 const docs = {};
 
@@ -44,11 +55,19 @@ async function leadsTo(path, target) {
   assert.equal(to, target, `${path} answered ${status}`);
 }
 
-/** The Blood version locks writes until it knows it is alone; the current version has no such field. */
-async function writesOpen() {
+/**
+ * The Blood version only reads until the owner confirms that no other Tagvico works on this
+ * Paperless, and then checks for about a minute. The current version has no such step.
+ */
+async function writesOpen(sameArchive) {
+  if (engine !== 'blood') return;
+  const { data: { onlyWriter } } = await call('GET', '/api/navigation/household');
+  if (onlyWriter) {
+    const confirmed = await call('POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true, sameArchive });
+    assert.equal(confirmed.status, 200, confirmed.text);
+  }
   for (let i = 0; i < 150; i += 1) {
-    const { data } = await call('GET', '/health');
-    if (data?.paperlessWrites !== 'locked') return;
+    if ((await call('GET', '/health')).data?.paperlessWrites === 'open') return;
     await new Promise((done) => setTimeout(done, 1000));
   }
   throw new Error('Writes to Paperless stayed locked');
@@ -56,11 +75,13 @@ async function writesOpen() {
 
 before(async () => {
   ai = await startFakeAi(AI_PORT);
+  archive = await startArchive(AI_PORT + 1);
+  other = await startArchive(AI_PORT + 2);
   await reset();
   docs.apply = await upload('scan-0001', 'Contract Power Ltd. Invoice for electricity, August 2026. Total 84.20. Pay by 2026-09-01.');
   docs.reject = await upload('scan-0002', 'Contract Power Ltd. Invoice for electricity, July 2026. Total 80.10. Pay by 2026-08-01.');
 });
-after(() => ai.close());
+after(() => Promise.all([ai, archive, other].map((server) => server.close())));
 
 /* ---------- before setup ---------- */
 
@@ -203,6 +224,23 @@ test('lists models and tests Paperless', async () => {
 
 /* ---------- scan, review, history ---------- */
 
+test('Blood only reads until the owner says it is the only one', { skip: engine !== 'blood' }, async () => {
+  const from = archive.writes.length;
+  const scan = await call('POST', '/api/scan/now', {});
+  assert.equal(scan.status, 503, scan.text);
+  assert.match(scan.text, /no other Tagvico works on this Paperless/);
+  const { data: { onlyWriter } } = await call('GET', '/api/navigation/household');
+  assert.equal(onlyWriter.address, APP_PAPERLESS);
+  const confirm = (body, options) => call('POST', '/api/blood/only-writer', body, options);
+  assert.ok([401, 403].includes((await confirm({ address: APP_PAPERLESS, noOtherTagvico: true }, { as: '' })).status));
+  assert.equal((await confirm({ address: APP_PAPERLESS, noOtherTagvico: true }, { headers: { origin: 'https://elsewhere.example' } })).status, 403);
+  assert.equal((await confirm({ address: APP_PAPERLESS })).status, 400);
+  assert.equal((await confirm({ address: APP_PAPERLESS, noOtherTagvico: 'true' })).status, 400);
+  assert.equal((await confirm({ address: OTHER_PAPERLESS, noOtherTagvico: true })).status, 409);
+  assert.equal((await call('GET', '/health')).data.paperlessWrites, 'locked');
+  assert.deepEqual(archive.writes.slice(from), [], 'nothing was written, not even a claim');
+});
+
 test('a scan only suggests', async () => {
   await writesOpen();
   const scan = await call('POST', '/api/scan/now', {});
@@ -300,6 +338,142 @@ test('files without a review only when asked to', async () => {
   assert.equal((await paperless(`/documents/${docs.apply}/`)).title, 'scan-0001', 'nothing else was touched');
   await save({ automation: { writeMode: 'review' } });
   await paperless(`/documents/${id}/`, { method: 'DELETE' });
+});
+
+/* ---------- when something goes wrong ---------- */
+
+let made = 0;
+/**
+ * Uploads one document, lets a scan file it, says what came of it, and cleans up. `answers`
+ * changes what the model files it as; undefined takes a field out.
+ */
+async function file(answers = {}, { mode = 'automatic', during = null, answer = null, faults = {} } = {}) {
+  made += 1;
+  const title = `odd-${made}`;
+  const usual = { ...filing };
+  await save({ automation: { writeMode: mode } });
+  const id = await upload(title, `Contract Power Ltd. Letter number ${made} about electricity. Total 12.00.`);
+  const from = archive.writes.length;
+  try {
+    Object.assign(filing, answers);
+    Object.assign(script, { during, answer });
+    Object.assign(archive, faults);
+    const scan = await call('POST', '/api/scan/now', {});
+    Object.assign(script, { during: null, answer: null });
+    Object.assign(archive, { loseAnswer: null, change: null });
+    return {
+      id, title, scan,
+      document: await paperless(`/documents/${id}/`),
+      changes: archive.writes.slice(from).filter(({ what }) => what.includes(`/documents/${id}/`)),
+      waiting: (await call('GET', '/api/review-queue')).data.suggestions.find((row) => row.document_id === id),
+      failure: (await call('GET', '/api/failures')).data?.rows?.find((row) => row.document_id === id)
+    };
+  } finally {
+    Object.assign(script, { during: null, answer: null });
+    Object.assign(archive, { loseAnswer: null, change: null });
+    for (const key of Object.keys(filing)) delete filing[key];
+    Object.assign(filing, usual);
+    for (const row of (await call('GET', '/api/review-queue')).data.suggestions) await call('POST', `/api/review-queue/${row.id}`, { action: 'reject' });
+    await save({ automation: { writeMode: 'review' } });
+    await paperless(`/documents/${id}/`, { method: 'DELETE' });
+  }
+}
+const nameOf = async (kind, id) => id && (await paperless(`/${kind}/${id}/`)).name;
+
+test('sends a change once, even when the answer gets lost', { todo }, async () => {
+  const { changes, document, scan, failure } = await file({}, { faults: { loseAnswer: /^PATCH \/documents\// } });
+  assert.equal(changes.length, 1, JSON.stringify(changes));
+  assert.equal(document.title, filing.title);
+  assert.equal(scan.data.processed, 1, 'the document shows that the change arrived');
+  assert.equal(failure, undefined);
+});
+
+test('stops writing when Review first is chosen during the analysis', { todo }, async () => {
+  const { changes, document, title, waiting } = await file({}, { during: async () => { script.during = null; await save({ automation: { writeMode: 'review' } }); } });
+  assert.deepEqual(changes, []);
+  assert.equal(document.title, title);
+  assert.ok(waiting, 'it waits for a person');
+});
+
+test('stops when another Paperless is connected during the analysis', { todo }, async () => {
+  const from = other.writes.length;
+  const { changes, document, title, scan } = await file({}, { during: async () => { script.during = null; await save({ paperless: { baseUrl: OTHER_PAPERLESS } }); } });
+  await save({ paperless: { baseUrl: APP_PAPERLESS } });
+  assert.deepEqual([...changes, ...other.writes.slice(from).filter(({ what }) => what.includes('/documents/'))], []);
+  assert.equal(document.title, title);
+  assert.ok(!scan.data?.processed);
+  await writesOpen();
+});
+
+test('counts an answer nobody can read as a failure', { todo }, async () => {
+  for (const text of ['I am sorry, I cannot help with that.', '{"title": "Half an ans', '[]']) {
+    const { changes, scan, failure } = await file({}, { answer: { text } });
+    assert.deepEqual(changes, [], text);
+    assert.equal(scan.data.failed, 1, text);
+    assert.ok(failure, text);
+  }
+});
+
+test('keeps keys and document text out of error messages', { todo }, async () => {
+  for (const status of [400, 500]) {
+    const { scan, failure } = await file({}, { answer: { status, message: `Bad request with key ${FAKE_KEY} for "Contract Power Ltd. Letter number"` } });
+    assert.equal(scan.data.failed, 1);
+    assert.ok(failure);
+    const shown = scan.text + JSON.stringify(failure);
+    assert.ok(!shown.includes(FAKE_KEY), shown);
+    assert.ok(!shown.includes('Contract Power'), shown);
+  }
+});
+
+test('leaves out what the model is not sure of', { todo }, async () => {
+  const { document } = await file({ confidence: { title: 0.95, tags: 7, document_type: 'high' } });
+  assert.equal(document.title, filing.title);
+  assert.equal(document.correspondent, null, 'no confidence given');
+  assert.equal(document.document_type, null, 'not a number');
+  assert.deepEqual(document.tags, [], 'more than certain');
+});
+
+test('keeps what the model does not mention', async () => {
+  const { document } = await file({ correspondent: '', tags: [], document_type: undefined, document_date: undefined });
+  assert.equal(document.title, filing.title);
+  assert.equal(document.created.slice(0, 10), new Date().toLocaleDateString('sv', { timeZone: 'Europe/Zurich' }));
+});
+
+test('stores amounts and dates only when they are clear', { todo }, async () => {
+  const kinds = { Total: 'monetary', Paid: 'date' };
+  const ids = {};
+  for (const [name, data_type] of Object.entries(kinds)) ids[name] = (await paperless('/custom_fields/', { method: 'POST', body: { name, data_type } })).id;
+  await save({ automation: { assignCustomFields: true }, security: { customFields: Object.entries(kinds).map(([value, data_type]) => ({ value, data_type })) } });
+  const sure = { ...filing.confidence, custom_fields: 0.95 };
+  for (const [total, paid, amount, day] of [
+    ["CHF 1'250.40", '31.12.2026', 'CHF1250.40', '2026-12-31'],
+    ['1.234,56 €', '2026-12-31', 'EUR1234.56', '2026-12-31'],
+    ['10 to 20', '2026-01-01 to 2026-02-01', undefined, undefined],
+    ['USD 10 EUR 20', '03.13.2026', undefined, undefined]
+  ]) {
+    const { document, scan } = await file({ confidence: sure, custom_fields: { 0: { field_name: 'Total', value: total }, 1: { field_name: 'Paid', value: paid } } });
+    const stored = (name) => document.custom_fields.find((field) => field.field === ids[name])?.value;
+    assert.equal(document.title, filing.title, scan.text);
+    assert.deepEqual([stored('Total'), stored('Paid')], [amount, day], total);
+  }
+  await save({ automation: { assignCustomFields: false }, security: { customFields: [] } });
+  for (const id of Object.values(ids)) await paperless(`/custom_fields/${id}/`, { method: 'DELETE' });
+});
+
+test('does not work with an incomplete list', { todo }, async () => {
+  for (const list of ['/tags/', '/documents/']) {
+    const { scan, changes, waiting } = await file({}, { mode: 'review', faults: { change: (what, data) => what === `GET ${list}` && data?.results ? { ...data, count: data.count + 1, next: null } : undefined } });
+    assert.ok(scan.status >= 500, `${list} ${scan.text}`);
+    assert.deepEqual(changes, []);
+    assert.equal(waiting, undefined);
+  }
+});
+
+test('does not let guesses at once around the limit', { todo }, async () => {
+  const tries = await Promise.all(Array.from({ length: 15 }, () => call('POST', '/api/auth/login', { username: 'many-at-once', password: 'guess' })));
+  const checked = tries.filter(({ status }) => status === 401).length;
+  assert.ok(checked <= 10, `${checked} of 15 were checked`);
+  assert.ok(tries.every(({ status }) => status === 401 || status === 429));
 });
 
 /* ---------- actions ---------- */

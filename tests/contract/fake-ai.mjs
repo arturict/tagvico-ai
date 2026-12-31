@@ -17,7 +17,13 @@ export const filing = {
   confidence: { title: 0.95, tags: 0.9, correspondent: 0.9, document_type: 0.95, custom_fields: 0.5, owner: 0.1 }
 };
 
-function decide(body) {
+/**
+ * What happens to the next requests to file a document. `during` runs while Tagvico waits for the
+ * answer; `answer` replaces it: `{ text }`, or `{ status, message }` for an error.
+ */
+export const script = { during: null, answer: null };
+
+async function decide(body) {
   const messages = body.messages || [];
   const forced = body.tool_choice?.function?.name;
   if (forced) {
@@ -28,7 +34,10 @@ function decide(body) {
     ? message.content
     : (message?.content || []).map((part) => part.text || '').join('\n');
   const system = text(messages.find((message) => message.role === 'system'));
-  if (!/chat assistant of Tagvico/.test(system)) return { text: `\`\`\`json\n${JSON.stringify(filing)}\n\`\`\`` };
+  if (!/chat assistant of Tagvico/.test(system)) {
+    await script.during?.(messages);
+    return script.answer ?? { text: `\`\`\`json\n${JSON.stringify(filing)}\n\`\`\`` };
+  }
   const last = messages.at(-1);
   const question = text(messages.filter((message) => message.role === 'user').at(-1));
   if (last.role === 'tool') {
@@ -58,8 +67,8 @@ export function startFakeAi(port, host = '0.0.0.0') {
     if (request.headers.authorization !== `Bearer ${FAKE_KEY}`) return json(401, { error: { message: 'bad key' } });
     if (request.url === '/v1/models') return json(200, { object: 'list', data: [{ id: FAKE_MODEL, object: 'model' }] });
     if (request.url !== '/v1/chat/completions') return json(404, { error: { message: 'not here' } });
-    const plan = decide(body);
-    if (plan.status) return json(plan.status, { error: { message: 'scripted failure' } });
+    const plan = await decide(body);
+    if (plan.status) return json(plan.status, { error: { message: plan.message || 'scripted failure' } });
     const call = plan.tool && [{ index: 0, id: `call_${requests.length}`, type: 'function', function: { name: plan.tool, arguments: JSON.stringify(plan.input) } }];
     const reason = call ? 'tool_calls' : 'stop';
     const base = { id: `chat-${requests.length}`, created: 0, model: body.model };
