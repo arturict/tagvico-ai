@@ -111,7 +111,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, s
     let port = (try std.text.parse_i64(pick(vars, "TAGVICO_AI_PORT", pick(vars, "PORT", "3000")))).ok() ?? 0
     let data = pick(vars, "TAGVICO_DATA_DIR", "data")
     let web = pick(vars, "TAGVICO_WEB_DIR", "web")
-    if std.sys.Env.arg(1) is .Some(what) {
+    if std.sys.Env.arg(0) is .Some(what) {
         if !(what == "paperless-connection") { log("Unknown command $what"); return 2 }
         return provide { tagvico.db.Sqlite, tagvico.conf.Boot.With(vars, data, web) } { connection() catch { e => { log(e.message); 1 } } }
     }

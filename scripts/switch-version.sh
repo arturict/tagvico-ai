@@ -114,7 +114,7 @@ undo() {
 # Whether Blood waits for somebody to say if a new address is the same Paperless as before, or
 # nobody can tell.
 question() {
-  says=$(for_version blood run --rm --no-deps -T --entrypoint ./tagvico "$service" paperless-connection 2>/dev/null) || says=
+  says=$(for_version blood run --rm --no-deps -T --entrypoint timeout "$service" 30 ./tagvico paperless-connection 2>/dev/null) || says=
   case "$says" in *"paperless-connection: ok"* | *"paperless-connection: none"*) return 1 ;; *) return 0 ;; esac
 }
 # Current versions after 3.5.1 wait for that answer too. An older one would go on at once and write
