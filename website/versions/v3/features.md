@@ -173,23 +173,59 @@ Tagvico checks the write mode again before every automatic change. When you
 switch to **Review first** while a scan, a webhook or a batch is still running,
 its results wait for you and no tag, correspondent or type is created.
 
-Some results always wait for a person, in either mode: fields the model was not
-sure about, all fields when it gave no confidence at all, and amounts or dates
-that can be read in two ways, such as `1.234` or `03/04/2026`. The suggestion
-lists those values under **Check by hand**; applying it does not write them.
+Some results always wait for a person, in either mode:
+
+- Fields the model was not sure about, the date included. Leaving out a
+  confidence value counts as not sure. Small local models, for example with
+  Ollama, often leave all of them out, and then the whole suggestion waits. The
+  **Review queue** is in the account menu whenever something waits there. A
+  larger model usually gives the values.
+- Amounts or dates that can be read in two ways, such as `1.234` or
+  `03/04/2026`, and amounts with something else than a known currency, such as
+  `125 kWh`. The suggestion lists them under **Check by hand**; applying it does
+  not write them.
+- Values for a field somebody edited in Paperless while the model was working.
 
 Only fields that change are sent, and an existing correspondent or owner stays.
-A document with one of your ignore tags (`IGNORE_TAGS`) is never sent to an AI
-or OCR provider, whether it arrives by scan, webhook, bot or manual analysis.
+
+### Ignore tags
+
+Tagvico does not send a document with one of your ignore tags (`IGNORE_TAGS`) to
+an AI or OCR provider and does not change it: not in scans, webhooks, bot
+uploads and questions, the chat, manual analysis, or approvals. The tags are
+looked up by name each time, so a renamed tag counts at once.
+
+These cases are not covered, because a person decides about one document or the
+text is already in Tagvico: saving a document by hand, **Restore original**,
+syncing an action you made yourself, a tag merge you approved, and the titles of
+actions and earlier chat messages that were written before the document got the
+tag.
 
 ### Changing the Paperless address
 
-Suggestions, approvals, snapshots and running work belong to the Paperless they
-were made for, because another Paperless uses the same document numbers for
-other documents. After you change the address in Settings, Tagvico refuses to
-apply them. Reject them and scan again, or change the address back. A new host
-name for the same Paperless counts as another address, so work through the
-review queue before you change it.
+One Tagvico data folder belongs to one Paperless, because another Paperless uses
+the same document numbers for other documents. After the address changes, in
+Settings or in the environment, Tagvico stops processing and writing, and every
+page asks the owner one question:
+
+- **Same Paperless, new address**: everything stays and Tagvico carries on.
+- **A different Paperless**: Tagvico first saves a checked copy of its database.
+  Then history, snapshots, reviews, actions, chats, tag merges, queues and
+  failures start empty, and household members enter their Paperless token again.
+  Users, settings and prompts stay.
+
+Setting the old address again also ends the question, and nothing is lost.
+
+To go back after choosing a different Paperless:
+
+1. Stop Tagvico.
+2. In the data folder, delete `documents.db`, `documents.db-wal` and
+   `documents.db-shm`.
+3. Rename `documents.db.before-new-paperless-….bak` to `documents.db`.
+4. Set the old Paperless address and start Tagvico.
+
+The copy holds everything the database held. Delete it when you no longer need
+it.
 
 ### History, restoration, and retry control
 

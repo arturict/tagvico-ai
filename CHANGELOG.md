@@ -4,8 +4,19 @@
 
 A leaner and faster server, current AI models, a sturdier connection to
 Paperless-ngx, and current major versions of the main dependencies. Existing
-installs update without manual steps; saved settings, environment variables and
-the database schema are unchanged.
+installs update without manual steps; saved settings and environment variables
+are unchanged, and version 3.5.1 still starts on the same data folder.
+
+### What you may notice after the update
+
+- **With automatic filing, more documents can wait in the review queue.** An
+  answer without confidence values, or with zeros, is no longer written, and
+  that includes the date. Small Ollama models often leave the values out. The
+  review queue is in the account menu as soon as something waits there.
+- **`DRY_RUN` that is empty, `on` or misspelt now means "Review first".** Only a
+  clear `false`, `no`, `off` or `0` switches on automatic writing.
+- **A changed Paperless address asks one question**: the same Paperless under a
+  new address, or a different one. Until you answer, nothing is processed.
 
 ### Performance
 
@@ -62,30 +73,40 @@ Checked against the providers' own documentation and model lists on
 
 ### Fixed
 
-- **Results only go to the Paperless they came from.** After a change of the
+- **Records only go to the Paperless they came from.** After a change of the
   Paperless address, a running scan, a queued webhook, a pending suggestion, an
   approval or a stored snapshot could reach the document with the same number
-  in the other archive. Tagvico now refuses. A new host name for the same
-  Paperless counts as another address, so work through the review queue first.
+  in the other archive. A data folder now belongs to one Paperless. With "the
+  same Paperless" everything is kept. With "a different Paperless" Tagvico saves
+  a checked copy of the database first, and the records about documents, the
+  chats and the Paperless tokens of household members start empty.
 - **"Review first" applies at once.** The write mode is checked again before
   every automatic change, including new tags, correspondents and types. Results
   that were on their way wait for approval instead.
 - **A change is never blindly sent twice.** When the answer to a change got
-  lost, Tagvico reads the document again and only sends what is still missing,
-  so tags somebody added meanwhile survive. A change that Paperless confirmed
-  stays done when the check after it fails.
+  lost, Tagvico reads the document. If somebody edited it in the meantime, their
+  values stay and the suggestion waits for review. A change that Paperless
+  confirmed stays done when the check after it fails.
+- **Edits made while Tagvico works survive.** A document is read again right
+  before the change, after all names are looked up, and its ignore tags and
+  permissions are checked again.
 - **Provider keys and document text stay out of answers and logs.** A failed
   manual analysis could return them. It now answers with a plain message.
 - **Saving by hand sends only what you changed.** A title-only save cleared the
   tags and the correspondent, and so did a page that could not load their names.
-- **Ignore tags apply everywhere**: webhooks, bots, manual analysis, OCR and
-  approvals, no longer only scans.
+- **Ignore tags apply to more than scans**: webhooks, bots, chat, manual analysis,
+  OCR and approvals. A renamed tag counts at once. What a person does to one
+  document by hand still works; the documentation lists these cases.
 - **Local records are only deleted for documents Paperless confirms as gone**,
   one by one. An incomplete list used to be enough.
 - **Ambiguous amounts and dates are not guessed.** "10 to 20" became 1020.00.
-  Such values, `1.234` and `03/04/2026` now wait for you.
-- **Ollama answers follow the confidence check**, and an answer without any
-  confidence is reviewed. An unreadable answer counts as a failure.
+  Such values, `1.234`, `03/04/2026` and unknown units such as `125 kWh` now wait
+  for you.
+- **Ollama answers follow the confidence check.** An unreadable answer, or one
+  that is no filing answer such as `{"error": "no data"}`, counts as a failure
+  with every provider.
+- A review that a restart cut off no longer blocks its document.
+- The Paperless address works with and without `/api` in every part of the app.
 - **Bot uploads are filed like every other document**: with the review queue, the
   existing correspondent and tags added in the meantime.
 - **Switches accept `true`, `1`, `yes` and `on` everywhere.** "Existing only"
@@ -126,9 +147,7 @@ Checked against the providers' own documentation and model lists on
 - **Dates are never made up.** "31 August 2026" was stored as 1 January 1990. It
   is now read correctly, also in German and French, and text that is not a
   date leaves the current one alone.
-- **An empty or misspelt `DRY_RUN` no longer writes without approval.** Only a
-  clear `false`, `no`, `off` or `0` switches on automatic writing. A changed
-  write mode also applies to a scan started right after saving.
+- A changed write mode also applies to a scan started right after saving.
 - `%RESTRICTED_TAGS%` in a prompt is replaced with your tags; it was always
   empty. Select fields show their options instead of `[object Object]`.
 - Signing in takes the same time for a wrong password and an unknown username.
