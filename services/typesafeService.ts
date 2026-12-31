@@ -1,5 +1,6 @@
 import { buildFilingPlan, buildTextAssistPrompt, mapAnswersToDocument, parseTextAssist } from './typesafeFiling';
 import { generateWith } from './textGenerationService';
+import { assertMaySendToModel } from './modelGate';
 import { analysisFailure } from './providerFailure';
 import { errorText as errorMessage, PublicError } from './safeError';
 import type { Answer, Question } from './typesafeFiling';
@@ -67,8 +68,9 @@ class TypeSafeService {
       const plan = buildFilingPlan(content, existingTags, existingCorrespondentList, existingDocumentTypesList);
       const state = plan.state;
       if (plan.trimmed.length) console.warn(`[WARNING] TypeSafe request for document ${id} exceeded the request budget; shortened: ${plan.trimmed.join(', ')}`);
+      assertMaySendToModel();
       const response = await this.ask(state, plan.questions);
-      if (!response.answers) throw new PublicError('Invalid API response structure');
+      if (!Object.keys(plan.questions).some((question) => response.answers?.[question]) || !response.answers) throw new PublicError('Invalid API response structure');
 
       const policy = tagGroupService.getConfig();
       const document = mapAnswersToDocument(plan, state, response.answers, {

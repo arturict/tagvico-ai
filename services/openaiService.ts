@@ -7,8 +7,9 @@ const OpenAI = require('openai');
 const config = require('../config/config');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
-const confidenceGuard = require('./confidenceGuard');
-const { analysisFailure, parseModelAnswer, providerError, UNREADABLE_ANSWER } = require('./providerFailure');
+const { assertMaySendToModel } = require('./modelGate');
+const { readFilingAnswer } = require('./filingAnswer');
+const { analysisFailure, providerError } = require('./providerFailure');
 const { PublicError, errorText: errorMessage } = require('./safeError');
 const { filingPrompt } = require('./filingPrompt');
 const openaiBatchService = require('./openaiBatchService');
@@ -170,6 +171,7 @@ class OpenAIService extends ProviderAdapter {
         responsePayload.service_tier = 'flex';
       }
 
+      assertMaySendToModel();
       const response = provider === 'openai' && config.processingMode === 'batch'
         ? await openaiBatchService.enqueue(this.client, responsePayload)
         : await this.client.chat.completions.create(
@@ -191,17 +193,8 @@ class OpenAIService extends ProviderAdapter {
         totalTokens: usage.total_tokens
       };
 
-      let parsedResponse = parseModelAnswer(response.choices[0].message.content);
-      if (!Array.isArray(parsedResponse.tags) || typeof parsedResponse.correspondent !== 'string') {
-        throw new PublicError(UNREADABLE_ANSWER);
-      }
-
-      // Annotate the response with the held_for_review fields based on
-      // per-field confidence. Field values are never logged.
-      parsedResponse = confidenceGuard.annotateHeldFields(parsedResponse);
-
       return {
-        document: parsedResponse,
+        document: readFilingAnswer(response.choices[0].message.content),
         metrics: mappedUsage,
         truncated: truncatedContent.length < content.length
       };
@@ -252,6 +245,7 @@ class OpenAIService extends ProviderAdapter {
 
       const model = this.configuredModel();
 
+      assertMaySendToModel();
       const response = await this.client.chat.completions.create({
         model: model,
         messages: [

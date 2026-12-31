@@ -14,6 +14,7 @@ declare namespace confidenceGuard {
     | 'tags'
     | 'correspondent'
     | 'document_type'
+    | 'document_date'
     | 'custom_fields'
     | 'owner';
 
@@ -37,6 +38,7 @@ const CONFIDENCE_FIELDS: confidenceGuard.ConfidenceField[] = [
   'tags',
   'correspondent',
   'document_type',
+  'document_date',
   'custom_fields',
   'owner'
 ];
@@ -48,9 +50,6 @@ const CONFIDENCE_SCHEMA = {
   required: [...CONFIDENCE_FIELDS],
   additionalProperties: false
 };
-
-/** What waits for a person when an answer has no scores at all. The date has no score of its own. */
-const EVERYTHING = [...CONFIDENCE_FIELDS, 'document_date'] as const;
 
 function normaliseScore(score: unknown): number {
   const n = Number(score);
@@ -104,8 +103,9 @@ function extractConfidence(response: unknown): confidenceGuard.ConfidenceMap | n
  */
 function fieldsHeldForReview(
   confidence: confidenceGuard.ConfidenceMap | null
-): Array<confidenceGuard.ConfidenceField | 'document_date'> {
-  if (!confidence || typeof confidence !== 'object') return [...EVERYTHING];
+): confidenceGuard.ConfidenceField[] {
+  // No scores, an empty object and a zero all say the same: the model is not sure.
+  if (!confidence || typeof confidence !== 'object') return [...CONFIDENCE_FIELDS];
   const threshold = getThreshold();
   const held: confidenceGuard.ConfidenceField[] = [];
   for (const field of CONFIDENCE_FIELDS) {
@@ -129,7 +129,7 @@ function annotateHeldFields(
   response: Record<string, unknown> | null | undefined
 ): Record<string, unknown> {
   if (!response || typeof response !== 'object') {
-    return { held_for_review: [...EVERYTHING] };
+    return { held_for_review: [...CONFIDENCE_FIELDS] };
   }
   const confidence = extractConfidence(response);
   const held = fieldsHeldForReview(confidence);
@@ -137,7 +137,7 @@ function annotateHeldFields(
   // Log field names and scores only — never the field values themselves.
   if (confidence) {
     for (const field of held) {
-      const score = confidence[field as confidenceGuard.ConfidenceField];
+      const score = confidence[field];
       console.log(
         `[CONFIDENCE] field "${field}" held for review (score=${typeof score === 'number' ? score.toFixed(2) : 'n/a'}, threshold=${getThreshold().toFixed(2)})`
       );
@@ -161,12 +161,13 @@ function appendConfidencePrompt(basePrompt: string): string {
 
 Confidence scoring:
 - For every field you produce (title, tags, correspondent, document_type,
-  custom_fields, owner), also include a top-level "confidence" object with
+  document_date, custom_fields, owner), also include a top-level "confidence" object with
   one score in the range 0..1 per field, where 1.0 means "very confident"
   and 0.0 means "no signal at all".
 - Example shape:
   "confidence": { "title": 0.9, "tags": 0.8, "correspondent": 0.7,
-                  "document_type": 0.95, "custom_fields": 0.6, "owner": 0.4 }
+                  "document_type": 0.95, "document_date": 0.9,
+                  "custom_fields": 0.6, "owner": 0.4 }
 - Be honest about uncertainty. Fields with weak evidence should score below
   0.5 so the operator can review them.`;
   return `${basePrompt}${block}`;

@@ -10,11 +10,12 @@ import chatgptPlanAuthService, { ChatGPTPlanError, RESOURCE } from './chatgptPla
 import { resolveDataDirectory } from './dataDirectory';
 import { externalDataText, filingPrompt, filingSchema } from './filingPrompt';
 import { openAIReasoningEffort } from './openaiModelParameters';
-import { analysisFailure, parseModelAnswer, providerError, UNKNOWN_MODEL } from './providerFailure';
+import { readFilingAnswer } from './filingAnswer';
+import { assertMaySendToModel } from './modelGate';
+import { analysisFailure, providerError, UNKNOWN_MODEL } from './providerFailure';
 import { errorText } from './safeError';
 
 const config = require('../config/config');
-const confidenceGuard = require('./confidenceGuard');
 
 const MAX_STREAM_BYTES = 16 * 1024 * 1024;
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
@@ -22,6 +23,8 @@ const USAGE_URL = 'https://chatgpt.com/settings/usage';
 type Usage = { promptTokens: number; completionTokens: number; totalTokens: number };
 export type PlanResponse = { text: string; usage: Usage };
 type RespondOptions = {
+  /** Only for the check whether a model answers. Everything else goes through forModel(). */
+  withoutDocuments?: true;
   model: string;
   instructions?: string;
   input: string;
@@ -144,6 +147,7 @@ export function responsesPayload(options: RespondOptions) {
 }
 
 async function send(accessToken: string, options: RespondOptions) {
+  if (!options.withoutDocuments) assertMaySendToModel();
   const timeout = AbortSignal.timeout(config.chatgpt.timeoutMs);
   return fetch(`${RESOURCE}/responses`, {
     method: 'POST',
@@ -283,7 +287,7 @@ class ChatGPTPlanService {
         return;
       }
       try {
-        const result = await respond({ model: slug, input: 'Reply with exactly: OK' });
+        const result = await respond({ model: slug, input: 'Reply with exactly: OK', withoutDocuments: true });
         const ok = /\bOK\b/i.test(result.text);
         results.set(slug, ok);
         fresh[slug] = { ok, checkedAt: Date.now() };
@@ -370,7 +374,7 @@ class ChatGPTPlanService {
         schema: { name: 'tagvico_document', schema: filingSchema(fieldNames), strict: true },
         reasoningEffort: process.env.AI_REASONING_EFFORT
       });
-      const document = confidenceGuard.annotateHeldFields(parseModelAnswer(result.text));
+      const document = readFilingAnswer(result.text);
       return { document, metrics: result.usage, truncated: false };
     } catch (error) {
       return analysisFailure(error, 'ChatGPT plan');

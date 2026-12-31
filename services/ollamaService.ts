@@ -5,6 +5,8 @@ const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
 const { answerContract, existingNames, knownCustomFields } = require('./filingPrompt');
 const { normalizeProvider } = require('./providerCatalogService');
+const { filingAnswer } = require('./filingAnswer');
+const { assertMaySendToModel } = require('./modelGate');
 const { analysisFailure, providerError, UNREADABLE_ANSWER } = require('./providerFailure');
 const { PublicError, errorText: errorMessage } = require('./safeError');
 const confidenceGuard = require('./confidenceGuard');
@@ -134,13 +136,13 @@ class OllamaService {
             const parsedResponse = this._processOllamaResponse(response);
 
             // Check for missing data
-            if (parsedResponse.tags.length === 0 && parsedResponse.correspondent === null) {
+            if (!(parsedResponse.tags as unknown[]).length && !parsedResponse.correspondent) {
                 console.warn('No tags or correspondent found in response from Ollama for Document. Please review your prompt or switch to OpenAI for better results.');
             }
 
             // Return results in consistent format
             return {
-                document: confidenceGuard.annotateHeldFields(parsedResponse),
+                document: parsedResponse,
                 metrics: this._metricsFromOllamaResponse(response),
                 truncated: false
             };
@@ -260,6 +262,7 @@ class OllamaService {
      */
     async _callOllamaAPI(prompt: string, systemPrompt: string, numCtx: number, schema: JsonSchema) {
         this.refreshConfig();
+        assertMaySendToModel();
         const response = await this.client.post(`${this.apiUrl}/api/generate`, {
             model: this.model,
             prompt: prompt,
@@ -295,21 +298,7 @@ class OllamaService {
     _processOllamaResponse(responseData: OllamaResponseData) {
         const { response } = responseData;
         if (!response) throw new PublicError('No response data from Ollama API');
-        return this._filingAnswer(typeof response === 'object' ? response : this._parseResponse(response));
-    }
-
-    /** The fields Tagvico reads from an answer. */
-    _filingAnswer(answer: Record<string, unknown>) {
-        return {
-            tags: Array.isArray(answer.tags) ? answer.tags : [],
-            correspondent: answer.correspondent || null,
-            title: answer.title || null,
-            document_date: answer.document_date || null,
-            document_type: answer.document_type || null,
-            language: answer.language || null,
-            custom_fields: answer.custom_fields || null,
-            confidence: answer.confidence ?? null
-        };
+        return filingAnswer(typeof response === 'object' ? response : this._parseResponse(response));
     }
 
     _metricsFromOllamaResponse(responseData: OllamaResponseData) {
@@ -366,6 +355,7 @@ class OllamaService {
             const systemPrompt = `You are a helpful assistant. Generate a clear, concise, and informative response to the user's question or request.`;
 
             // Call Ollama API without enforcing a specific response format
+            assertMaySendToModel();
             const response = await this.client.post(`${this.apiUrl}/api/generate`, {
                 model: this.model,
                 prompt: prompt,
