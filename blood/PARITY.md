@@ -59,7 +59,7 @@ both; until #85 is merged they do not count for the current version.
 - Documents with an ignore tag never go to a model, neither from a scan nor from the chat, and no
   suggestion or approval changes them.
 - Error messages say what went wrong in Tagvico's own words, never the text of the provider.
-- A list that Paperless returned only in part stops the scan.
+- A list that Paperless returned in a form nobody can read stops the scan.
 - `RESTRICT_TO_…` settings hold for every value except empty, `no`, `false`, `0` and `off`. An old
   `DRY_RUN` means automatic mode only with `false`, `0`, `no` or `off`.
 
@@ -71,6 +71,10 @@ Where the Blood version still behaves differently from #85:
   that nothing arrived.
 - `/api/scan/now` always waits until the scan is finished; there is no `wait=false`, and
   `/api/processing-status` has no `scan`. Settings have no `ai.modelNotice`.
+- While the Paperless in Settings is another one, stored records cannot be looked at either. #85 still
+  shows them and lets people open an empty chat; it refuses changes and requests like Blood does.
+- A list with fewer entries than Paperless says stops the scan. #85 checks the number only before it
+  deletes local records, which Blood never does.
 - The history filters are not sorted.
 - At most eight passwords are checked at the same time; further sign-ins get 429.
 - While writing to Paperless is paused, a scan answers 503 and nothing is analysed, so nothing is
