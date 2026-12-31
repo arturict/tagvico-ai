@@ -129,7 +129,13 @@ test('both versions make the same database', async () => {
     folders[kind] = path.join(work, `fresh-${kind}`);
     await stop(await up(kind, folders[kind]));
   }
-  assert.deepEqual(layout(folders.blood), layout(folders.node));
+  // Made at the start or when first needed, depending on the version. Where both have them, they
+  // have to be the same.
+  const late = /^\w+ (tag_exceptions|tag_ai_assignments|idx_tag_exceptions_pending) /;
+  const [blood, node] = [layout(folders.blood), layout(folders.node)];
+  const name = (line) => line.split(' ', 2).join(' ');
+  const shared = (lines, others) => lines.filter((line) => !late.test(line) || others.some((other) => name(other) === name(line)));
+  assert.deepEqual(shared(blood, node), shared(node, blood));
 });
 
 test('goes to Blood and back without losing anything', async (t) => {
