@@ -2,7 +2,7 @@ import { revalidatePath } from 'next/cache';
 import { assertCanMutateWorkspace, assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
-const sync = require('../../../../../services/actionSyncService') as typeof import('../../../../../services/actionSyncService');
+import * as sync from '@root/services/actionSyncService';
 
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {

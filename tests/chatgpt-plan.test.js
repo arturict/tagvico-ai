@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
+const { createHash, generateKeyPairSync, sign } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -11,7 +11,7 @@ const providerRegistry = require('../dist/services/providerRegistry');
 
 const auth = authModule.default;
 const CLIENT_ID = 'oaiapp_test123';
-const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key', alg: 'RS256', use: 'sig' };
 
 function idToken(claims) {
@@ -21,7 +21,7 @@ function idToken(claims) {
     iss: 'https://auth.openai.com', aud: CLIENT_ID, sub: 'user-1', email: 'reader@example.com',
     iat: now, exp: now + 3600, ...claims
   })).toString('base64url');
-  const signature = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url');
+  const signature = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url');
   return `${header}.${payload}.${signature}`;
 }
 
@@ -33,7 +33,7 @@ function sse(events) {
 
 const calls = [];
 let nonce = '';
-let tokenResponses = [];
+const tokenResponses = [];
 let responsesReply = () => sse([]);
 const originalFetch = global.fetch;
 
@@ -119,7 +119,7 @@ test('completing sign-in exchanges the code with PKCE and stores owner-only cred
   assert.equal(exchange.body.grant_type, 'authorization_code');
   assert.equal(exchange.body.client_id, CLIENT_ID);
   assert.equal(exchange.body.resource, 'https://api.openai.com/v1');
-  const challenge = crypto.createHash('sha256').update(exchange.body.code_verifier).digest('base64url');
+  const challenge = createHash('sha256').update(exchange.body.code_verifier).digest('base64url');
   assert.equal(challenge, url.searchParams.get('code_challenge'));
 
   const file = path.join(resolveDataDirectory(), 'chatgpt', 'auth.json');

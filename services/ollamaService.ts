@@ -1,13 +1,10 @@
 const {
     calculateTokens,
-    calculateTotalPromptTokens,
-    truncateToTokenLimit,
     writePromptToFile
 } = require('./serviceUtils');
 const axios = require('axios');
 const config = require('../config/config');
 const os = require('os');
-const OpenAI = require('openai');
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
@@ -121,7 +118,7 @@ class OllamaService {
             await this._handleThumbnailCaching(id);
 
             // Get external API data if available and validate it
-            let externalApiData = options.externalApiData ?? null;
+            const externalApiData = options.externalApiData ?? null;
             let validatedExternalApiData = null;
 
             if (externalApiData !== null && externalApiData !== undefined) {
@@ -283,7 +280,6 @@ class OllamaService {
      */
     _buildPrompt(content: string, existingTags: string[] = [], existingCorrespondent: NamedValue[] = [], existingDocumentTypes: NamedValue[] = [], options: AnalysisOptions = {}) {
         let systemPrompt;
-        let promptTags = '';
 
         // Validate that existingCorrespondent is an array and handle if it's not
         const correspondentList = Array.isArray(existingCorrespondent)
@@ -345,10 +341,8 @@ class OllamaService {
             Pre-existing correspondents: ${existingCorrespondentList}\n\n
             Pre-existing document types: ${existingDocumentTypesList}\n\n
             ` + config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-            promptTags = '';
         } else {
             systemPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-            promptTags = '';
         }
 
         // Get validated external API data if available
@@ -378,7 +372,6 @@ class OllamaService {
         }
 
         if (process.env.USE_PROMPT_TAGS === 'yes') {
-            promptTags = process.env.PROMPT_TAGS || '';
             systemPrompt = `
             Take these tags and try to match one or more to the document content.\n\n
             ` + config.specialPromptPreDefinedTags;
@@ -455,7 +448,7 @@ class OllamaService {
      * @returns {string} System prompt
      */
     _generateSystemPrompt(customFieldsStr: string) {
-        let systemPromptTemplate = `${promptPolicyService.configuredPrompt()}
+        const systemPromptTemplate = `${promptPolicyService.configuredPrompt()}
 
             YOU MUSTNOT: Ask for additional information or clarification, or ask questions about the document, or ask for additional context.
             YOU MUSTNOT: Return a response without the desired JSON format.

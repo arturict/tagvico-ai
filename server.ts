@@ -68,14 +68,15 @@ const telegramBotService = require('./services/telegramBotService');
 const discordBotService = require('./services/discordBotService');
 const actionSyncService = require('./services/actionSyncService');
 
-const htmlLogger = new Logger({
+// Each logger also copies everything written to the console into its file.
+new Logger({
   logFile: 'logs.html',
   format: 'html',
   timestamp: true,
   maxFileSize: 1024 * 1024 * 10
 });
 
-const txtLogger = new Logger({
+new Logger({
   logFile: 'logs.txt',
   format: 'txt',
   timestamp: true,
@@ -263,7 +264,7 @@ async function saveOpenApiSpec() {
 }
 
 // Document processing functions
-async function processDocument(doc: DocumentRecord, existingTags: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], ownUserId: number | null) {
+async function processDocument(doc: DocumentRecord, existingTags: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], _ownUserId: number | null) {
   const isProcessed = await documentModel.isDocumentProcessed(doc.id);
   if (isProcessed) return null;
   if (await documentModel.isDocumentFailed(doc.id)) return null;
@@ -471,7 +472,7 @@ async function scanDocuments(source = 'scheduler') {
     existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedResource) => correspondent.name);
     
     //get existing document types list
-    let existingDocumentTypesList = existingDocumentTypes.map((docType: NamedResource) => docType.name);
+    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedResource) => docType.name);
     
     // Extract tag names from tag objects
     const existingTagNames = existingTags.map((tag: NamedResource) => tag.name);

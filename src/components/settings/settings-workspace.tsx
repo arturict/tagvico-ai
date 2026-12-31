@@ -492,7 +492,7 @@ function OwnerSettingsWorkspace({
     void loadProviderAuth(configuredProviderId);
     setProbeStatus('');
     // Authentication is shown for the provider currently being configured.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [configuredProviderId]);
 
   useEffect(() => {

@@ -1,12 +1,10 @@
 const {
   calculateTokens,
   calculateTotalPromptTokens,
-  truncateToTokenLimit,
-  writePromptToFile
+  truncateToTokenLimit
 } = require('./serviceUtils');
 const OpenAI = require('openai');
 const config = require('../config/config');
-const tiktoken = require('tiktoken');
 const fs = require('fs').promises;
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
@@ -14,6 +12,14 @@ const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
 const confidenceGuard = require('./confidenceGuard');
 const promptPolicyService = require('./promptPolicyService');
+type MessagePart = { type: string; text?: string; image_url?: { url: string } };
+type CompletionPayload = {
+  model: string;
+  messages?: Array<{ role: string; content: string | MessagePart[] }>;
+  max_tokens?: number;
+  temperature?: number;
+  response_format?: unknown;
+};
 type AnalysisOptions = { externalApiData?: unknown };
 type CustomField = { value: string };
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -59,7 +65,7 @@ class CustomOpenAIService {
     this.model = providerConfig?.model || '';
   }
 
-  async createCompletion(payload: Record<string, any>) {
+  async createCompletion(payload: CompletionPayload) {
     const [{ generateText }, { createOpenAICompatible }] = await Promise.all([
       nativeImport('ai'),
       nativeImport('@ai-sdk/openai-compatible')
@@ -72,13 +78,13 @@ class CustomOpenAIService {
       apiKey: providerConfig.apiKey || 'Tagvico AI-compatible',
       includeUsage: true
     });
-    const messages = (payload.messages || []).filter((message: Record<string, unknown>) => message.role !== 'system').map((message: Record<string, any>) => ({
+    const messages = (payload.messages || []).filter((message) => message.role !== 'system').map((message) => ({
       role: message.role,
-      content: Array.isArray(message.content) ? message.content.map((part: Record<string, any>) => part.type === 'image_url'
-        ? { type: 'image', image: part.image_url.url }
+      content: Array.isArray(message.content) ? message.content.map((part) => part.type === 'image_url'
+        ? { type: 'image', image: part.image_url?.url }
         : part) : message.content
     }));
-    const system = (payload.messages || []).find((message: Record<string, unknown>) => message.role === 'system')?.content;
+    const system = (payload.messages || []).find((message) => message.role === 'system')?.content;
     const effort = String(process.env.AI_REASONING_EFFORT || 'auto');
     const result = await generateText({
       model: compatible.chatModel(payload.model),
@@ -112,10 +118,10 @@ class CustomOpenAIService {
       const { thumbnailAvailable, thumbnailData } = await loadThumbnail(id);
 
       // Format existing tags
-      let existingTagsList = existingTags.join(', ');
+      const existingTagsList = existingTags.join(', ');
 
       // Get external API data if available and validate it
-      let externalApiData = options.externalApiData ?? null;
+      const externalApiData = options.externalApiData ?? null;
       let validatedExternalApiData = null;
 
       if (externalApiData !== null && externalApiData !== undefined) {
@@ -242,7 +248,7 @@ class CustomOpenAIService {
         content: buildUserMessage(truncatedContent, thumbnailAvailable ? thumbnailData : null)
       };
 
-      const responsePayload: Record<string, unknown> = {
+      const responsePayload: CompletionPayload = {
         model,
         messages: [
           {

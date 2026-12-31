@@ -4,7 +4,6 @@ const {
   truncateToTokenLimit,
   writePromptToFile
 } = require('./serviceUtils');
-const OpenAI = require('openai');
 const AzureOpenAI = require('openai').AzureOpenAI;
 const config = require('../config/config');
 const fs = require('fs').promises;
@@ -51,10 +50,10 @@ class AzureOpenAIService {
       const { thumbnailAvailable, thumbnailData } = await loadThumbnail(id);
 
       // Format existing tags
-      let existingTagsList = existingTags.join(', ');
+      const existingTagsList = existingTags.join(', ');
 
       // Get external API data if available and validate it
-      let externalApiData = options.externalApiData ?? null;
+      const externalApiData = options.externalApiData ?? null;
       let validatedExternalApiData = null;
 
       if (externalApiData !== null && externalApiData !== undefined) {

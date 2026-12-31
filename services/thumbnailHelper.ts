@@ -16,7 +16,7 @@ const config = require('../config/config') as {
   paperless?: { apiUrl?: string; apiToken?: string };
 };
 // paperlessService is still JS — treat it as untyped until it is migrated.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
+ 
 const paperlessService = require('./paperlessService') as {
   getThumbnailImage: (id: number | string) => Promise<Buffer | null>;
 };

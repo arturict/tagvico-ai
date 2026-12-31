@@ -11,8 +11,7 @@ import {
 } from '@/components/settings/sections';
 import type { ChannelSettingsView, SettingsResponse } from '@/components/settings/types';
 
-const settingsV3Module = require('@root/services/settingsV3Service');
-const settingsV3Service = settingsV3Module.default || settingsV3Module;
+import settingsV3Service from '@root/services/settingsV3Service';
 
 export const dynamic = 'force-dynamic';
 

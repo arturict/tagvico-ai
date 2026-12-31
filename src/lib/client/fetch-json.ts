@@ -42,7 +42,7 @@ export async function fetchJson<T>(url: string, options: FetchJsonOptions = {}):
     }
     return payload as T;
   } catch (error) {
-    if (timedOut) throw new Error('The request timed out. Try again.');
+    if (timedOut) throw new Error('The request timed out. Try again.', { cause: error });
     throw error;
   } finally {
     globalThis.clearTimeout(timer);

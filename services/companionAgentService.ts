@@ -162,6 +162,8 @@ function guarded<Name extends CompanionToolName>(
     try {
       return await run(companionToolSchemas[name].parse(input) as CompanionToolInput<Name>);
     } catch (error) {
+      // Without `cause`: the original may hold a URL, token or provider response.
+      // eslint-disable-next-line preserve-caught-error
       throw new Error(classifyCompanionToolError(error));
     }
   };

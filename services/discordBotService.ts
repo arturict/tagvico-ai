@@ -862,6 +862,8 @@ class DiscordBotService {
       });
       buffer = Buffer.from(response.data);
     } catch (error) {
+      // Without `cause`: the request error carries the signed attachment URL.
+      // eslint-disable-next-line preserve-caught-error
       throw new Error(`Failed to download attachment: ${errorMessage(error)}`);
     }
 

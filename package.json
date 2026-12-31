@@ -35,7 +35,7 @@
     "typecheck": "pnpm run typecheck:backend && pnpm run typecheck:web",
     "typecheck:backend": "tsc -p tsconfig.backend.json --noEmit",
     "typecheck:web": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint eslint.config.mjs"
+    "lint": "eslint ."
   },
   "keywords": [
     "paperless-ngx",
@@ -117,6 +117,7 @@
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.15.0",
     "nodemon": "^3.1.14",
     "postcss": "8.5.35",

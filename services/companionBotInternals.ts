@@ -60,6 +60,7 @@ export interface DocumentQuestionResult {
  * Strip ASCII control characters and trim whitespace.
  */
 export const safeText = (value: unknown): string =>
+  // eslint-disable-next-line no-control-regex -- control characters are what this removes
   String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
 
 /**
@@ -343,6 +344,7 @@ export function chunkTelegramText(text: string): string[] {
  * on major operating systems.
  */
 export function sanitizedFilename(value: string, fallback: string): string {
+  // eslint-disable-next-line no-control-regex -- control characters are what this removes
   const cleaned = value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
   return (cleaned || fallback).slice(0, 180);
 }

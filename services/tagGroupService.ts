@@ -37,7 +37,7 @@ function defaults(): TagGroup[] {
 }
 
 function parseGroups(value: unknown): TagGroup[] {
-  let supplied: Record<string, unknown>[] = [];
+  let supplied: Record<string, unknown>[];
   try {
     const parsed: unknown = Array.isArray(value) ? value : JSON.parse(String(value || '[]'));
     supplied = Array.isArray(parsed) ? parsed.filter(isRecord) : [];

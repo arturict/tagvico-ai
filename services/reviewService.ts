@@ -6,11 +6,11 @@
 import fs from 'fs';
 import path from 'path';
 import { resolveDataDirectory } from './dataDirectory';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const documentModel = require('../models/document');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const paperlessService = require('./paperlessService');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const historyService = require('./historyService');
 const config = require('../config/config');
 const controlledTaggingService = require('./controlledTaggingService');

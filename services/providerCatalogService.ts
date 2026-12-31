@@ -113,7 +113,7 @@ const DEFAULT_MODELS = {
   typesafe: 'jev-latest'
 };
 
-function normalizeOpenAIModel(model?: string, env: EnvLike = process.env) {
+function normalizeOpenAIModel(model?: string) {
   return model?.trim() || DEFAULT_MODELS.openai;
 }
 

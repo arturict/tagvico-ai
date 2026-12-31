@@ -9,7 +9,6 @@ const {
 const { resolveEnv } = require('../services/configHelpers');
 const { resolveDataDirectory } = require('../services/dataDirectory');
 const { applyPersistedAiSelection } = require('../services/managedAiSelection');
-const currentDir = decodeURIComponent(process.cwd());
 const dataDir = resolveDataDirectory();
 let packageVersion = '3.1.2';
 try {
@@ -30,15 +29,15 @@ const injectedEnvironment: Set<string> = processGlobals[injectedEnvironmentSymbo
   ?? (processGlobals[injectedEnvironmentSymbol] = new Set(
     Object.keys(process.env).filter((key) => String(process.env[key] ?? '').trim())
   ));
-let persistedEnvironment = {};
+let persistedEnvironment: Record<string, string> = {};
 try {
   persistedEnvironment = require('dotenv').parse(fs.readFileSync(envPath));
 } catch {
-  persistedEnvironment = {};
+  // First start: nothing has been saved yet.
 }
 // dotenv's override:false would also keep an empty Compose placeholder, so apply persisted values
 // to every key that the host did not set to a real value.
-for (const [key, value] of Object.entries(persistedEnvironment as Record<string, string>)) {
+for (const [key, value] of Object.entries(persistedEnvironment)) {
   if (!injectedEnvironment.has(key)) process.env[key] = value;
 }
 applyPersistedAiSelection(process.env, persistedEnvironment);

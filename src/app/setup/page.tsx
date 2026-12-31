@@ -5,8 +5,7 @@ import { SetupWizard } from '@/components/settings/setup-wizard';
 import { Mascot } from '@/components/mascot/mascot';
 import type { ProviderDescriptor } from '@/components/settings/types';
 
-const providerRegistryModule = require('@root/services/providerRegistry');
-const providerRegistry = providerRegistryModule.default || providerRegistryModule;
+import providerRegistry from '@root/services/providerRegistry';
 
 export const dynamic = 'force-dynamic';
 export const metadata = { title: 'Setup' };

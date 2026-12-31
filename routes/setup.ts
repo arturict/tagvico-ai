@@ -55,7 +55,6 @@ const configFile = require('../config/config.js');
 const onboardingService = require('../services/onboardingService');
 const jwt = require('../services/jwtCompat');
 const bcrypt = require('bcryptjs');
-const cookieParser = require('cookie-parser');
 const { authenticateJWT, isAuthenticated } = require('./auth.js');
 const { getJwtSecret } = require('../services/authSecret');
 const { resolveDataDirectory } = require('../services/dataDirectory');
@@ -125,7 +124,6 @@ const injectedEnvironmentValue = (name: string): string | undefined =>
   setupService.injectedEnvironmentValue(name);
 const {
   buildUiConfig,
-  normalizeArray,
   normalizeProviderPayload,
   parseBooleanFlag,
   processSystemPrompt,
@@ -243,10 +241,8 @@ require('dotenv').config({ path: require('path').join(resolveDataDirectory(), '.
  *           example: "#FF5733"
  */
 
-// API endpoints that should not redirect
-const API_ENDPOINTS = ['/health'];
 // Routes that don't require authentication
-let PUBLIC_ROUTES = [
+const PUBLIC_ROUTES = [
   '/health',
   '/api/health',
   '/login',
@@ -261,7 +257,6 @@ let PUBLIC_ROUTES = [
   '/api/codex',
   '/api/copilot'
 ];
-declare let runningTask: boolean;
 
 async function recoverCompletedSetup(): Promise<boolean> {
   const configured = await setupService.isConfigured();
@@ -615,86 +610,6 @@ router.post('/login', loginLimiter, async (req: Req, res: Res) => {
 router.get('/logout', (req: Req, res: Res) => {
   res.clearCookie('jwt');
   res.redirect('/login');
-});
-
-/**
- * @swagger
- * /sampleData/{id}:
- *   get:
- *     summary: Get sample data for a document
- *     description: |
- *       Retrieves sample data extracted from a document, including processed text content
- *       and any metadata that has been extracted or processed by the AI.
- *       
- *       This endpoint is commonly used for previewing document data in the UI before
- *       completing document processing or updating metadata.
- *     tags:
- *       - Documents
- *       - API
- *     security:
- *       - BearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema:
- *           type: integer
- *         description: Document ID to retrieve sample data for
- *         example: 123
- *     responses:
- *       200:
- *         description: Document sample data retrieved successfully
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 content:
- *                   type: string
- *                   description: Extracted text content from the document
- *                   example: "Invoice from Acme Corp. Total amount: $125.00, Due date: 2023-08-15"
- *                 metadata:
- *                   type: object
- *                   description: Any metadata that has been extracted from the document
- *                   properties:
- *                     title:
- *                       type: string
- *                       example: "Acme Corp Invoice - August 2023"
- *                     tags:
- *                       type: array
- *                       items:
- *                         type: string
- *                       example: ["Invoice", "Finance"]
- *                     correspondent:
- *                       type: string
- *                       example: "Acme Corp"
- *       404:
- *         description: Document not found
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 error:
- *                   type: string
- *                   example: "Document not found"
- *       500:
- *         description: Server error
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/Error'
- */
-router.get('/sampleData/:id', async (req: Req, res: Res) => {
-  try {
-    //get all correspondents from one document by id
-    const document = await paperlessService.getDocument(req.params.id);
-    const correspondents = await paperlessService.getCorrespondentsFromDocument(document.id);
-
-  } catch (error) {
-    console.error('[ERRO] loading sample data:', error);
-    res.status(500).json({ error: 'Error loading sample data' });
-  }
 });
 
 router.get('/playground', protectApiRoute, retiredUiRoute('/manual'));
@@ -1133,7 +1048,7 @@ router.get('/api/history/:id/details', async (req: Req, res: Res) => {
   const events = historyService.getAllByDocumentId(documentId);
   if (!events.length) return res.status(404).json({ error: 'No history row for document' });
   const original = await documentModel.getOriginalData(documentId);
-  let originalSnapshot: Record<string, unknown> = {};
+  let originalSnapshot: Record<string, unknown>;
   try {
     originalSnapshot = JSON.parse(original?.snapshot_json || '{}');
   } catch {
@@ -1862,18 +1777,6 @@ function persistWriteMode(payload: UnknownRecord, ensureDefault = false) {
     });
   }
   return ensureDefault ? reviewService.writeReviewConfig({}) : reviewService.loadReviewConfig();
-}
-
-function buildViewModel(config: UnknownRecord) {
-  return {
-    config,
-    providerCatalog: providerCatalogService.buildCatalog(config),
-    // Safe defaults so setup/settings EJS templates never hit a ReferenceError.
-    // Callers can override any of these via the render() options object.
-    success: null,
-    error: null,
-    settingsError: null
-  };
 }
 
 function resetRuntimeServices() {
@@ -2951,7 +2854,6 @@ async function processQueue(customPrompt?: string) {
 router.post('/api/webhook/document', async (req: Req, res: Res) => {
   try {
     const { url, prompt } = req.body;
-    let usePrompt = false;
     if (!url) {
       return res.status(400).send('Missing document URL');
     }
@@ -2966,7 +2868,6 @@ router.post('/api/webhook/document', async (req: Req, res: Res) => {
       
       documentQueue.push(document);
       if (prompt) {
-        usePrompt = true;
         console.log('[DEBUG] Using custom prompt:', prompt);
         await processQueue(String(prompt));
       } else {
@@ -3449,13 +3350,13 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  */
 router.post('/manual/analyze', express.json(), async (req: Req, res: Res) => {
   try {
-    const { content, existingTags, id } = req.body;
+    const { content, id } = req.body;
     let existingCorrespondentList = await paperlessService.listCorrespondentsNames();
     existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedItem) => correspondent.name);
     let existingTagsList = await paperlessService.listTagNames();
     existingTagsList = existingTagsList.map((tags: NamedItem) => tags.name);
-    let existingDocumentTypes = await paperlessService.listDocumentTypesNames();
-    let existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
+    const existingDocumentTypes = await paperlessService.listDocumentTypesNames();
+    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
     
     if (!content || typeof content !== 'string') {
       console.log('Invalid content received:', content);
@@ -3960,41 +3861,10 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
     }
 
     const { 
-      paperlessUrl, 
-      paperlessToken,
-      paperlessUsername,
-      aiProvider,
-      openaiKey,
-      openaiModel,
-      ollamaUrl,
-      ollamaModel,
-      scanInterval,
-      systemPrompt,
-      showTags,
-      tokenLimit,
-      responseTokens,
-      tags,
-      aiProcessedTag,
-      aiTagName,
-      usePromptTags,
-      promptTags,
       username,
       password,
-      useExistingData,
-      customApiKey,
-      customBaseUrl,
-      customModel,
-      activateTagging,
-      activateCorrespondents,
-      activateDocumentType,
-      activateTitle,
       activateCustomFields,
-      customFields,
-      disableAutomaticProcessing,
-      azureEndpoint,
-      azureApiKey,
-      azureDeploymentName,
-      azureApiVersion
+      customFields
     } = req.body;
 
     // Log setup request with sensitive data redacted
@@ -4069,7 +3939,7 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
     }
 
     // Process custom fields if enabled
-    let processedCustomFields = [];
+    const processedCustomFields = [];
     if (customFields && activateCustomFields) {
       try {
         const parsedFields = typeof customFields === 'string' 
@@ -4607,7 +4477,7 @@ router.post('/api/compatible/models', allowDuringSetup, express.json({ limit: '8
       if (!response.ok) throw new Error(`Endpoint returned HTTP ${response.status}`);
       const payload = await response.json() as { data?: unknown[]; models?: unknown[] };
       const entries = Array.isArray(payload.data) ? payload.data : Array.isArray(payload.models) ? payload.models : [];
-      const models = entries.slice(0, 500).map((entry: any) => ({
+      const models = entries.slice(0, 500).map((entry) => entry as Record<string, unknown> | null).map((entry) => ({
         id: String(entry?.id || entry?.model || ''),
         name: String(entry?.name || entry?.display_name || entry?.id || entry?.model || '')
       })).filter((entry) => entry.id);

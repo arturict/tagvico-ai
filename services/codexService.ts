@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-require-imports */
+ 
 const config = require('../config/config');
 const tagGroupService = require('./tagGroupService');
 const confidenceGuard = require('./confidenceGuard');

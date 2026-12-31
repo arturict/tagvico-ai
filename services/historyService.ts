@@ -10,7 +10,7 @@ import path from 'path';
 import fs from 'fs';
 import { resolveDataDirectory } from './dataDirectory';
 // better-sqlite3 11 does not bundle TypeScript declarations.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const Database = require('better-sqlite3');
 
 const dataDir = resolveDataDirectory();
@@ -215,7 +215,7 @@ function getById(id: number | string) {
 }
 
 function parseRow(row: HistoryRow) {
-  let parsedTags: unknown[] = [];
+  let parsedTags: unknown[];
   try {
     parsedTags = row.tags ? JSON.parse(row.tags) : [];
   } catch {

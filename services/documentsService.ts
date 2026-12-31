@@ -1,5 +1,5 @@
 // services/documentsService.js
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const paperlessService = require('./paperlessService');
 
 interface NamedEntity { id: number; name: string }

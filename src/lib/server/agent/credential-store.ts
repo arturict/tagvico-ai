@@ -1,8 +1,9 @@
 import 'server-only';
 import type { CompanionModelSelection } from '../../../../contracts/companion';
+import { runtimeEnvironmentValue } from '../../../../services/runtimeEnvironment';
 
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- config is a CommonJS module
 const config = require('../../../../config/config');
-const { runtimeEnvironmentValue } = require('../../../../services/runtimeEnvironment') as typeof import('../../../../services/runtimeEnvironment');
 
 export function runtimeConfiguration(selection?: CompanionModelSelection | null) {
   const provider = String(selection?.providerInstanceId || runtimeEnvironmentValue(

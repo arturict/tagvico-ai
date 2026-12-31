@@ -83,7 +83,7 @@ function buildUiConfig(env: Environment = process.env, version = '') {
     AI_MODEL: env.AI_MODEL || effectiveModel,
     OPENAI_API_KEY: '',
     OPENAI_API_KEY_CONFIGURED: Boolean(env.OPENAI_API_KEY),
-    OPENAI_MODEL: normalizeOpenAIModel(env.OPENAI_MODEL || getDefaultModel('openai'), env),
+    OPENAI_MODEL: normalizeOpenAIModel(env.OPENAI_MODEL || getDefaultModel('openai')),
     ANTHROPIC_API_KEY: '',
     ANTHROPIC_API_KEY_CONFIGURED: Boolean(env.ANTHROPIC_API_KEY),
     ANTHROPIC_MODEL: env.ANTHROPIC_MODEL || getDefaultModel('anthropic'),
@@ -186,7 +186,7 @@ function normalizeProviderPayload(payload: ConfigLike = {}) {
     getDefaultModel(provider);
 
   if (provider === 'openai') {
-    selectedModel = normalizeOpenAIModel(selectedModel, payload);
+    selectedModel = normalizeOpenAIModel(selectedModel);
   }
 
   return {

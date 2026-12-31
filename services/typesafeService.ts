@@ -60,7 +60,7 @@ class TypeSafeService {
 
   // Jev has no system prompt, so the custom prompt and external API data do not
   // apply. Custom fields and the owner are never suggested and stay for review.
-  async analyzeDocument(content: string, existingTags: string[] = [], existingCorrespondentList: string[] = [], existingDocumentTypesList: string[] = [], id: string, customPrompt: string | null = null, options: AnalysisOptions = {}) {
+  async analyzeDocument(content: string, existingTags: string[] = [], existingCorrespondentList: string[] = [], existingDocumentTypesList: string[] = [], id: string, _customPrompt: string | null = null, options: AnalysisOptions = {}) {
     try {
       const plan = buildFilingPlan(content, existingTags, existingCorrespondentList, existingDocumentTypesList);
       const state = plan.state;

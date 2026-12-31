@@ -21,7 +21,7 @@
  * entry so self-hosted setups correctly show no spend.
  */
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const pricingCatalog = require('./pricingCatalog');
 
 interface ModelPrice {

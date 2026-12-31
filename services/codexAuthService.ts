@@ -19,6 +19,7 @@ type ManagedLoginState = LoginState & {
   resolveTermination?: () => void;
 };
 const appConfig = { codex: { home: process.env.CODEX_HOME || 'data/codex', model: process.env.CODEX_MODEL || 'gpt-5.4-mini' } };
+// eslint-disable-next-line no-control-regex -- strips terminal colour codes
 const ANSI = /\u001b\[[0-9;]*m/g;
 const CODEX_LOGIN_TIMEOUT_MS = Math.min(
   15 * 60 * 1000,

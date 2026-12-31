@@ -8,7 +8,7 @@
 
 import axios from 'axios';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const config = require('../config/config');
 
 interface RawCustomField {

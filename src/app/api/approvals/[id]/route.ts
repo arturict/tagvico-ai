@@ -2,7 +2,7 @@ import { revalidatePath } from 'next/cache';
 import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
-const { executeApproval } = require('../../../../../services/approvalExecutor') as typeof import('../../../../../services/approvalExecutor');
+import { executeApproval } from '@root/services/approvalExecutor';
 
 /**
  * Decides one pending approval. Only owners and adults may; the model repeats the role check.

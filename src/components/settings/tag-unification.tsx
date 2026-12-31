@@ -102,6 +102,8 @@ export function TagUnification({
     // The suggestions render as Markdown; load the renderer while they are fetched.
     preloadMessageResponse();
     void refresh();
+    // Runs once when the panel opens; later changes are loaded by the user's action.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const selectedModel = models.find((model) => model.id === modelId);

@@ -736,17 +736,25 @@ test('redactSecrets removes bot tokens from log text and ignores short values', 
   const internals = require('../dist/services/companionBotInternals');
   const token = '7654321:AAExampleBotTokenValue';
   const text = `request to https://api.telegram.org/bot${token}/getFile failed`;
-  const redacted = internals.redactSecrets(text, [token, 'abc']);
-  assert.ok(!redacted.includes(token));
-  assert.ok(redacted.includes('[redacted]'));
-  assert.ok(redacted.includes('abc') === false || text.includes('abc') === false);
+  const redacted = internals.redactSecrets(`${text} abc`, [token, 'abc']);
+  assert.equal(redacted, 'request to https://api.telegram.org/bot[redacted]/getFile failed abc');
 });
 
-test('Discord document buttons never exceed 25 even with a large configured maximum', () => {
-  // 25 documents = 5 rows of 5 buttons, the Discord API maximum for one message.
-  const documents = Array.from({ length: 40 }, (_, index) => ({ id: index + 1, title: `Doc ${index + 1}` }));
-  const capped = documents.slice(0, Math.min(40 || 8, 25));
-  assert.equal(capped.length, 25);
+test('a Discord message never carries more than 25 document buttons', async () => {
+  const configModule = require('../dist/config/config');
+  const previous = configModule.discord.maxDocuments;
+  configModule.discord.maxDocuments = 40;
+  try {
+    const service = new discordBot.DiscordBotService();
+    const sent = [];
+    const documents = Array.from({ length: 40 }, (_, index) => ({ id: index + 1, title: `Doc ${index + 1}` }));
+    await service.sendTextWithDocumentButtons({ send: async (payload) => sent.push(payload) }, '100000000000000003', 'Found', documents, false);
+    const rows = sent.at(-1).components.map((row) => row.toJSON().components);
+    assert.deepEqual(rows.map((row) => row.length), [5, 5, 5, 5, 5]);
+    assert.equal(rows[0][0].custom_id, 'discord_doc:1:100000000000000003');
+  } finally {
+    configModule.discord.maxDocuments = previous;
+  }
 });
 
 // ============================================================

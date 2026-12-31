@@ -1,5 +1,4 @@
 const jwt = require('../services/jwtCompat');
-const config = require('../config/config');
 const { getJwtSecret } = require('../services/authSecret');
 
 // JWT secret key - should be moved to environment variables

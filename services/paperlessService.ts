@@ -1,14 +1,14 @@
 // services/paperlessService.js
 import axios from 'axios';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const config = require('../config/config');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const triggerTagPolicy = require('./triggerTagPolicy');
 import { parse, isValid, parseISO, format } from 'date-fns';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const { compareMetadata } = require('./metadataDiff');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const ocrNormalizer = require('./ocrNormalizer');
 
 type AxiosClient = ReturnType<typeof axios.create>;
@@ -521,7 +521,7 @@ class PaperlessService {
       };      
     } catch (error) {
       console.error('[ERROR] in processTags:', error);
-      throw new Error(`[ERROR] Failed to process tags: ${errorMessage(error)}`);
+      throw new Error(`[ERROR] Failed to process tags: ${errorMessage(error)}`, { cause: error });
     }
   }
 

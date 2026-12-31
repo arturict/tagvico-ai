@@ -102,10 +102,10 @@ class OpenAIService extends ProviderAdapter {
       const { thumbnailAvailable, thumbnailData } = await loadThumbnail(id);
 
       // Format existing tags
-      let existingTagsList = existingTags.join(', ');
+      const existingTagsList = existingTags.join(', ');
 
       // Get external API data if available and validate it
-      let externalApiData = options.externalApiData ?? null;
+      const externalApiData = options.externalApiData ?? null;
       let validatedExternalApiData = null;
 
       if (externalApiData !== null && externalApiData !== undefined) {
@@ -440,7 +440,7 @@ class OpenAIService extends ProviderAdapter {
         parsedResponse = JSON.parse(jsonContent);
       } catch (error) {
         console.error('Failed to parse JSON response:', error);
-        throw new Error('Invalid JSON response from API');
+        throw new Error('Invalid JSON response from API', { cause: error });
       }
 
       // Validate response structure
