@@ -31,6 +31,8 @@ TRUST_PROXY=no
 CORS_ORIGINS=https://tagvico.example.com
 ```
 
-Interrupted OCR jobs return to `pending` at startup. Terminal failures require an explicit reset. Scheduled reconciliation removes local history, snapshots, metrics, and queue entries only when the document no longer exists in Paperless-ngx.
+Interrupted OCR jobs return to `pending` at startup. Terminal failures require an explicit reset. Scheduled reconciliation removes local history, snapshots, metrics, and queue entries only after Paperless-ngx answered for that one document that it no longer exists. It does nothing when the document list is empty or incomplete, and it leaves records alone that were made with another Paperless address.
+
+The file `data/.paperless-connections` records since when Tagvico has used which Paperless address. Keep it with the rest of the data directory.
 
 Before schema upgrades, Tagvico checkpoints SQLite and creates a timestamped `data/documents.db.pre-migration-*.bak` file.

@@ -61,6 +61,38 @@ Checked against the providers' own documentation and model lists on
 
 ### Fixed
 
+- **Results only go to the Paperless they came from.** After a change of the
+  Paperless address, a running scan, a queued webhook, a pending suggestion, an
+  approval or a stored snapshot could reach the document with the same number
+  in the other archive. Tagvico now refuses. A new host name for the same
+  Paperless counts as another address, so work through the review queue first.
+- **"Review first" applies at once.** The write mode is checked again before
+  every automatic change, including new tags, correspondents and types. Results
+  that were on their way wait for approval instead.
+- **A change is never blindly sent twice.** When the answer to a change got
+  lost, Tagvico reads the document again and only sends what is still missing,
+  so tags somebody added meanwhile survive. A change that Paperless confirmed
+  stays done when the check after it fails.
+- **Provider keys and document text stay out of answers and logs.** A failed
+  manual analysis could return them. It now answers with a plain message.
+- **Saving by hand sends only what you changed.** A title-only save cleared the
+  tags and the correspondent, and so did a page that could not load their names.
+- **Ignore tags apply everywhere**: webhooks, bots, manual analysis, OCR and
+  approvals, no longer only scans.
+- **Local records are only deleted for documents Paperless confirms as gone**,
+  one by one. An incomplete list used to be enough.
+- **Ambiguous amounts and dates are not guessed.** "10 to 20" became 1020.00.
+  Such values, `1.234` and `03/04/2026` now wait for you.
+- **Ollama answers follow the confidence check**, and an answer without any
+  confidence is reviewed. An unreadable answer counts as a failure.
+- **Bot uploads are filed like every other document**: with the review queue, the
+  existing correspondent and tags added in the meantime.
+- **Switches accept `true`, `1`, `yes` and `on` everywhere.** "Existing only"
+  set to `true` still created new entries.
+- **Settings shows what really applies.** With only `DRY_RUN=false` it said
+  "Review first" while Tagvico wrote, and a model saved as `AI_MODEL` was shown
+  but not used.
+- Many sign-in attempts at the same moment count towards the limit.
 - **"Scan now" and webhooks respect the confidence check.** Scheduled scans
   already left fields below the confidence threshold alone and never assigned
   an owner on their own. Manual scans and webhooks wrote them anyway and
@@ -82,7 +114,6 @@ Checked against the providers' own documentation and model lists on
   secret while the backend is still writing it.
 - A failed request in a backend route no longer stops the whole server, and a
   port that is already in use ends the start with a clear error.
-
 - **Saving a document by hand no longer loses data.** An unknown tag was
   dropped silently, a tag named like a number was read as an id, and a save
   that Paperless refused was reported as done.

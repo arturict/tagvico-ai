@@ -169,6 +169,28 @@ In **Automatic** mode, Tagvico validates and writes enabled fields directly to
 Paperless. Both modes support titles, tags, correspondents, document types,
 dates, languages, custom fields, and optional owner assignment.
 
+Tagvico checks the write mode again before every automatic change. When you
+switch to **Review first** while a scan, a webhook or a batch is still running,
+its results wait for you and no tag, correspondent or type is created.
+
+Some results always wait for a person, in either mode: fields the model was not
+sure about, all fields when it gave no confidence at all, and amounts or dates
+that can be read in two ways, such as `1.234` or `03/04/2026`. The suggestion
+lists those values under **Check by hand**; applying it does not write them.
+
+Only fields that change are sent, and an existing correspondent or owner stays.
+A document with one of your ignore tags (`IGNORE_TAGS`) is never sent to an AI
+or OCR provider, whether it arrives by scan, webhook, bot or manual analysis.
+
+### Changing the Paperless address
+
+Suggestions, approvals, snapshots and running work belong to the Paperless they
+were made for, because another Paperless uses the same document numbers for
+other documents. After you change the address in Settings, Tagvico refuses to
+apply them. Reject them and scan again, or change the address back. A new host
+name for the same Paperless counts as another address, so work through the
+review queue before you change it.
+
 ### History, restoration, and retry control
 
 Every processing run records assigned metadata, field-level before/after
