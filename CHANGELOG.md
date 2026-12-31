@@ -17,6 +17,13 @@ are unchanged, and version 3.5.1 still starts on the same data folder.
   clear `false`, `no`, `off` or `0` switches on automatic writing.
 - **A changed Paperless address asks one question**: the same Paperless under a
   new address, or a different one. Until you answer, nothing is processed.
+- **Programs that use the API key may need one more header.** See "Changed"
+  below. The webhook and "scan now" stay as they are.
+- **With ignore tags set, Tagvico's Paperless account has to see every tag.** A
+  document with a tag it cannot see is left alone, because that tag could be an
+  ignore tag.
+- Document buttons in older Telegram and Discord messages ask you to request the
+  document again.
 
 ### Performance
 
@@ -79,7 +86,8 @@ Checked against the providers' own documentation and model lists on
   in the other archive. A data folder now belongs to one Paperless. With "the
   same Paperless" everything is kept. With "a different Paperless" Tagvico saves
   a checked copy of the database first, and the records about documents, the
-  chats and the Paperless tokens of household members start empty.
+  chats and the Paperless tokens of household members start empty. A page or a
+  message from before the change can no longer act on the new Paperless.
 - **"Review first" applies at once.** The write mode is checked again before
   every automatic change, including new tags, correspondents and types. Results
   that were on their way wait for approval instead.
@@ -95,8 +103,10 @@ Checked against the providers' own documentation and model lists on
 - **Saving by hand sends only what you changed.** A title-only save cleared the
   tags and the correspondent, and so did a page that could not load their names.
 - **Ignore tags apply to more than scans**: webhooks, bots, chat, manual analysis,
-  OCR and approvals. A renamed tag counts at once. What a person does to one
-  document by hand still works; the documentation lists these cases.
+  OCR and approvals. A renamed tag counts at once, and so does every tag with that
+  name when several Paperless users have one. Trigger tags work the same way. What
+  a person does to one document by hand still works; the documentation lists these
+  cases.
 - **Local records are only deleted for documents Paperless confirms as gone**,
   one by one. An incomplete list used to be enough.
 - **Ambiguous amounts and dates are not guessed.** "10 to 20" became 1020.00.
@@ -170,6 +180,19 @@ Checked against the providers' own documentation and model lists on
   of Next.js, React and the remaining dependencies.
 - Removed nine unused dependencies, the unreachable legacy settings handler and
   the unreachable direct Azure and Claude adapters.
+- API: a change that names a record or carries document text has to say for which
+  Paperless connection it was made. Send the value of the response header
+  `X-Tagvico-Connection`, which came with the record, as the same header or as
+  `connection` in the JSON body. Without it, or with an outdated one, the answer
+  is 409. This affects `/review/:id/*`, `/api/history/:id/restore` and `/rescan`,
+  `/manual/analyze`, `/manual/updateDocument`, `/api/reset-documents`,
+  `/api/ocr/queue`, `/api/ocr/process/:id`, `/api/failures/:id/*`, `/api/ignored`,
+  `/api/tag-exceptions/:id/*` and `/api/tags/unmanaged/cleanup`. Unchanged are
+  the webhook, `/api/scan/now` and `/stop`, `/api/reconciliation/run`,
+  `/api/reset-all-documents`, `/api/settings/clear-tag-cache` and
+  `/api/tag-groups`.
+- API: ids of review suggestions and tag exceptions are large random numbers now,
+  so a deleted one is never used again.
 - API: requests to `/api/*` without a login answer 401 with JSON instead of a
   redirect. `POST /api/webhook/document` answers 202 before the document is
   processed, and errors are JSON with a matching status. `/sampleData/:id` is

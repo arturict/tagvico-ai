@@ -194,7 +194,8 @@ were still waiting.
 
 If Paperless reports an error, its log shows the answer: `401` means a wrong or
 missing key, `404` that the Paperless account used by Tagvico cannot see the
-document, and `409` that Tagvico's setup is not finished. A connection error can
+document, and `409` that Tagvico's setup is not finished or that a changed
+Paperless address waits for your answer in Tagvico. A connection error can
 also come from `PAPERLESS_WEBHOOKS_ALLOW_INTERNAL_REQUESTS=false` in Paperless.
 
 ## Optional Telegram bot

@@ -192,8 +192,13 @@ Only fields that change are sent, and an existing correspondent or owner stays.
 
 Tagvico does not send a document with one of your ignore tags (`IGNORE_TAGS`) to
 an AI or OCR provider and does not change it: not in scans, webhooks, bot
-uploads and questions, the chat, manual analysis, or approvals. The tags are
-looked up by name each time, so a renamed tag counts at once.
+uploads and questions, the chat, manual analysis, or approvals. Tagvico looks up
+the names of the document's own tags each time, so a renamed tag counts at once,
+and so does a tag of the same name that belongs to another Paperless user.
+
+The Paperless account of Tagvico has to see all tags for that. When it cannot see
+one of a document's tags, that tag could be an ignore tag, so Tagvico leaves the
+document alone and says so in its log. Without ignore tags nothing is looked up.
 
 These cases are not covered, because a person decides about one document or the
 text is already in Tagvico: saving a document by hand, **Restore original**,
@@ -210,11 +215,19 @@ page asks the owner one question:
 
 - **Same Paperless, new address**: everything stays and Tagvico carries on.
 - **A different Paperless**: Tagvico first saves a checked copy of its database.
-  Then history, snapshots, reviews, actions, chats, tag merges, queues and
-  failures start empty, and household members enter their Paperless token again.
-  Users, settings and prompts stay.
+  Then everything about the old documents starts empty: history and original
+  values, suggestions, tag merges and tag exceptions, the record of which tags
+  the AI set, ignored documents, the queues for OCR, failures and new scans,
+  actions, approvals, chats and usage metrics. Household members enter their
+  Paperless token again. Users, settings and prompts stay.
 
-Setting the old address again also ends the question, and nothing is lost.
+Setting the old address again also ends the question, and nothing is lost. If the
+database has lost the entry with the old address, the question says that it is
+unknown.
+
+After an answer, pages that were already open, and document buttons in older
+Telegram and Discord messages, no longer work. Reload the page, or ask the bot
+again.
 
 To go back after choosing a different Paperless:
 
