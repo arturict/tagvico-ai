@@ -1,5 +1,6 @@
 // Starts both real versions on this machine: one data folder goes from the current version to
-// Blood and back, and neither starts while the other one is writing. See README.md here.
+// Blood and back, only one of them gets the folder, and Blood writes to Paperless only while it
+// can prove its claim. See README.md here.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
+import { startArchive } from './archive.mjs';
 import { FAKE_KEY, FAKE_MODEL, startFakeAi } from './fake-ai.mjs';
 import { paperless, paperlessToken, reset, tagNames, upload } from './paperless.mjs';
 
@@ -20,9 +22,11 @@ const PROMPT = 'It\'s "quoted", has a # and a $\nand a second line \\ with a bac
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'tagvico-switch-'));
 const running = new Set();
 let ai;
+// What the current version only does right once #85 is merged; see contract.test.mjs.
+const waits = (kind) => (kind === 'node' && process.env.CONTRACT_STRICT !== 'yes' ? 'waits for #85' : undefined);
 
-function start(kind, folder, port = PORT) {
-  const env = { ...process.env, TAGVICO_DATA_DIR: folder, TAGVICO_AI_PORT: String(port), ALLOW_REMOTE_SETUP: 'yes', NODE_ENV: 'production', TAGVICO_TELEMETRY_ENDPOINT: '' };
+function start(kind, folder, port = PORT, extra = {}) {
+  const env = { ...process.env, ...extra, TAGVICO_DATA_DIR: folder, TAGVICO_AI_PORT: String(port), ALLOW_REMOTE_SETUP: 'yes', NODE_ENV: 'production', TAGVICO_TELEMETRY_ENDPOINT: '' };
   const child = kind === 'blood'
     ? spawn(BLOOD, [], { env: { ...env, TAGVICO_WEB_DIR: path.join(ROOT, 'blood/web') }, cwd: ROOT })
     : spawn(process.execPath, ['scripts/start-production.js'], { env, cwd: ROOT });
@@ -36,6 +40,13 @@ async function stop(app) {
   app.child.kill('SIGTERM');
   await app.ended;
 }
+/** Waits for a start that has to be refused. */
+async function refused(app, reason) {
+  const code = await Promise.race([app.ended, new Promise((resolve) => setTimeout(resolve, 60_000, 'still running').unref())]);
+  if (code === 'still running') await stop(app);
+  assert.equal(code, 1, app.log);
+  assert.match(app.log, reason);
+}
 async function until(what, seconds, check) {
   for (let i = 0; i < seconds * 4; i += 1) {
     if (await check()) return;
@@ -44,25 +55,35 @@ async function until(what, seconds, check) {
   throw new Error(`Waited ${seconds} seconds for ${what}`);
 }
 const health = async (app) => (await fetch(`${app.base}/health`).catch(() => null))?.json().catch(() => null);
-async function up(kind, folder, port) {
-  const app = start(kind, folder, port);
+async function up(kind, folder, port = PORT, extra = {}) {
+  // Left over from a check that failed.
+  await Promise.all([...running].filter((app) => app.base === `http://localhost:${port}`).map(stop));
+  const app = start(kind, folder, port, extra);
   await until(`${kind} to start`, 60, async () => (await health(app))?.backend === 'healthy').catch((error) => { throw new Error(`${error.message}\n${app.log}`); });
   return app;
 }
-const open = (app) => until('writes to open', 120, async () => (await health(app)).paperlessWrites !== 'locked');
+const writes = async (app) => (await health(app))?.paperlessWrites;
+const open = (app) => until('writes to open', 150, async () => (await writes(app)) === 'open').catch((error) => { throw new Error(`${error.message}\n${app.log}`); });
+/** Says for Blood, as the owner, that no other Tagvico works on this Paperless. */
+async function confirm(app, sameArchive) {
+  const { onlyWriter } = await call(app, 'GET', '/api/navigation/household');
+  assert.ok(onlyWriter, 'Blood asks');
+  assert.equal(await writes(app), 'locked');
+  await call(app, 'POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true, sameArchive });
+}
 
-async function call(app, method, route, body) {
+async function call(app, method, route, body, expected = 200) {
   const response = await fetch(`${app.base}${route}`, {
     method, redirect: 'manual', headers: { origin: app.base, cookie: app.cookie, 'content-type': 'application/json' }, body: body && JSON.stringify(body)
   });
   const text = await response.text();
-  assert.ok(response.status < 300, `${app.kind} ${method} ${route}: ${response.status} ${text.slice(0, 300)}`);
+  assert.ok(expected === 200 ? response.status < 300 : response.status === expected, `${app.kind} ${method} ${route}: ${response.status} ${text.slice(0, 300)}`);
   if (response.headers.get('set-cookie')) app.cookie = response.headers.get('set-cookie').split(';')[0];
   return response.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text;
 }
 const signIn = (app) => call(app, 'POST', '/api/auth/login', OWNER);
-const setUp = async (app) => call(app, 'POST', '/api/setup/v3', {
-  paperless: { baseUrl: PAPERLESS, token: await paperlessToken(), username: 'tagvico-e2e' },
+const setUp = async (app, baseUrl = PAPERLESS) => call(app, 'POST', '/api/setup/v3', {
+  paperless: { baseUrl, token: await paperlessToken(), username: 'tagvico-e2e' },
   provider: { instanceId: 'compatible', modelId: FAKE_MODEL, values: { baseUrl: `http://localhost:${ai.port}/v1`, apiKey: FAKE_KEY } },
   account: { ...OWNER, confirmPassword: OWNER.password }
 });
@@ -142,6 +163,7 @@ test('goes to Blood and back without losing anything', async (t) => {
     const view = await call(app, 'GET', '/api/settings/v3');
     assert.equal(view.automation.customPrompt, PROMPT);
     assert.equal(view.tags.maximumPerDocument, 3);
+    await confirm(app);
     await open(app);
     await call(app, 'PATCH', '/api/settings/v3', { revision: view.revision, patch: { automation: { customPrompt: `${PROMPT}\nand Blood` } } });
     await call(app, 'PATCH', `/api/actions/${made.id}`, { priority: 'urgent' });
@@ -151,7 +173,7 @@ test('goes to Blood and back without losing anything', async (t) => {
     await call(app, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' });
     await call(app, 'POST', '/api/companion', { sessionId, messages: [{ id: 'm', role: 'user', parts: [{ type: 'text', text: 'Please create the tag SwitchTag' }] }] });
     await stop(app);
-    assert.ok(!(await tagNames()).some((name) => name.startsWith('tagvico-blood-lease')), 'Blood takes its lease along');
+    assert.ok(!(await tagNames()).some((name) => name.startsWith('tagvico-blood-lease')), 'Blood takes its claim along');
   });
 
   await t.test('node continues where Blood stopped', async () => {
@@ -192,36 +214,157 @@ test('only one version uses a data folder', async () => {
   for (const [first, second] of [['node', 'blood'], ['blood', 'node']]) {
     const app = await up(first, data);
     const late = start(second, data, PORT + 5);
-    assert.equal(await late.ended, 1, late.log);
-    assert.match(late.log, /data folder/);
+    await refused(late, /data folder/);
     assert.equal((await health(app)).backend, 'healthy', `${first} goes on`);
     await stop(app);
   }
 });
 
-test('only one version uses a Paperless, even with separate folders', async (t) => {
-  const folders = { node: path.join(work, 'shared'), blood: path.join(work, 'other') };
-  let app = await up('blood', folders.blood);
-  await setUp(app);
+test('Blood does not start next to a version that is too old to lock the folder', async () => {
+  const data = path.join(work, 'folder');
+  const old = new DatabaseSync(path.join(data, 'documents.db'));
+  old.prepare('SELECT COUNT(*) FROM ignored_documents').get();
+  try {
+    await refused(start('blood', data), /has the database in this data folder open/);
+  } finally { old.close(); }
+  await stop(await up('blood', data));
+});
 
-  await t.test('node refuses while Blood runs', async () => {
-    await open(app);
-    const late = start('node', folders.node, PORT + 5);
-    assert.equal(await late.ended, 1, late.log);
-    assert.match(late.log, /using this Paperless/);
-    assert.equal((await health(app)).paperlessWrites, 'open');
-    await stop(app);
+const claimTags = async () => (await paperless('/tags/?page_size=200')).results.filter((tag) => tag.name.startsWith('tagvico-blood-lease')).map(({ id, name, document_count }) => ({ id, name, document_count }));
+const isClaim = ({ name }) => /^tagvico-blood-lease [0-9a-f]{32} \d{10}$/.test(name);
+
+test('Blood writes only while it can prove its claim', async (t) => {
+  await reset();
+  // Tags that look like Blood's own, and one a crashed Blood of somebody else left behind.
+  for (const name of ['tagvico-blood-lease', 'tagvico-blood-lease tax archive', `tagvico-blood-lease ${'ab'.repeat(16)} 1700000000`]) await paperless('/tags/', { method: 'POST', body: { name } });
+  const others = await claimTags();
+  const doc = await upload('claim-0001', 'A letter about the electricity contract, number one.');
+  const ways = [await startArchive(0), await startArchive(0)];
+  t.after(() => Promise.all(ways.map((way) => way.close())));
+  const [way, elsewhere] = ways;
+  const address = (to) => `http://localhost:${to.port}`;
+  const folders = [path.join(work, 'claim-1'), path.join(work, 'claim-2')];
+
+  const first = await up('blood', folders[0], PORT, { IGNORE_TAGS: 'Private' });
+  await setUp(first, address(way));
+  await signIn(first);
+  const second = await up('blood', folders[1], PORT + 5);
+  await setUp(second);
+  await signIn(second);
+
+  await t.test('it only reads until the owner confirmed', async () => {
+    await new Promise((resolve) => setTimeout(resolve, 12_000));
+    assert.equal(await writes(first), 'locked');
+    assert.deepEqual(await claimTags(), others, 'it did not even make a claim');
+    await call(first, 'POST', '/api/scan/now', {}, 503);
+    await confirm(first);
+    await open(first);
+    assert.equal((await claimTags()).filter(isClaim).length, 2);
   });
 
-  await t.test('Blood stops while node runs, before it may write', async () => {
-    app = await up('node', folders.node);
-    const late = start('blood', folders.blood, PORT + 5);
+  await t.test('a second Blood goes on reading', async () => {
+    await confirm(second);
+    await until('the second one to see the claim', 30, () => /Another Blood version/.test(second.log));
     const seen = new Set();
-    const spy = setInterval(async () => seen.add((await health(late))?.paperlessWrites), 500);
-    assert.equal(await late.ended, 1, late.log);
-    clearInterval(spy);
-    assert.match(late.log, /current Tagvico version is running on this Paperless|Another Tagvico uses this Paperless/);
-    assert.ok(!seen.has('open'), 'it never got to write');
+    for (let i = 0; i < 15; i += 1) {
+      seen.add(await writes(second));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    assert.deepEqual([...seen], ['locked']);
+    assert.equal(await writes(first), 'open');
+    assert.equal((await claimTags()).filter(isClaim).length, 2);
+  });
+
+  await t.test('it pauses while the claim cannot be checked, and goes on afterwards', async () => {
+    way.loseAnswer = /^GET \/tags\//;
+    await until('writes to pause', 45, async () => (await writes(first)) === 'locked');
+    await call(first, 'POST', '/api/scan/now', {}, 503);
+    way.loseAnswer = null;
+    await until('writes to go on', 45, async () => (await writes(first)) === 'open');
+  });
+
+  await t.test('ignore tags hold for scans and for rescans', async () => {
+    const tag = await paperless('/tags/', { method: 'POST', body: { name: 'Private' } });
+    await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [tag.id] } });
+    assert.equal((await call(first, 'POST', '/api/scan/now', {})).stagedForReview, 0);
+    await call(first, 'POST', `/api/history/${doc}/rescan`, {});
+    assert.equal((await call(first, 'POST', '/api/scan/now', {})).stagedForReview, 0);
+    await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [] } });
+    await call(first, 'POST', `/api/history/${doc}/rescan`, {});
+    assert.equal((await call(first, 'POST', '/api/scan/now', {})).stagedForReview, 1);
+  });
+
+  await t.test('what belongs to one archive never reaches another', async () => {
+    const [suggestion] = (await call(first, 'GET', '/api/review-queue')).suggestions;
+    const { revision } = await call(first, 'GET', '/api/settings/v3');
+    await call(first, 'PATCH', '/api/settings/v3', { revision, patch: { paperless: { baseUrl: address(elsewhere) } } });
+    await until('the question for the new address', 20, async () => (await call(first, 'GET', '/api/navigation/household')).onlyWriter?.previous === address(way));
+    await call(first, 'POST', '/api/blood/only-writer', { address: address(elsewhere), noOtherTagvico: true }, 400);
+    await confirm(first, false);
+    // The first claim was given back, so the second Blood may have been quicker.
+    await stop(second);
+    await open(first);
+    await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' }, 409);
+    assert.equal((await paperless(`/documents/${doc}/`)).title, 'claim-0001');
+    assert.deepEqual(elsewhere.writes.filter(({ what }) => what.includes('/documents/')), []);
+  });
+
+  await t.test('it lets go of a claim that somebody put on a document', async () => {
+    const [own] = (await claimTags()).filter((tag) => isClaim(tag) && !others.some((other) => other.id === tag.id));
+    await paperless(`/documents/${doc}/`, { method: 'PATCH', body: { tags: [own.id] } });
+    await until('writes to pause', 45, async () => (await writes(first)) === 'locked');
+    await stop(first);
+    assert.deepEqual((await paperless(`/documents/${doc}/`)).tags, [own.id], 'the tag stays on the document');
+  });
+
+  await t.test('a copied folder has to be confirmed again', async () => {
+    const copy = path.join(work, 'claim-copy');
+    fs.cpSync(folders[0], copy, { recursive: true });
+    const app = await up('blood', copy);
+    app.cookie = first.cookie;
+    assert.ok((await call(app, 'GET', '/api/navigation/household')).onlyWriter);
+    assert.equal(await writes(app), 'locked');
     await stop(app);
   });
+
+  assert.deepEqual((await claimTags()).filter((tag) => others.some((other) => other.id === tag.id)), others, 'nobody touched the tags of others');
+});
+
+test('the current version neither sees nor changes a claim', async () => {
+  const claims = await claimTags();
+  const from = path.join(work, 'shared');
+  const app = await up('node', from);
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+  await stop(app);
+  assert.deepEqual(await claimTags(), claims);
+  assert.ok(!/GUARD|claim/i.test(app.log), app.log);
+});
+
+test('unclear old settings mean the careful side', async (t) => {
+  for (const kind of ['node', 'blood']) {
+    const data = path.join(work, `careful-${kind}`);
+    let app = await up(kind, data);
+    await setUp(app);
+    await stop(app);
+    // Setup saved a choice; the old names count only without one.
+    const file = path.join(data, '.env');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^(TAGVICO_WRITE_MODE|DRY_RUN|RESTRICT_TO_EXISTING_DOCUMENT_TYPES)=.*\n/gm, ''));
+    for (const [env, mode, limited] of [
+      [{ DRY_RUN: 'off', RESTRICT_TO_EXISTING_DOCUMENT_TYPES: '1' }, 'automatic', true],
+      [{ DRY_RUN: 'true', RESTRICT_TO_EXISTING_DOCUMENT_TYPES: 'true' }, 'review', true],
+      [{ DRY_RUN: '', RESTRICT_TO_EXISTING_DOCUMENT_TYPES: 'No' }, 'review', false],
+      [{ DRY_RUN: 'perhaps' }, 'review', false],
+      [{ DRY_RUN: 'false', TAGVICO_WRITE_MODE: '' }, 'review', false]
+    ]) {
+      await t.test(`${kind} ${JSON.stringify(env)}`, { todo: waits(kind) }, async () => {
+        app = await up(kind, data, PORT, env);
+        try {
+          await signIn(app);
+          const view = await call(app, 'GET', '/api/settings/v3');
+          assert.equal(view.automation.writeMode, mode);
+          assert.equal(view.tags.restrictToExistingDocumentTypes, limited);
+        } finally { await stop(app); }
+      });
+    }
+  }
 });

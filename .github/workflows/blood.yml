@@ -9,6 +9,7 @@ on:
       - 'tests/contract/**'
       - 'tests/single-writer.test.js'
       - 'models/document.ts'
+      - 'Dockerfile'
       - 'scripts/single-writer.js'
       - 'scripts/start-production.js'
       - 'scripts/switch-version.sh'
@@ -30,7 +31,7 @@ concurrency:
 jobs:
   blood:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       TAGVICO_E2E_PAPERLESS_PORT: '4311'
     steps:
@@ -78,3 +79,21 @@ jobs:
         run: >
           docker run --rm --init --network host -v "$PWD:/work" -w /work node:24.24-trixie-slim
           sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 >/dev/null && node --test tests/contract/switch.test.mjs'
+
+  # The real script on real containers of both versions, with failures on the way.
+  switch-script:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Build the image of the current version
+        run: docker build -t tagvico-switch-node .
+
+      - name: Change between the versions with the script
+        run: node --test tests/contract/switch-script.test.mjs

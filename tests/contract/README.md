@@ -1,28 +1,38 @@
 # Checks for both versions
 
-Two sets of checks that look at Tagvico only from the outside.
+Three sets of checks that look at Tagvico only from the outside.
 
 - `contract.test.mjs` sends the same HTTP requests to whatever version answers at
   `CONTRACT_BASE_URL`. It needs a fresh Tagvico that is not set up yet, started with
-  `ALLOW_REMOTE_SETUP=yes`.
+  `ALLOW_REMOTE_SETUP=yes`. Tagvico reaches Paperless through a small relay in `archive.mjs`,
+  which counts the changes and can lose an answer or shorten a list.
 - `switch.test.mjs` starts both versions itself. It takes one data folder from the current version
-  to Blood and back, and checks that the two never run at the same time. Build both first:
-  `pnpm build` and `blood/target/tagvico` (or set `CONTRACT_BLOOD_BIN`).
+  to Blood and back, checks that only one of them gets the folder, and tries the rules by which
+  Blood may write. Build both first: `pnpm build` and `blood/target/tagvico` (or set
+  `CONTRACT_BLOOD_BIN`).
+- `switch-script.test.mjs` runs `scripts/switch-version.sh` on real containers, in both directions
+  and with failures on the way. It needs Docker and an image of the current version in
+  `SWITCH_NODE_IMAGE`, and no Paperless.
 
-They use the throwaway Paperless of `docker-compose.e2e.yml` and **delete everything in it**. They
-refuse to work with a Paperless that does not have its test account. The AI endpoint is a fake one
-in `fake-ai.mjs`; no key and no request leaves the machine.
+The first two use the throwaway Paperless of `docker-compose.e2e.yml` and **delete everything in
+it**. They refuse to work with a Paperless that does not have its test account. The AI endpoint is
+a fake one in `fake-ai.mjs`; no key and no request leaves the machine.
+
+Some checks describe what the current version does only once pull request #85 is merged. For it they
+run as "todo": the result is shown and does not fail the suite. `CONTRACT_STRICT=yes` makes them
+count; use it on that branch, and remove the exception here after the merge.
 
 ```bash
 docker compose -f docker-compose.e2e.yml up -d --wait paperless-ngx
 CONTRACT_BASE_URL=http://localhost:3000 node --test tests/contract/contract.test.mjs
 node --test tests/contract/switch.test.mjs
+docker build -t tagvico-switch-node . && node --test tests/contract/switch-script.test.mjs
 ```
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `CONTRACT_BASE_URL` | Tagvico, as the checks see it | `http://localhost:4310` |
 | `CONTRACT_PAPERLESS_URL` | Paperless, as the checks see it | `http://localhost:4311` |
-| `CONTRACT_APP_PAPERLESS_URL` | Paperless, as Tagvico sees it | same |
-| `CONTRACT_AI_PORT` | Port of the fake AI | `4399` |
-| `CONTRACT_APP_AI_URL` | Fake AI, as Tagvico sees it | `http://localhost:4399/v1` |
+| `CONTRACT_AI_PORT` | Port of the fake AI; the relay uses the next two | `4399` |
+| `CONTRACT_APP_HOST` | The machine of the checks, as Tagvico sees it | `localhost` |
+| `CONTRACT_STRICT` | `yes`: checks that wait for #85 count too | |
