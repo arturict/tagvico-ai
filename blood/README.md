@@ -22,7 +22,8 @@ The script builds the image on your machine (about two minutes), stops Tagvico, 
 into a `tagvico-backup-…` folder and compares the copy with the original. Then it starts the Blood
 version and waits until it answers. It finds the real volume through Docker, also when the
 container was removed. If anything goes wrong on the way, the version that ran before runs again
-and the script says what happened; `.env` is changed only at the very end.
+and the script says what happened. `.env` is changed only at the very end and in one step, so it
+is always either the old or the new one.
 
 The copy contains your keys, so keep it private and delete it when you no longer need it.
 
@@ -39,6 +40,12 @@ for a little over a minute before it writes; the page says so.
 That is all. Everything you did in the Blood version is there. If the current version does not
 answer, the Blood version runs again. `status` instead of `node` shows which version is set.
 
+There is one case in which the script refuses. If you changed the Paperless address and nobody has
+said yet whether it is the same Paperless, only a current version newer than 3.5.1 waits for that
+answer. An older one would write to the new Paperless with the records of the old one. Then nothing
+is changed, and you have three ways on: answer the question in Tagvico, set the old address again, or
+update the current version first.
+
 To go back to a copy, run this in the same folder. It replaces everything Tagvico has stored
 since:
 
@@ -50,7 +57,8 @@ docker compose up -d
 ```
 
 Without the script: put `COMPOSE_FILE=docker-compose.yml:docker-compose.blood.yml` in `.env` and run
-`docker compose up -d --build`. To go back, remove the line and run `docker compose up -d`. If your
+`docker compose up -d --build`. To go back, remove the line and run `docker compose up -d`, but not
+while Tagvico asks whether the Paperless is the same one; only the script checks that for you. If your
 Compose file is somewhere else, copy `docker-compose.blood.yml` next to it and also set
 `TAGVICO_SOURCE` to the checkout.
 
@@ -62,10 +70,34 @@ normal case, where you change between the versions with one folder. Releases up 
 know the lock. The Blood version notices them when it starts, because they keep the database open;
 if you start such a release later on the same folder, nothing stops it.
 
+The current version has to start everywhere, also on systems without file locks. There, two small
+files take the place of the lock. The Blood version leaves `.tagvico-blood.running` while it runs, and
+a current version without a lock leaves `.tagvico-no-lock` for good. Each one writes its own file
+first, then looks for the other one, and does not start if it is there. After a crash or a change of
+system you may have to delete one of them; the message at the start says which, and that you should
+first make sure that the other version is stopped.
+
 **One data folder belongs to one Paperless.** What Tagvico stores names documents by number, and the
-same number is another document in another archive. If you change the Paperless address, the Blood
-version stops all work with documents until the old address is back. Taking over a new address needs
-the current version from pull request #85 or later, which asks whether it is the same archive.
+same number is another document in another archive. If you change the Paperless address, both versions
+stop all work with documents and ask the owner whether this is the same Paperless as before.
+
+- *Same Paperless, new address:* everything stays.
+- *A different Paperless:* Tagvico first saves and checks a copy of its database,
+  `documents.db.before-new-paperless-….bak` in the data folder. Then everything about documents starts
+  empty. Users, settings and prompts stay. The page says how to go back to the copy.
+
+Every answer ends what is still open from before: a page or a program that was loaded earlier gets
+409 instead of changing a document. Scripts send the `X-Tagvico-Connection` header they got with a
+record back with every change (or `connection` in the JSON body). `/api/scan/now` works without it.
+
+While the question is open, the Blood version sends nothing to Paperless or to a model, and changes no
+record because of a request. Only its start still tidies up its own unfinished work, in the database:
+
+- suggestions that were being prepared (`staging`) become `failed`, and those that were being applied
+  (`applying`) are `pending` again;
+- `processing_status` entries that say `processing` become `failed`;
+- tables that are missing are created: `paperless_identity`, `tag_exceptions` and
+  `tag_ai_assignments`.
 
 **Paperless** can be shared by installations with different folders. Here the rules are:
 

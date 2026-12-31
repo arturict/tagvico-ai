@@ -410,6 +410,10 @@ answers, and brings the old one back if it does not. The Blood version then
 only reads until you confirm on its page that no other Tagvico works on the
 same Paperless: with a separate data folder,
 [it cannot find that out itself](blood/README.md#only-one-version-may-write).
+If you changed the Paperless address, first answer in Tagvico whether it is the
+same Paperless; that page also says
+[what a start may still tidy up](blood/README.md#only-one-version-may-write)
+before the answer.
 Bots, OCR and several AI providers are missing there; see the
 [list of what works](blood/PARITY.md).
 

@@ -15,7 +15,7 @@ pages.
 | Scan now, review queue, apply, reject | works | both |
 | Scheduled scans | works, schedule in UTC | Blood unit test only |
 | Automatic mode; what the model is not sure of waits for review | works | both for sure values; Blood for the rest |
-| Lost answers, incomplete lists, unreadable model answers, a change to Review first or to another Paperless during the analysis, unclear amounts and dates, edits by a person at the same moment, sign-ins at the same time | handled as described below | Blood; the same checks wait for #85 in the current version |
+| Lost answers, incomplete lists, unreadable model answers, a change to Review first or to another Paperless during the analysis, unclear amounts and dates, edits by a person at the same moment, sign-ins at the same time | handled as described below | both |
 | History, details, undo, rescan, failed and ignored documents | works | both |
 | Actions with steps, assignment, sync with Paperless fields | works | both |
 | Household profiles, roles, own Paperless tokens | works | both |
@@ -23,8 +23,10 @@ pages.
 | OpenAI-compatible endpoints | works | both |
 | OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services |
 | Health, thumbnails, scripts with `x-api-key` | works | both (key: Blood by hand) |
-| One version at a time per data folder | works | both, in both directions |
-| One Paperless per data folder: with another address everything stops | works; only the current version (#85) can take over a new address | Blood |
+| One version at a time per data folder, with and without file locks | works | both, in both directions, and 60 starts at the same moment |
+| One Paperless per data folder: with another address everything stops until the owner answers | works | both, and one answer counts for both |
+| A change says for which Paperless it was made; old pages, approvals and late answers get 409 | works | both |
+| Ignore and trigger tags of any owner, tags nobody can see | works | both |
 | One Blood version at a time per Paperless; reads only until confirmed | works; a current version with another folder cannot be seen | two Blood versions on one Paperless |
 | Changing between versions with the same data | works | node to Blood to node, and the script on real containers with failures |
 | Anthropic, Azure, ChatGPT, Codex, Copilot, TypeSafe | missing | |
@@ -38,12 +40,16 @@ pages.
 
 ## Careful by design
 
-Rules that the pull request for the current version, #85, also brings. The same checks run against
-both; until #85 is merged they do not count for the current version.
+Rules that both versions follow since pull request #85. The same checks run against both.
 
 - One data folder belongs to one Paperless, written down in the table `paperless_identity` of
-  `documents.db`. With another address in Settings nothing is read from Paperless, sent to a model
-  or changed; the API answers 409. If the entry cannot be read, it answers 503.
+  `documents.db` with a random connection id. With another address in Settings nothing is read from
+  Paperless, sent to a model or changed; the API answers 409 until the owner has answered whether it
+  is the same Paperless. If the entry got lost, the owner is asked too. If it cannot be read, the API
+  answers 503.
+- Every answer makes a new connection id. Work that started before stops: it is asked before every
+  single request and in the same database statement that stores a record.
+- Numbers of suggestions and tag exceptions are random and never given twice.
 - A change is sent to Paperless once. Without a clear answer the document is read again: the change
   is there, or the suggestion waits for a person.
 - The address, the write mode and the ignore tags are read again after the model has answered.
@@ -57,23 +63,23 @@ both; until #85 is merged they do not count for the current version.
 - If the provider refuses the key or the model, the scan stops with a message and the document stays
   open. If it is away for three documents in a row, the scan stops too.
 - Documents with an ignore tag never go to a model, neither from a scan nor from the chat, and no
-  suggestion or approval changes them.
+  suggestion or approval changes them. The names of the document's own tags count, whoever owns them.
+  A document with a tag that the Paperless account of Tagvico cannot see is left alone as well.
 - Error messages say what went wrong in Tagvico's own words, never the text of the provider.
 - A list that Paperless returned in a form nobody can read stops the scan.
 - `RESTRICT_TO_…` settings hold for every value except empty, `no`, `false`, `0` and `off`. An old
   `DRY_RUN` means automatic mode only with `false`, `0`, `no` or `off`.
 
-Where the Blood version still behaves differently from #85:
+Where the Blood version still behaves differently:
 
-- It cannot answer whether a new address is the same Paperless; `POST /api/paperless-connection`
-  answers 501. Set the old address again, or answer in the current version.
 - After an uncertain change the suggestion always waits for a person, also when Paperless shows
   that nothing arrived.
 - `/api/scan/now` always waits until the scan is finished; there is no `wait=false`, and
   `/api/processing-status` has no `scan`. Settings have no `ai.modelNotice`.
-- While the Paperless in Settings is another one, stored records cannot be looked at either. #85 still
-  shows them and lets people open an empty chat; it refuses changes and requests like Blood does.
-- A list with fewer entries than Paperless says stops the scan. #85 checks the number only before it
+- While the question about the Paperless is open, stored records cannot be looked at either. The
+  current version still shows them and lets people open an empty chat; it refuses changes and requests
+  like Blood does.
+- A list with fewer entries than Paperless says stops the scan. The current version checks the number only before it
   deletes local records, which Blood never does.
 - The history filters are not sorted.
 - At most eight passwords are checked at the same time; further sign-ins get 429.

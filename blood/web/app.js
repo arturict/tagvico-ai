@@ -472,8 +472,9 @@ async function settings(main, again) {
     empty(t.controlled ? `Tag groups are on with ${t.vocabularySize} allowed tags. Edit the groups in the current version.` : 'Tag groups are off. They can be edited in the current version and are respected here.')),
     part('Paperless-ngx', null, form('Save', async (data) => {
       await save({ paperless: { baseUrl: data.baseUrl, publicUrl: data.publicUrl, username: data.username, token: data.token } });
-      // Another address may open the question whether it is the same Paperless.
+      // Another address may open the question whether it is the same Paperless, at the top.
       await frame();
+      if (document.querySelector('.sole')) window.scrollTo(0, 0);
     },
       field('Address', { name: 'baseUrl', type: 'url', value: now.paperless.baseUrl, required: true }), field('Address for links in your browser', { name: 'publicUrl', type: 'url', value: now.paperless.publicUrl }), field('Username', { name: 'username', value: now.paperless.username }),
       field('API token', { name: 'token', type: 'password', autocomplete: 'off', placeholder: now.paperless.token.configured ? 'Saved. Leave empty to keep it.' : '' })),

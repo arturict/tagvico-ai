@@ -22,15 +22,13 @@ const PROMPT = 'It\'s "quoted", has a # and a $\nand a second line \\ with a bac
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'tagvico-switch-'));
 const running = new Set();
 let ai;
-// What the current version only does right once #85 is merged; see contract.test.mjs.
-const waits = (kind) => (kind === 'node' && process.env.CONTRACT_STRICT !== 'yes' ? 'waits for #85' : undefined);
 
 function start(kind, folder, port = PORT, extra = {}) {
   const env = { ...process.env, ...extra, TAGVICO_DATA_DIR: folder, TAGVICO_AI_PORT: String(port), ALLOW_REMOTE_SETUP: 'yes', NODE_ENV: 'production', TAGVICO_TELEMETRY_ENDPOINT: '' };
   const child = kind === 'blood'
     ? spawn(BLOOD, [], { env: { ...env, TAGVICO_WEB_DIR: path.join(ROOT, 'blood/web') }, cwd: ROOT })
     : spawn(process.execPath, ['scripts/start-production.js'], { env, cwd: ROOT });
-  const app = { kind, folder, base: `http://localhost:${port}`, log: '', child, cookie: '' };
+  const app = { kind, folder, base: `http://localhost:${port}`, log: '', child, cookie: '', connection: '' };
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (part) => { app.log += part; });
   app.ended = new Promise((resolve) => child.once('exit', (code) => { running.delete(app); resolve(code); }));
   running.add(app);
@@ -72,10 +70,12 @@ async function confirm(app) {
   await call(app, 'POST', '/api/blood/only-writer', { address: onlyWriter.address, noOtherTagvico: true });
 }
 
+/** Like a page, it sends the connection of the last answer with every change. */
 async function call(app, method, route, body, expected = 200) {
   const response = await fetch(`${app.base}${route}`, {
-    method, redirect: 'manual', headers: { origin: app.base, cookie: app.cookie, 'content-type': 'application/json' }, body: body && JSON.stringify(body)
+    method, redirect: 'manual', headers: { origin: app.base, cookie: app.cookie, 'content-type': 'application/json', ...(app.connection ? { 'x-tagvico-connection': app.connection } : {}) }, body: body && JSON.stringify(body)
   });
+  app.connection = response.headers.get('x-tagvico-connection') || app.connection;
   const text = await response.text();
   assert.ok(expected === 200 ? response.status < 300 : response.status === expected, `${app.kind} ${method} ${route}: ${response.status} ${text.slice(0, 300)}`);
   if (response.headers.get('set-cookie')) app.cookie = response.headers.get('set-cookie').split(';')[0];
@@ -92,10 +92,9 @@ function database(folder, use) {
   const db = new DatabaseSync(path.join(folder, 'documents.db'));
   try { return use(db); } finally { db.close(); }
 }
-// `paperless_identity` comes with #85; Blood adds it already, and older versions do not mind.
-const layout = (folder) => database(folder, (db) => db.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name != 'paperless_identity' ORDER BY name").all().map((row) => `${row.type} ${row.name} ${row.sql.replace(/\s+/g, ' ')}`));
+const layout = (folder) => database(folder, (db) => db.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name").all().map((row) => `${row.type} ${row.name} ${row.sql.replace(/\s+/g, ' ')}`));
 /** Every row of every table, as text, by table. */
-const rows = (folder) => database(folder, (db) => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != 'paperless_identity'").all()
+const rows = (folder) => database(folder, (db) => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()
   .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row)).sort()])));
 
 /** Rows that need documents, bots or months of use to appear by themselves. */
@@ -123,19 +122,29 @@ after(async () => {
   fs.rmSync(work, { recursive: true, force: true });
 });
 
+const identity = (folder) => database(folder, (db) => db.prepare('SELECT * FROM paperless_identity').all());
+
 test('both versions make the same database', async () => {
   const folders = {};
   for (const kind of ['node', 'blood']) {
     folders[kind] = path.join(work, `fresh-${kind}`);
     await stop(await up(kind, folders[kind]));
+    // No Paperless is connected yet, and that is no question.
+    const [row, ...more] = identity(folders[kind]);
+    assert.deepEqual([row.id, row.address, more], [1, '', []]);
+    assert.match(row.connection, /^[0-9a-f]{32}$/);
   }
-  // Made at the start or when first needed, depending on the version. Where both have them, they
-  // have to be the same.
-  const late = /^\w+ (tag_exceptions|tag_ai_assignments|idx_tag_exceptions_pending) /;
-  const [blood, node] = [layout(folders.blood), layout(folders.node)];
-  const name = (line) => line.split(' ', 2).join(' ');
-  const shared = (lines, others) => lines.filter((line) => !late.test(line) || others.some((other) => name(other) === name(line)));
-  assert.deepEqual(shared(blood, node), shared(node, blood));
+  assert.deepEqual(layout(folders.blood), layout(folders.node));
+  assert.notEqual(identity(folders.blood)[0].connection, identity(folders.node)[0].connection);
+  // What one made, the other takes as it is.
+  for (const [kind, other] of [['node', 'blood'], ['blood', 'node']]) {
+    const [made] = identity(folders[kind]);
+    const app = await up(other, folders[kind]);
+    await setUp(app);
+    await signIn(app);
+    assert.deepEqual(await call(app, 'GET', '/api/paperless-connection'), { status: 'ok', configured: PAPERLESS, stored: PAPERLESS, connection: made.connection });
+    await stop(app);
+  }
 });
 
 test('goes to Blood and back without losing anything', async (t) => {
@@ -224,6 +233,134 @@ test('only one version uses a data folder', async () => {
     await refused(late, /data folder/);
     assert.equal((await health(app)).backend, 'healthy', `${first} goes on`);
     await stop(app);
+  }
+});
+
+/** A folder with a `flock` that cannot lock, as on a system without locks. */
+function noLocks() {
+  const bin = fs.mkdtempSync(path.join(work, 'bin-'));
+  fs.writeFileSync(path.join(bin, 'flock'), '#!/bin/sh\nexit 71\n', { mode: 0o755 });
+  return { PATH: `${bin}:${process.env.PATH}` };
+}
+
+test('only one version uses a data folder, also where it cannot be locked', async () => {
+  const data = path.join(work, 'no-lock');
+  const sign = path.join(data, '.tagvico-no-lock');
+  let app = await up('blood', data);
+  assert.ok(fs.existsSync(path.join(data, '.tagvico-blood.running')));
+  await refused(start('node', data, PORT + 5, noLocks()), /is using this data folder/);
+  // A lock file that may only be read still locks.
+  fs.chmodSync(path.join(data, '.tagvico.lock'), 0o444);
+  await refused(start('node', data, PORT + 5), /is using this data folder/);
+  assert.equal((await health(app)).backend, 'healthy');
+  assert.ok(!fs.existsSync(sign), 'who does not start leaves nothing');
+  await stop(app);
+  assert.ok(!fs.existsSync(path.join(data, '.tagvico-blood.running')));
+
+  app = await up('node', data, PORT, noLocks());
+  await refused(start('blood', data, PORT + 5), /without a lock, so nobody can tell/);
+  assert.equal((await health(app)).backend, 'healthy');
+  await stop(app);
+  await refused(start('blood', data, PORT + 5), /delete the file \.tagvico-no-lock/);
+  fs.rmSync(sign);
+  fs.chmodSync(path.join(data, '.tagvico.lock'), 0o644);
+
+  // After a crash, a start with a lock clears away what is left, and one without a lock asks.
+  app = await up('blood', data);
+  app.child.kill('SIGKILL');
+  await app.ended;
+  await refused(start('node', data, PORT, noLocks()), /Make sure that the Blood version is stopped, delete/);
+  await stop(await up('node', data));
+  await stop(await up('node', data, PORT, noLocks()));
+});
+
+test('started at the same moment without a lock, never both go on', async () => {
+  const data = path.join(work, 'race');
+  await stop(await up('blood', data));
+  const code = `require(${JSON.stringify(path.join(ROOT, 'scripts/single-writer.js'))}); process.stdin.once('data', () => {
+    try { require(${JSON.stringify(path.join(ROOT, 'scripts/single-writer.js'))}).lockFolder(${JSON.stringify(data)}, { warn() {} }); console.log('starts'); } catch { console.log('refuses'); } process.exit(); });
+    console.log('ready');`;
+  const seen = {};
+  for (let i = 0; i < 60; i += 1) {
+    for (const name of ['.tagvico-no-lock', '.tagvico-blood.running']) fs.rmSync(path.join(data, name), { force: true });
+    const node = spawn(process.execPath, ['-e', code], { env: { ...process.env, ...noLocks() } });
+    let said = '';
+    node.stdout.on('data', (part) => { said += part; });
+    await until('the current version', 10, () => said.includes('ready'));
+    // Blood needs a few milliseconds to get to the folder; the other one comes before, during and after.
+    const blood = start('blood', data, PORT + 5);
+    await new Promise((resolve) => setTimeout(resolve, i % 20));
+    node.stdin.write('go');
+    await new Promise((resolve) => node.once('exit', resolve));
+    const starts = said.includes('starts');
+    await until('Blood', 20, async () => /Listening|cannot start/.test(blood.log));
+    const both = `${starts ? 'node' : '-'} ${/Listening/.test(blood.log) ? 'blood' : '-'}`;
+    seen[both] = (seen[both] || 0) + 1;
+    if (/Listening/.test(blood.log)) await stop(blood); else await blood.ended;
+  }
+  assert.ok(!seen['node blood'], JSON.stringify(seen));
+  assert.ok(seen['node -'] && seen['- blood'], `every winner was there: ${JSON.stringify(seen)}`);
+});
+
+test('a question about the Paperless is the same one in both versions, and one answer counts for both', async (t) => {
+  for (const [kind, other, answer] of [['node', 'blood', 'different'], ['blood', 'node', 'different'], ['node', 'blood', 'same'], ['blood', 'node', 'same']]) {
+    await t.test(`${kind} answers "${answer}"`, async () => {
+      const data = path.join(work, `lost-${kind}-${answer}`);
+      fs.cpSync(path.join(work, 'shared'), data, { recursive: true });
+      const [before_] = identity(data);
+      const members = "SELECT COUNT(*) AS n FROM household_members WHERE paperless_user_id IS NOT NULL OR paperless_token_encrypted IS NOT NULL";
+      database(data, (db) => db.exec("DELETE FROM paperless_identity; UPDATE household_members SET paperless_user_id = 5 WHERE role = 'owner'"));
+      // The entry got lost. That is no first start, even at the same address.
+      let app = await up(other, data);
+      await signIn(app);
+      const asked = await call(app, 'GET', '/api/paperless-connection');
+      assert.deepEqual([asked.status, asked.stored, asked.configured], ['changed', null, PAPERLESS]);
+      assert.notEqual(asked.connection, before_.connection);
+      for (const [route, body] of [['/api/scan/now', {}], ['/api/history/9004/restore', {}], ['/api/ignored', { documentId: 5 }], ['/api/actions', { title: 'Never saved', paperlessDocumentId: 5 }]]) await call(app, 'POST', route, body, 409);
+      await stop(app);
+      const open_ = rows(data);
+
+      app = await up(kind, data);
+      await signIn(app);
+      assert.deepEqual(await call(app, 'GET', '/api/paperless-connection'), asked, 'the same question');
+      const reply = await call(app, 'POST', '/api/paperless-connection', { answer, stored: null, address: asked.configured, connection: asked.connection });
+      const now = await call(app, 'GET', '/api/paperless-connection');
+      assert.equal(now.status, 'ok');
+      assert.ok(![asked.connection, before_.connection].includes(now.connection));
+      await call(app, 'POST', '/api/paperless-connection', { answer: 'different', stored: null, address: asked.configured, connection: asked.connection }, 409);
+      await stop(app);
+
+      const left = rows(data);
+      const records = ['history_documents', 'original_documents', 'ignored_documents', 'failed_documents', 'processed_documents', 'openai_metrics', 'action_cases', 'agent_approvals', 'companion_messages', 'ocr_queue', 'review_suggestions'];
+      if (answer === 'same') {
+        assert.equal(reply.copy, null);
+        for (const table of records) assert.deepEqual(left[table], open_[table], table);
+        assert.equal(database(data, (db) => db.prepare(members).get().n), 1);
+      } else {
+        for (const table of records) assert.deepEqual(left[table], [], table);
+        assert.equal(database(data, (db) => db.prepare(members).get().n), 0);
+        const file = path.join(data, reply.copy);
+        assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+        const copy = path.join(work, `copy-${kind}`);
+        fs.mkdirSync(copy);
+        fs.copyFileSync(file, path.join(copy, 'documents.db'));
+        assert.equal(database(copy, (db) => db.prepare('PRAGMA integrity_check').get().integrity_check), 'ok');
+        for (const table of records) assert.deepEqual(rows(copy)[table], open_[table], `${table} in the copy`);
+        const [put] = identity(copy);
+        assert.equal(put.address, null);
+        assert.ok(![asked.connection, before_.connection, now.connection].includes(put.connection), 'a copy that is put back gets no old pages');
+      }
+      assert.deepEqual(left.users, open_.users);
+      assert.equal(left.household_members.length, open_.household_members.length);
+
+      // The other version takes the answer over, and an old page is refused there too.
+      app = await up(other, data);
+      await signIn(app);
+      assert.deepEqual(await call(app, 'GET', '/api/paperless-connection'), now);
+      app.connection = asked.connection;
+      await call(app, 'POST', '/api/history/9004/restore', {}, 409);
+      await stop(app);
+    });
   }
 });
 
@@ -328,7 +465,6 @@ test('Blood writes only while it can prove its claim', async (t) => {
     await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' }, 409);
     await call(first, 'POST', '/api/scan/now', {}, 409);
     await call(first, 'POST', '/api/blood/only-writer', { address: address(elsewhere), noOtherTagvico: true }, 409);
-    await call(first, 'POST', '/api/paperless-connection', { answer: 'same', address: address(elsewhere) }, 501);
     await until('the reason in the log', 20, () => /belong to the Paperless at/.test(first.log));
     assert.equal(await writes(first), 'locked');
     assert.equal((await call(first, 'GET', '/api/navigation/household')).onlyWriter, null);
@@ -357,8 +493,8 @@ test('Blood writes only while it can prove its claim', async (t) => {
     assert.ok((await call(app, 'GET', '/api/navigation/household')).onlyWriter);
     assert.equal(await writes(app), 'locked');
     await stop(app);
-    // Without a clear answer whose records these are, nothing goes on.
-    database(copy, (db) => db.exec('UPDATE paperless_identity SET generation = 0'));
+    // Without a clear entry whose records these are, nothing goes on.
+    database(copy, (db) => db.exec("UPDATE paperless_identity SET connection = ''"));
     const lost = await up('blood', copy);
     lost.cookie = first.cookie;
     await call(lost, 'GET', '/api/actions', undefined, 503);
@@ -395,7 +531,7 @@ test('unclear old settings mean the careful side', async (t) => {
       [{ DRY_RUN: 'perhaps' }, 'review', false],
       [{ DRY_RUN: 'false', TAGVICO_WRITE_MODE: '' }, 'review', false]
     ]) {
-      await t.test(`${kind} ${JSON.stringify(env)}`, { todo: waits(kind) }, async () => {
+      await t.test(`${kind} ${JSON.stringify(env)}`, async () => {
         app = await up(kind, data, PORT, env);
         try {
           await signIn(app);

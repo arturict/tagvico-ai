@@ -8,7 +8,11 @@ on:
       - 'blood/**'
       - 'tests/contract/**'
       - 'tests/single-writer.test.js'
+      - 'contracts/connection.ts'
       - 'models/document.ts'
+      - 'services/connectionQuestion.ts'
+      - 'services/filingRules.ts'
+      - 'services/paperlessConnection.ts'
       - 'Dockerfile'
       - 'scripts/single-writer.js'
       - 'scripts/start-production.js'
@@ -36,6 +40,17 @@ jobs:
       TAGVICO_E2E_PAPERLESS_PORT: '4311'
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The checks are about both versions, and the current one needs pull request #85 for them.
+      # That one is merged first; until then it is added here, at the commit the checks were made for.
+      - name: Add pull request #85 while it is not in main
+        run: |
+          [ ! -e services/paperlessConnection.ts ] || { echo "It is there already."; exit 0; }
+          git fetch -q --no-tags origin 622944c271869d0fe5b5c3235cb009e24be43315
+          git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit FETCH_HEAD
+          echo "::notice::Checked together with pull request #85 at 622944c."
 
       - name: Build with the pinned compiler
         run: |
@@ -65,11 +80,11 @@ jobs:
       - name: Same checks for both versions
         run: |
           wait_for() { timeout 90 sh -c "until curl -sf http://localhost:$1/health; do sleep 1; done"; echo; }
-          docker run -d --name blood --network host -e TAGVICO_AI_PORT=4310 -e ALLOW_REMOTE_SETUP=yes tagvico-blood
+          docker run -d --name blood --network host -e TAGVICO_AI_PORT=4310 -e ALLOW_REMOTE_SETUP=yes -e IGNORE_TAGS='Contract private' tagvico-blood
           wait_for 4310
           CONTRACT_BASE_URL=http://localhost:4310 node --test tests/contract/contract.test.mjs || { docker logs blood; exit 1; }
           docker stop blood
-          TAGVICO_AI_PORT=4312 TAGVICO_DATA_DIR="$RUNNER_TEMP/node-data" ALLOW_REMOTE_SETUP=yes NODE_ENV=production node scripts/start-production.js > "$RUNNER_TEMP/node.log" 2>&1 &
+          TAGVICO_AI_PORT=4312 TAGVICO_DATA_DIR="$RUNNER_TEMP/node-data" ALLOW_REMOTE_SETUP=yes IGNORE_TAGS='Contract private' NODE_ENV=production node scripts/start-production.js > "$RUNNER_TEMP/node.log" 2>&1 &
           wait_for 4312
           CONTRACT_BASE_URL=http://localhost:4312 node --test tests/contract/contract.test.mjs || { tail -n 100 "$RUNNER_TEMP/node.log"; exit 1; }
           pkill -TERM -f scripts/start-production.js
@@ -86,6 +101,17 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The checks are about both versions, and the current one needs pull request #85 for them.
+      # That one is merged first; until then it is added here, at the commit the checks were made for.
+      - name: Add pull request #85 while it is not in main
+        run: |
+          [ ! -e services/paperlessConnection.ts ] || { echo "It is there already."; exit 0; }
+          git fetch -q --no-tags origin 622944c271869d0fe5b5c3235cb009e24be43315
+          git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit FETCH_HEAD
+          echo "::notice::Checked together with pull request #85 at 622944c."
 
       - name: Set up Node
         uses: actions/setup-node@v7
