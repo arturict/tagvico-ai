@@ -1,0 +1,74 @@
+'use strict';
+
+const http = require('node:http');
+
+/**
+ * An OpenAI-compatible chat endpoint that needs no key and costs nothing.
+ *
+ * @param {object} [options]
+ * @param {number} [options.latencyMs] Delay before every answer.
+ * @param {(request: object) => unknown} [options.reply] Assistant content for a request; objects are sent as JSON.
+ */
+async function startFakeAi(options = {}) {
+  const requests = [];
+  const faults = [];
+  const reply = options.reply || (() => ({
+    title: 'Synthetic invoice',
+    correspondent: 'Synthetic Insurance',
+    tags: ['Invoice'],
+    document_type: 'Invoice',
+    document_date: '2026-02-03',
+    language: 'en',
+    custom_fields: {}
+  }));
+
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const text = Buffer.concat(chunks).toString('utf8');
+    const body = text ? JSON.parse(text) : {};
+    const send = (status, value, headers = {}) => {
+      response.writeHead(status, { 'content-type': 'application/json', ...headers });
+      response.end(JSON.stringify(value));
+    };
+    if (request.url.endsWith('/models')) return send(200, { object: 'list', data: [{ id: 'fake-model', object: 'model' }] });
+    if (!request.url.endsWith('/chat/completions')) return send(404, { error: { message: 'Not found' } });
+    requests.push(body);
+    if (options.latencyMs) await new Promise((resolve) => setTimeout(resolve, options.latencyMs));
+    const fault = faults.find((entry) => entry.times > 0);
+    if (fault) {
+      fault.times -= 1;
+      return send(fault.status, { error: { message: fault.message, type: 'injected' } }, fault.headers);
+    }
+    const base = { id: 'chatcmpl-fake', created: 0, model: body.model };
+    const forcedTool = body.tool_choice?.function?.name;
+    const content = reply(body);
+    const message = forcedTool
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'call_fake', type: 'function', function: { name: forcedTool, arguments: '{"supported":true}' } }] }
+      : { role: 'assistant', content: typeof content === 'string' ? content : JSON.stringify(content) };
+    if (body.stream) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify({ ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta: message, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      return response.end('data: [DONE]\n\n');
+    }
+    return send(200, {
+      ...base,
+      object: 'chat.completion',
+      choices: [{ index: 0, message, finish_reason: forcedTool ? 'tool_calls' : 'stop' }],
+      usage: { prompt_tokens: 1200, completion_tokens: 80, total_tokens: 1280 }
+    });
+  });
+  await new Promise((resolve) => server.listen(options.port || 0, '127.0.0.1', resolve));
+
+  return {
+    url: `http://127.0.0.1:${server.address().port}/v1`,
+    requests,
+    /** Lets the next `times` completions fail with this HTTP status. */
+    fail: (status, message = 'Injected failure', times = 1, headers = {}) => faults.push({ status, message, times, headers }),
+    clearFaults: () => { faults.length = 0; },
+    close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); })
+  };
+}
+
+module.exports = { startFakeAi };
