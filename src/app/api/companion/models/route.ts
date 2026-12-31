@@ -3,7 +3,7 @@ import {
   type CompanionModelSelection
 } from '@root/contracts/companion';
 import companionModelService from '@root/services/companionModelService';
-import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, changesRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
 export const dynamic = 'force-dynamic';
@@ -49,7 +49,7 @@ export async function GET(request: Request) {
   }
 }
 
-export async function PATCH(request: Request) {
+export const PATCH = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -76,4 +76,4 @@ export async function PATCH(request: Request) {
   } catch (error) {
     return apiError(error);
   }
-}
+});

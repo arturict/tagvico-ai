@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Stamp, SquarePen, Tags, X
 } from 'lucide-react';
+import { pinConnection } from '@/lib/client/api-fetch';
 import { fetchJson } from '@/lib/client/fetch-json';
 import { keepIfUnchanged } from '@/lib/utils';
 import type { ConnectionState } from '@root/services/paperlessConnection';
@@ -45,6 +46,8 @@ export function AppNavigationShell({ children, username, workspaceRole, initialW
   initialNavigation?: HouseholdNavigation;
   initialSessions: ChatSession[];
 }) {
+  // Before any child can send something, so not in an effect.
+  useState(() => pinConnection(initialConnection.connection));
   const [collapsed, setCollapsed] = useState(false);
   const [writeMode, setWriteMode] = useState(initialWriteMode);
   const [recoveryCounts, setRecoveryCounts] = useState({ failed: 0, ignored: 0, waiting: 0 });

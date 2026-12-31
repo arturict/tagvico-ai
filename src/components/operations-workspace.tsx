@@ -5,6 +5,7 @@ import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Play, RefreshCw, Trash2 } from 'lucide-react';
 import { fetchJson } from '@/lib/client/fetch-json';
 import { WorkspaceLoadError } from '@/components/workspace-load-error';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type QueueRow = { document_id: number; title?: string; status?: string; attempts?: number };
 type FailureRow = QueueRow & { failed_reason?: string };
@@ -161,7 +162,7 @@ export function OperationsWorkspace() {
 
   const processDocument = async (id: number) => {
     await action(`process-${id}`, async () => {
-      const response = await fetch(`/api/ocr/process/${id}`, {
+      const response = await apiFetch(`/api/ocr/process/${id}`, {
         method: 'POST',
         signal: AbortSignal.timeout(120_000)
       });

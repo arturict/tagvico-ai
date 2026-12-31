@@ -1,3 +1,5 @@
+import { apiFetch } from '@/lib/client/api-fetch';
+
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 type FetchJsonOptions = RequestInit & {
@@ -32,7 +34,7 @@ export async function fetchJson<T>(url: string, options: FetchJsonOptions = {}):
   }, timeoutMs);
 
   try {
-    const response = await fetch(url, { ...requestOptions, signal: controller.signal });
+    const response = await apiFetch(url, { ...requestOptions, signal: controller.signal });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       const message = payload && typeof payload === 'object' && 'error' in payload

@@ -1,11 +1,11 @@
-import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, changesRecords } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
 import tagUnificationService from '@root/services/tagUnificationService';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+export const POST = changesRecords(async (request: Request, { params }: { params: Promise<{ id: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -20,4 +20,4 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   } catch (error) {
     return apiError(error);
   }
-}
+});

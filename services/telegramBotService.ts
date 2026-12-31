@@ -13,7 +13,10 @@ import {
   chunkTelegramText,
   sanitizedFilename,
   answerDocumentQuestion,
+  buttonDocument,
   conversationKey,
+  documentButton,
+  OUTDATED_BUTTON,
   failureReply,
   buildActionApprovalPayload,
   fileUpload,
@@ -510,13 +513,14 @@ class TelegramBotService {
       }).catch(() => {});
       return;
     }
-    const match = safeText(callback.data).match(/^doc:(\d+)$/);
+    const match = safeText(callback.data).match(/^doc:(\d+(?::\w+)?)$/);
     if (!match) return;
+    const documentId = buttonDocument(match[1]);
+    if (documentId === null) return this.sendText(chatId, OUTDATED_BUTTON);
     if (!this.downloadLimiter.tryConsume(user.telegramId)) {
       await this.sendText(chatId, `You are downloading documents faster than this bot allows. Try again in ${this.downloadLimiter.retryAfterSeconds(user.telegramId)} seconds.`);
       return;
     }
-    const documentId = Number(match[1]);
     const file = await this.whileShowing(chatId, 'upload_document', () => this.paperlessFor(user).downloadDocument(documentId));
     if (file.buffer.length > 50 * 1024 * 1024) {
       await this.sendText(chatId, 'That original is larger than Telegram’s 50 MB send limit. Open it in Paperless instead.');
@@ -593,7 +597,7 @@ class TelegramBotService {
         ? {
             inline_keyboard: documents.slice(0, 8).map((document) => [{
               text: `📄 ${safeText(document.title) || `Document ${document.id}`}`.slice(0, 60),
-              callback_data: `doc:${document.id}`
+              callback_data: `doc:${documentButton(document.id)}`
             }])
           }
         : undefined;

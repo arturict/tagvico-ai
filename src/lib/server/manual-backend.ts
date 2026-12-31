@@ -1,7 +1,9 @@
 import 'server-only';
 
 import { ApiError } from './auth';
+import { CONNECTION_HEADER } from '@root/contracts/connection';
 import { backendBearerHeaders } from '@root/services/backendProxyAuth';
+import { connectionId } from '@root/services/paperlessConnection';
 
 const backend = process.env.TAGVICO_BACKEND_URL || 'http://127.0.0.1:3001';
 
@@ -17,6 +19,8 @@ export async function manualBackendRequest(
       ...init,
       headers: {
         ...backendBearerHeaders(request),
+        // changesRecords() compared it with what the page sent.
+        [CONNECTION_HEADER]: connectionId(),
         ...init.headers
       },
       cache: 'no-store',

@@ -819,6 +819,10 @@ button.list-row {
 .connection-question {
   margin: 16px 16px 0;
 }
+.connection-question ul {
+  padding-left: 20px;
+  list-style: disc;
+}
 .connection-question code {
   overflow-wrap: anywhere;
 }

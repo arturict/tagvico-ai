@@ -7,12 +7,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import documentModel from '../models/document';
-import { archiveOf, connectionState } from './paperlessConnection';
+import { archiveOf, connectionState, newConnection } from './paperlessConnection';
 import { errorText, PublicError } from './safeError';
 
 const Database = require('better-sqlite3');
 
 export type ConnectionAnswer = 'same' | 'different';
+
+/** What the person saw when answering: both addresses and the connection id. */
+export interface ConnectionQuestion { stored?: unknown; address?: unknown; connection?: unknown }
+
+const outdated = () => new PublicError('This question is not open any more, or it is about other addresses now. Reload the page.', 409);
 
 /** Rows per table, to compare the copy with the original. */
 function rowCounts(db: { prepare(sql: string): { pluck(): { all(): string[]; get(): number } } }): string {
@@ -30,10 +35,12 @@ function verifiedCopy(): string {
     // Includes what is still in the write-ahead log, which a file copy would miss.
     db.prepare('VACUUM INTO ?').run(file);
     fs.chmodSync(file, 0o600);
-    const copy = new Database(file, { readonly: true, fileMustExist: true });
+    const copy = new Database(file, { fileMustExist: true });
     try {
       if (copy.pragma('integrity_check', { simple: true }) !== 'ok') throw new Error('the copy is damaged');
       if (rowCounts(copy) !== rowCounts(db)) throw new Error('the copy is not complete');
+      // Restored one day, it must not accept pages and answers from before.
+      copy.prepare('UPDATE paperless_identity SET connection = ? WHERE id = 1').run(newConnection());
     } finally {
       copy.close();
     }
@@ -45,23 +52,27 @@ function verifiedCopy(): string {
 }
 
 /**
- * Answers the open question for this address. "same" keeps every record,
+ * Answers the open question the person saw. "same" keeps every record,
  * "different" lets the records about documents start empty after a verified copy
- * of the database. Both end all work that started before.
+ * of the database. Both end all work, and every page, from before.
  */
-export function answerConnectionQuestion(answer: unknown, address: unknown): { status: 'ok'; copy: string | null } {
+export function answerConnectionQuestion(answer: unknown, seen: ConnectionQuestion): { status: 'ok'; copy: string | null } {
   if (answer !== 'same' && answer !== 'different') throw new PublicError('Send "answer" as "same" or "different".', 400);
-  const state = connectionState();
-  if (state.status !== 'changed' || archiveOf(address) !== state.configured) {
-    throw new PublicError('This question is not open any more. Load the page again.', 409);
-  }
+  /** The question that is open right now, if it is the one the person saw. */
+  const open = () => {
+    const state = connectionState();
+    if (state.status !== 'changed' || seen.stored !== state.stored || seen.connection !== state.connection
+      || typeof seen.address !== 'string' || archiveOf(seen.address) !== state.configured) throw outdated();
+    return state;
+  };
+  open();
   const copy = answer === 'different' ? verifiedCopy() : null;
   const db = documentModel.getDatabase();
   documentModel.withoutPaperlessGuard(() => db.transaction(() => {
-    const { changes } = db.prepare(`UPDATE paperless_identity
-      SET address = ?, generation = generation + 1, confirmed_at = CURRENT_TIMESTAMP
-      WHERE id = 1 AND address = ? AND generation = ?`).run(state.configured, state.stored, state.generation);
-    if (!changes) throw new PublicError('Somebody else answered this question at the same time. Load the page again.', 409);
+    // Making the copy took a moment. The transaction holds the write lock, so this stays true until it is saved.
+    const { configured } = open();
+    db.prepare(`UPDATE paperless_identity
+      SET address = ?, connection = ?, confirmed_at = CURRENT_TIMESTAMP WHERE id = 1`).run(configured, newConnection());
     // Work that ended with the old address left these behind.
     db.prepare('DELETE FROM processing_status').run();
     if (answer === 'same') return;

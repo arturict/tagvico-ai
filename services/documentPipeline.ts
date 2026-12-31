@@ -454,14 +454,14 @@ const webhookQueue: QueuedDocument[] = [];
 let webhookWorker: Promise<void> | null = null;
 
 async function drainWebhookQueue() {
-  let vocabulary: (Vocabulary & { generation: number }) | null = null;
+  let vocabulary: (Vocabulary & { connection: string }) | null = null;
   for (let next = webhookQueue.shift(); next; next = webhookQueue.shift()) {
     const { document, customPrompt, paperless } = next;
     applySavedSettings();
     try {
       await bindPaperless({ ...paperless, automatic: true }, async () => {
-        const { generation } = paperless;
-        if (vocabulary?.generation !== generation) vocabulary = { ...await loadVocabulary(), generation };
+        const { connection } = paperless;
+        if (vocabulary?.connection !== connection) vocabulary = { ...await loadVocabulary(), connection };
         await handleDocument(document, vocabulary, 'webhook', customPrompt);
       });
     } catch (error) {
@@ -485,7 +485,7 @@ function startWebhookWorker() {
 export function enqueueWebhookDocument(document: DocumentReference, customPrompt: string | null = null): number {
   // Paperless can announce a document twice, for example added and updated.
   const paperless = boundIdentity();
-  const waiting = webhookQueue.findIndex((entry) => entry.document.id === document.id && entry.paperless.generation === paperless.generation);
+  const waiting = webhookQueue.findIndex((entry) => entry.document.id === document.id && entry.paperless.connection === paperless.connection);
   if (waiting >= 0) webhookQueue[waiting] = { document, customPrompt, paperless };
   else webhookQueue.push({ document, customPrompt, paperless });
   const position = waiting >= 0 ? waiting + 1 : webhookQueue.length;

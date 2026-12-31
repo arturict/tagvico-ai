@@ -30,7 +30,12 @@ async function start(t, settings, during = async () => {}) {
 
 /** Longer than the two seconds after which both processes notice saved settings. */
 const noticed = () => new Promise((resolve) => setTimeout(resolve, 2_600));
-const answer = (app, value, address) => app.call('/api/paperless-connection', { answer: value, address });
+const question = async (app) => (await app.call('/api/paperless-connection')).json;
+/** Answers as the page does: with everything the question says. */
+const answer = async (app, value, address) => {
+  const { stored, connection } = await question(app);
+  return app.call('/api/paperless-connection', { answer: value, stored, connection, address });
+};
 const count = (app, table) => app.database((db) => db.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get());
 
 test('a scan never writes its result to a Paperless that was connected meanwhile', async (t) => {
@@ -119,8 +124,7 @@ test('after a new address nothing happens until a person says which Paperless it
   switchPaperless();
   await noticed();
 
-  const { json: question } = await app.call('/api/paperless-connection');
-  assert.deepEqual(question, { status: 'changed', configured: other.url, stored: app.paperless.url });
+  assert.deepEqual(await question(app), { status: 'changed', configured: other.url, stored: app.paperless.url, connection: app.connection() });
   const refused = {
     scan: await app.api('/api/scan/now', {}),
     webhook: await app.api('/api/webhook/document', { document_id: 1 }),
@@ -158,7 +162,11 @@ test('after a new address nothing happens until a person says which Paperless it
   assert.equal((await app.api('/api/navigation/counts')).json.waiting, 1);
 
   // No answer by accident: not without one, not for another address, not for somebody else.
-  for (const [body, status] of [[{}, 400], [{ answer: 'yes', address: other.apiUrl }, 400], [{ answer: 'different' }, 409], [{ answer: 'same', address: app.paperless.apiUrl }, 409]]) {
+  const seen = { stored: app.paperless.url, connection: app.connection(), address: other.url };
+  for (const [body, status] of [
+    [{}, 400], [{ ...seen, answer: 'yes' }, 400], [{ answer: 'different' }, 409],
+    ...['stored', 'connection', 'address'].flatMap((field) => [[{ ...seen, answer: 'same', [field]: undefined }, 409], [{ ...seen, answer: 'same', [field]: 'http://elsewhere:8000' }, 409]])
+  ]) {
     assert.equal((await app.call('/api/paperless-connection', body)).status, status, JSON.stringify(body));
   }
   assert.equal((await app.call('/api/paperless-connection')).json.status, 'changed');
@@ -186,6 +194,7 @@ test('"the same Paperless" keeps every record and carries on', async (t) => {
 test('"a different Paperless" starts empty after a checked copy, and the way back works', async (t) => {
   const { app, other, switchPaperless, waiting } = await withRecords(t);
   const before = RECORDS.map((table) => count(app, table));
+  const oldPage = app.connection();
   switchPaperless();
   const { status, json, text } = await answer(app, 'different', other.apiUrl);
   assert.equal(status, 200, text);
@@ -213,6 +222,7 @@ test('"a different Paperless" starts empty after a checked copy, and the way bac
   } });
   assert.deepEqual(RECORDS.map((table) => count(app, table)), before);
   assert.equal((await app.call('/api/paperless-connection')).json.status, 'ok');
+  assert.equal((await app.api(`/review/${waiting.id}/apply`, {}, 'POST', oldPage)).status, 409, 'a page from before the change does not come back to life');
   assert.equal((await app.api(`/review/${waiting.id}/apply`, {})).status, 200);
 });
 
@@ -260,7 +270,7 @@ test('the first start takes the configured address over, with or without "/api"'
 
 test('an identity that cannot be read stops every write and says so', async (t) => {
   const { app, waiting } = await withRecords(t);
-  for (const damage of ["UPDATE paperless_identity SET address = ''", 'UPDATE paperless_identity SET address = \'x\', generation = 0', 'DROP TABLE paperless_identity']) {
+  for (const damage of ["UPDATE paperless_identity SET connection = ''", 'UPDATE paperless_identity SET connection = x\'00\'', 'DROP TABLE paperless_identity']) {
     app.database((db) => db.exec(damage));
     assert.equal((await app.call('/api/paperless-connection')).json.status, 'unreadable', damage);
     for (const [route, body] of [[`/review/${waiting.id}/apply`, {}], ['/api/scan/now', {}], ['/api/webhook/document', { document_id: 1 }], ['/manual/updateDocument', { documentId: 1, title: 'New' }]]) {
@@ -288,7 +298,7 @@ test('a manual analysis is for the Paperless of its preview', async (t) => {
   await noticed();
   const analysis = await app.call('/api/manual/analyze', { id: 1, content: preview.content, connection: preview.connection });
   assert.equal(analysis.status, 409, analysis.text);
-  assert.match(analysis.json.error, /Load it again/);
+  assert.match(analysis.json.error, /Reload the page/);
   assert.equal(app.ai.requests.length, 0);
   const { json: fresh } = await app.call('/api/manual/preview/1');
   assert.equal((await app.call('/api/manual/analyze', { id: 1, content: fresh.content, connection: fresh.connection })).status, 200);
@@ -303,4 +313,184 @@ test('switching to "Review first" while the AI works stops the write, and nothin
   assert.equal(json.stagedForReview, 1);
   const [suggestion] = (await app.api('/api/review-queue')).json.suggestions;
   assert.equal(suggestion.proposed_metadata.title, ANSWER.title);
+});
+
+/** The state after "A different Paperless": the second one has suggestions and an applied change of its own. */
+async function withTwoArchives(t) {
+  const started = await withRecords(t);
+  const { app, other, switchPaperless } = started;
+  const oldPage = app.connection();
+  switchPaperless();
+  assert.equal((await answer(app, 'different', other.apiUrl)).status, 200);
+  await noticed();
+  assert.equal((await app.api('/api/scan/now', {})).json.stagedForReview, 2);
+  const [fresh, applied] = (await app.api('/api/review-queue')).json.suggestions;
+  assert.equal((await app.api(`/review/${applied.id}/apply`, {})).status, 200);
+  other.requests.length = 0;
+  app.ai.requests.length = 0;
+  return { ...started, oldPage, fresh, newlyApplied: applied };
+}
+
+test('a page of the old Paperless cannot approve, restore, analyse or save anything in the new one', async (t) => {
+  const { app, other, oldPage, fresh, newlyApplied, waiting, applied } = await withTwoArchives(t);
+  const known = new Set([waiting.id, applied.id]);
+  assert.ok(!known.has(fresh.id) && !known.has(newlyApplied.id), 'the number of a deleted suggestion is never used again');
+  const session = (await app.call('/api/companion')).json.sessionId;
+  const requests = [
+    ['call', `/api/review-queue/${fresh.id}`, { action: 'apply' }],
+    ['call', `/api/review-queue/${waiting.id}`, { action: 'apply' }],
+    ['api', `/review/${fresh.id}/apply`, {}],
+    ['api', `/review/${fresh.id}/reject`, {}],
+    ['api', `/api/history/${newlyApplied.document_id}/restore`, {}],
+    ['api', `/api/history/${newlyApplied.document_id}/rescan`, {}],
+    ['call', '/api/manual/analyze', { id: 1, content: CONTENT }],
+    ['call', '/api/manual/update-document', { documentId: 1, title: 'Title of the first archive' }],
+    ['call', '/api/actions', { title: 'Pay', paperlessDocumentId: 1 }],
+    ['call', '/api/companion', { sessionId: session, messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: `About this: ${CONTENT}` }] }] }],
+    ['api', '/api/scan/now', {}]
+  ];
+  for (const [client, route, body] of requests) {
+    const old = await app[client](route, body, 'POST', oldPage);
+    assert.equal(old.status, 409, `${route}: ${JSON.stringify(old.json)}`);
+    assert.match(JSON.stringify(old.json), /Reload the page/, route);
+    if (route === '/api/scan/now') continue;
+    const silent = await app[client](route, body, 'POST', '');
+    assert.equal(silent.status, 409, `${route} without a connection`);
+    assert.match(JSON.stringify(silent.json), /does not say which Paperless/, route);
+  }
+  assert.deepEqual(other.changes(), []);
+  assert.equal(app.ai.requests.length, 0);
+  assert.equal((await app.api('/api/review-queue')).json.suggestions.length, 1);
+  // In the body it counts as well, and two different ones never pass.
+  assert.equal((await app.api(`/review/${fresh.id}/reject`, { connection: oldPage }, 'POST', app.connection())).status, 409);
+  assert.equal((await app.api(`/review/${fresh.id}/apply`, { connection: app.connection() }, 'POST', '')).status, 200);
+});
+
+test('an answer only counts for the question that was on the screen', async (t) => {
+  const { app, other, switchPaperless } = await withRecords(t);
+  const third = await startFakePaperless();
+  t.after(() => third.close());
+  const before = RECORDS.map((table) => count(app, table));
+  switchPaperless();
+  const seen = await question(app);
+  const late = { answer: 'same', stored: seen.stored, connection: seen.connection, address: seen.configured };
+  // Somebody else connects a third Paperless meanwhile, and after that the second one again.
+  app.saveSettings({ PAPERLESS_API_URL: third.apiUrl });
+  assert.equal((await answer(app, 'different', third.apiUrl)).status, 200);
+  switchPaperless();
+  assert.equal((await question(app)).stored, third.url);
+  assert.equal((await app.call('/api/paperless-connection', late)).status, 409);
+  assert.equal((await question(app)).status, 'changed');
+  assert.notDeepEqual(RECORDS.map((table) => count(app, table)), before);
+
+  // Both addresses are the same as before, but the question is another one.
+  const again = await question(app);
+  assert.equal((await answer(app, 'same', other.apiUrl)).status, 200);
+  app.saveSettings({ PAPERLESS_API_URL: third.apiUrl });
+  assert.equal((await answer(app, 'same', third.apiUrl)).status, 200);
+  switchPaperless();
+  const { stored, configured } = await question(app);
+  assert.deepEqual([stored, configured], [again.stored, again.configured]);
+  assert.equal((await app.call('/api/paperless-connection', { answer: 'different', stored, address: configured, connection: again.connection })).status, 409);
+});
+
+test('a lost identity is a question, not a first start', async (t) => {
+  const { app, other, waiting } = await withRecords(t);
+  const before = RECORDS.map((table) => count(app, table));
+  await app.restart({ environment: { PAPERLESS_API_URL: other.apiUrl, DISABLE_AUTOMATIC_PROCESSING: 'no' }, between: () => app.database((db) => db.exec('DELETE FROM paperless_identity')) });
+  const lost = await question(app);
+  assert.deepEqual({ ...lost, connection: null }, { status: 'changed', configured: other.url, stored: null, connection: null });
+  assert.match(lost.connection, /^[0-9a-f]{32}$/);
+  assert.match((await app.call('/review')).text, /Which address its records belong to is unknown/);
+  assert.equal((await app.api(`/review/${waiting.id}/apply`, {})).status, 409);
+  assert.equal((await app.api('/api/scan/now', {})).status, 409);
+  assert.deepEqual(other.requests, []);
+  assert.deepEqual(RECORDS.map((table) => count(app, table)), before);
+  assert.equal((await app.call('/api/paperless-connection', { answer: 'same', connection: lost.connection, address: lost.configured })).status, 409, 'the page has to know that the old address is unknown');
+  assert.equal((await answer(app, 'same', other.apiUrl)).status, 200);
+  assert.equal((await question(app)).status, 'ok');
+  // Also while Tagvico runs.
+  app.database((db) => db.exec('DELETE FROM paperless_identity'));
+  assert.equal((await app.api(`/review/${waiting.id}/apply`, {}, 'POST', 'x')).status, 409);
+  assert.equal((await question(app)).stored, null);
+  assert.deepEqual(other.changes(), []);
+});
+
+test('a new installation starts without an address and takes the first one over', async (t) => {
+  const { app } = await start(t, { PAPERLESS_API_URL: '', TAGVICO_WRITE_MODE: 'review' });
+  const none = await question(app);
+  assert.deepEqual(none, { status: 'none', configured: '', connection: app.connection() });
+  assert.equal((await app.call('/automation')).status, 200);
+  app.saveSettings({ PAPERLESS_API_URL: app.paperless.apiUrl });
+  await noticed();
+  assert.deepEqual(await question(app), { status: 'ok', configured: app.paperless.url, stored: app.paperless.url, connection: none.connection });
+  assert.equal((await app.api('/api/scan/now', {})).json.stagedForReview, 1);
+});
+
+test('records from before the first address are not given to it without a question', async (t) => {
+  const { app } = await start(t, { PAPERLESS_API_URL: '' });
+  app.database((db) => db.prepare("INSERT INTO ignored_documents (document_id, reason) VALUES (1, 'restored')").run());
+  app.saveSettings({ PAPERLESS_API_URL: app.paperless.apiUrl });
+  await noticed();
+  const { status, stored } = await question(app);
+  assert.deepEqual([status, stored], ['changed', null]);
+});
+
+const root = path.join(__dirname, '..');
+
+/** Changes that work without a connection, because they name no record and carry no text of a document. A new one needs a reason. */
+const FOR_EVERY_PAPERLESS = [
+  // The signed-in person, the settings and what makes the connection.
+  /^\/(?:login|setup|settings)$/, /^\/api\/(?:key-regenerate|mfa|telemetry|paperless|chatgpt|codex|copilot|compatible|auth|setup|settings|providers|household\/members(?:\/1)?$)/,
+  // The question itself, which has its own check.
+  /^\/api\/paperless-connection$/,
+  // Work on whatever is there now.
+  /^\/api\/(?:webhook\/document|scan\/(?:now|stop)|reconciliation\/run|reset-all-documents|settings\/clear-tag-cache|tag-groups)$/,
+  // Removed long ago; they only say so.
+  /^\/(?:chat\/message|manual\/playground)$/
+];
+
+test('every other change has to say for which Paperless it was made', async (t) => {
+  const { app } = await start(t, {});
+  const express = [...fs.readFileSync(path.join(root, 'routes/setup.ts'), 'utf8').matchAll(/^router\.(post|put|patch|delete)\('([^']+)'/gm)]
+    .map(([, method, route]) => ['api', method.toUpperCase(), route]);
+  const next = fs.readdirSync(path.join(root, 'src/app/api'), { recursive: true }).filter((file) => file.endsWith('route.ts')).flatMap((file) => (
+    [...fs.readFileSync(path.join(root, 'src/app/api', file), 'utf8').matchAll(/^export (?:const|async function) (POST|PUT|PATCH|DELETE)\b/gm)]
+      .map(([, method]) => ['call', method, `/api/${path.dirname(file)}`])
+  ));
+  assert.ok(express.length > 40 && next.length > 30, `${express.length} and ${next.length} routes`);
+  const checked = [];
+  for (const [client, method, pattern] of [...express, ...next]) {
+    const route = pattern.replace(/:\w+|\[\w+\]/g, '1');
+    if (FOR_EVERY_PAPERLESS.some((allowed) => allowed.test(route))) continue;
+    for (const [from, message] of [['', /does not say which Paperless/], ['of-another-one', /connected to another Paperless/]]) {
+      const { status, json } = await app[client](route, {}, method, from);
+      assert.equal(status, 409, `${method} ${route} accepts "${from}": ${JSON.stringify(json)}`);
+      assert.match(json.error, message, `${method} ${route}`);
+    }
+    checked.push(route);
+  }
+  assert.ok(checked.length >= 35, checked.join('\n'));
+});
+
+test('everything a person can act on comes with its connection', async (t) => {
+  const { app } = await withRecords(t);
+  for (const route of ['/api/review-queue', '/api/history', '/api/history/1/details', '/api/failures', '/api/ignored', '/api/ocr/queue', '/api/tag-exceptions', '/api/tags/unmanaged', '/manual/preview/1']) {
+    assert.equal((await app.api(route)).connection, app.connection(), route);
+  }
+  for (const route of ['/api/review-queue', '/api/actions', '/api/approvals', '/api/companion', '/api/companion/sessions', '/api/tag-unification', '/api/manual/preview/1', '/api/manual/documents']) {
+    assert.equal((await app.call(route)).connection, app.connection(), route);
+  }
+  // A page carries it for the browser, which sends it with everything (src/lib/client/api-fetch.ts).
+  for (const page of ['/review', '/inbox', '/companion', '/activity', '/tags']) assert.ok((await app.call(page)).text.includes(app.connection()), page);
+});
+
+test('the browser sends requests only through the function that adds the connection', () => {
+  for (const file of fs.readdirSync(path.join(root, 'src'), { recursive: true }).filter((name) => /\.tsx?$/.test(name))) {
+    const code = fs.readFileSync(path.join(root, 'src', file), 'utf8');
+    if (!code.startsWith("'use client'") && !file.startsWith('components/') && !file.startsWith('lib/client/')) continue;
+    if (file === 'lib/client/api-fetch.ts') continue;
+    assert.doesNotMatch(code, /(?<![\w.])fetch\(|XMLHttpRequest|sendBeacon|new WebSocket|useActionState/, `${file}: use apiFetch()`);
+    if (/new DefaultChatTransport\(/.test(code)) assert.match(code, /fetch: apiFetch/, file);
+  }
 });

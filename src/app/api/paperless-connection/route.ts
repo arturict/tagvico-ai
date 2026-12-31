@@ -1,7 +1,7 @@
 import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
 import { connectionState } from '@root/services/paperlessConnection';
-import { answerConnectionQuestion } from '@root/services/connectionQuestion';
+import { answerConnectionQuestion, type ConnectionQuestion } from '@root/services/connectionQuestion';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,17 +11,21 @@ const noStore = { headers: { 'Cache-Control': 'no-store' } };
 export async function GET() {
   try {
     await requireApiUser();
-    // The generation is for running work only.
-    return Response.json({ ...connectionState(), generation: undefined }, noStore);
+    return Response.json(connectionState(), noStore);
   } catch (error) { return apiError(error); }
 }
 
-/** `{"answer": "same" | "different", "address": "<the configured address>"}` answers the question after a change. */
+/**
+ * Answers the question after a change with `{ answer, stored, address, connection }`:
+ * "same" or "different", and exactly what GET said as `stored` (null when the
+ * old address is unknown), `configured` and `connection`. If any of the three is
+ * not true any more, the answer was meant for another question and gets a 409.
+ */
 export async function POST(request: Request) {
   try {
     await assertSameOrigin(request);
     if (workspaceFor(await requireApiUser()).role !== 'owner') throw new ApiError(403, 'Only the Tagvico owner can answer this.');
-    const { answer, address } = await readJsonBody(request, 8 * 1024);
-    return Response.json(answerConnectionQuestion(answer, address), noStore);
+    const { answer, ...seen } = await readJsonBody<{ answer?: unknown } & ConnectionQuestion>(request, 8 * 1024);
+    return Response.json(answerConnectionQuestion(answer, seen), noStore);
   } catch (error) { return apiError(error); }
 }

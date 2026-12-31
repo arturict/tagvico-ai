@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { MemberAvatar } from '@/components/member-avatar';
 import { InlineStatus } from './inline-status';
 import { SettingsRow, SettingsSection } from './settings-section';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 export type HouseholdMember = {
   id: string;
@@ -28,7 +29,7 @@ const roleOptions = [
 const roleHelp = 'Adults and the owner approve changes. Members and viewers can ask and see.';
 
 async function request<T = Record<string, unknown>>(url: string, options: RequestInit) {
-  const response = await fetch(url, options);
+  const response = await apiFetch(url, options);
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw Object.assign(new Error(body.error || 'Request failed'), { field: body.field as string | undefined });
@@ -259,7 +260,7 @@ export function HouseholdSettings({
   useEffect(() => {
     if (!isOwnerView) return;
     let cancelled = false;
-    void fetch('/api/paperless/users', { cache: 'no-store' })
+    void apiFetch('/api/paperless/users', { cache: 'no-store' })
       .then((response) => response.json())
       .then((body) => { if (!cancelled && body.available) setPaperlessUsers(body.users); })
       .catch(() => undefined);

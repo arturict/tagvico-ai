@@ -8,6 +8,7 @@ import { PaperlessDiscovery } from './paperless-discovery';
 import { ProviderPicker } from './provider-picker';
 import { isRecommendedModel } from './recommended-model';
 import type { ProviderDescriptor } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type SetupState = {
   paperlessUrl: string;
@@ -193,7 +194,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     }
     setStatus({ kind: 'loading', message: 'Checking Paperless access and required read permissions…' });
     try {
-      const response = await fetch('/api/paperless/probe', {
+      const response = await apiFetch('/api/paperless/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: state.paperlessUrl, token: state.paperlessToken })
@@ -232,7 +233,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
         : 'Checking the runtime and loading its model catalog…'
     });
     try {
-      const response = await fetch('/api/setup/v3/provider-probe', {
+      const response = await apiFetch('/api/setup/v3/provider-probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -296,7 +297,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     codexPollTimer.current = window.setInterval(async () => {
       if (Date.now() > deadline) {
         stopCodexPolling();
-        await fetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
+        await apiFetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
           method: 'POST'
         }).catch(() => undefined);
         setCodexLoginId('');
@@ -304,7 +305,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
         return;
       }
       try {
-        const response = await fetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}`, {
+        const response = await apiFetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}`, {
           cache: 'no-store'
         });
         const body = await response.json().catch(() => ({}));
@@ -339,7 +340,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     setState((current) => ({ ...current, modelId: '' }));
     setStatus({ kind: 'loading', message: 'Starting secure ChatGPT device sign-in…' });
     try {
-      const response = await fetch('/api/setup/v3/codex/login', { method: 'POST' });
+      const response = await apiFetch('/api/setup/v3/codex/login', { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not start ChatGPT sign-in.');
       setCodexLoginId(body.loginId);
@@ -362,7 +363,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     stopCodexPolling();
     setCodexLoginId('');
     if (!loginId) return;
-    await fetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
+    await apiFetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
       method: 'POST'
     }).catch(() => undefined);
   };
@@ -376,7 +377,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     }
     setStatus({ kind: 'loading', message: 'Creating the owner account and saving the verified connections…' });
     try {
-      const response = await fetch('/api/setup/v3', {
+      const response = await apiFetch('/api/setup/v3', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

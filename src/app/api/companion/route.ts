@@ -1,4 +1,4 @@
-import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, type SessionUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, type SessionUser, changesRecords, readsRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 import { streamCompanion } from '@/lib/server/agent/session-runtime';
 import { forModel } from '@root/services/modelGate';
@@ -9,14 +9,14 @@ import crypto from 'node:crypto';
 import { NO_PROVIDER_MESSAGE, describeCompanionModelError, encodeCompanionError } from '@root/contracts/companion';
 
 export const maxDuration = 120;
-export async function GET() {
+export const GET = readsRecords(async () => {
   try {
     const user = await requireApiUser(); const workspace = workspaceFor(user);
     const sessionId = actionCenter.getOrCreateSession(workspace.householdId, workspace.memberId, 'web');
     return Response.json({ sessionId });
   } catch (error) { return apiError(error); }
-}
-export async function POST(request: Request) {
+});
+export const POST = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request); const user = await requireApiUser();
     // From the stored conversation on, everything belongs to one Paperless.
@@ -28,7 +28,7 @@ export async function POST(request: Request) {
     const status = (error as Error).name === 'ConnectionChangedError' ? (error as { status?: number }).status || 409 : 502;
     return new Response(encodeCompanionError(view), { status, headers: { 'content-type': 'application/json' } });
   }
-}
+});
 
 async function answer(request: Request, user: SessionUser) {
   const workspace = workspaceFor(user);

@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useState } from 'react';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type Member = {
   id: string;
@@ -27,7 +28,7 @@ export function SettingsPanel({ householdId, currentMemberId, currentRole, house
   const [loginOutput, setLoginOutput] = useState('');
 
   const json = async (url: string, options?: RequestInit) => {
-    const response = await fetch(url, options);
+    const response = await apiFetch(url, options);
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || 'Request failed');
     return body;

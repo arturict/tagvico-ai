@@ -85,6 +85,7 @@ const { assertMayProcess } = require('../services/filingRules');
 const { forModel } = require('../services/modelGate');
 const { compareMetadata } = require('../services/metadataDiff');
 const { assertSameConnection, assertStillConnected, bindPaperless, connectionId, currentArchive } = require('../services/paperlessConnection');
+const { CONNECTION_HEADER } = require('../contracts/connection');
 const { paperlessStatus } = require('../services/paperlessHttp');
 const { PublicError } = require('../services/safeError');
 const pendingMfaSecrets = new Map();
@@ -344,10 +345,24 @@ router.use((req: Req, _res: Res, next: Next) => (
 // What still works while a person has to say which Paperless this is.
 const WORKS_WITHOUT_PAPERLESS = /^\/(login|logout|setup|settings|api\/(paperless|chatgpt|codex|copilot|compatible|telemetry|mfa|key-regenerate|scan\/stop))(\/|$)/;
 
-/** Every other change says at once why nothing happens, instead of failing somewhere on the way. */
+// Changes that name no record and carry no document text, so they mean the same
+// for every Paperless. They keep working for programs that do not know about
+// connections. (The webhook names a document, but Paperless itself sends it.)
+const NAMES_NO_RECORD = /^\/(api\/(webhook\/document|scan\/now|reconciliation\/run|reset-all-documents|settings\/clear-tag-cache|tag-groups)|chat\/message|manual\/playground)\/?$/;
+
+/**
+ * Every answer says which connection it belongs to. Every change has to say
+ * for which one it was made, and a new route is no exception until it is listed
+ * above. While the question is open, it says at once why nothing happens.
+ */
 router.use((req: Req, res: Res, next: Next) => {
+  if (req.user && connectionId()) res.setHeader(CONNECTION_HEADER, connectionId());
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || WORKS_WITHOUT_PAPERLESS.test(req.path)) return next();
-  try { assertStillConnected(); } catch (error) { return sendPaperlessError(res, error); }
+  try {
+    assertStillConnected();
+    const said = [req.get(CONNECTION_HEADER), req.body?.connection];
+    if (said.some(Boolean) || !NAMES_NO_RECORD.test(req.path)) assertSameConnection(...said);
+  } catch (error) { return sendPaperlessError(res, error); }
   next();
 });
 
@@ -1812,7 +1827,7 @@ router.get('/setup', async (req: Req, res: Res) => {
  *                   example: ["Invoice", "ACME Corp", "2023"]
  *                 connection:
  *                   type: string
- *                   description: The Paperless this came from. Send it along when saving.
+ *                   description: The Paperless connection this came from. Every change of the document has to send it back, here or as the X-Tagvico-Connection header.
  *       400:
  *         description: The id is not a document id
  *       401:
@@ -2981,7 +2996,7 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *                 example: 123
  *               connection:
  *                 type: string
- *                 description: The connection that /manual/preview answered with. The text goes to a model only while Tagvico is still connected to that Paperless.
+ *                 description: Required, here or as the X-Tagvico-Connection header. The `connection` that /manual/preview answered with. Without it, or when Tagvico uses another Paperless now, the answer is 409.
  *     responses:
  *       200:
  *         description: Document analysis results
@@ -3032,13 +3047,12 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/manual/analyze', express.json(), async (req: Req, res: Res) => {
-  const { content, id, connection } = req.body;
+  const { content, id } = req.body;
   if (!content || typeof content !== 'string') {
     return res.status(400).json({ error: 'Valid content string is required' });
   }
   if (id && !normalizeDocumentId(id)) return res.status(400).json({ error: 'Invalid document id' });
   try {
-    assertSameConnection(connection);
     const analysis = await forModel(async () => {
       const names = async (list: Promise<NamedItem[]>) => (await list).map(({ name }) => name);
       const [tags, correspondents, documentTypes] = await Promise.all([
@@ -3110,7 +3124,7 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *                 example: ["Invoice", 42, "Finance"]
  *               connection:
  *                 type: string
- *                 description: The `connection` of the preview these values come from. Answers 409 when Tagvico uses another Paperless now.
+ *                 description: Required, here or as the X-Tagvico-Connection header. The `connection` of the preview these values come from. Without it, or when Tagvico uses another Paperless now, the answer is 409.
  *               correspondent:
  *                 type: string
  *                 description: Correspondent name to assign to the document
@@ -3157,7 +3171,6 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
 router.post('/manual/updateDocument', express.json(), async (req: Req, res: Res) => {
   const { saveManualUpdate, ManualUpdateError } = require('../services/manualDocumentUpdate');
   try {
-    assertSameConnection(req.body.connection);
     res.json(await saveManualUpdate(req.body));
   } catch (error) {
     if (error instanceof ManualUpdateError) {
@@ -4185,7 +4198,6 @@ router.get('/api/tags/unmanaged', async (req: Req, res: Res) => {
 });
 
 router.post('/api/tags/unmanaged/cleanup', express.json(), async (req: Req, res: Res) => {
-  try { assertSameConnection(req.body.connection); } catch (error) { return sendPaperlessError(res, error); }
   const managed = new Set(tagGroupService.getConfig().vocabulary.map(tagGroupService.normalizeTag));
   const results = [];
   for (const id of Array.isArray(req.body.ids) ? req.body.ids : []) {

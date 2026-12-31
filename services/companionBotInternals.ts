@@ -386,6 +386,16 @@ export function buildPlanPrompt(history: ChatTurn[], question: string): string {
  */
 export const conversationKey = (person: string): string => `${connectionId()}:${person}`;
 
+/** A document in a button. The message stays in the chat for good, so it says which Paperless it is about. */
+export const documentButton = (documentId: number): string => `${documentId}:${connectionId()}`;
+
+/** The document of a tapped button, or null when the number may mean another document by now. */
+export function buttonDocument(value: string): number | null {
+  const [documentId, connection] = value.split(':');
+  return connection && connection === connectionId() ? Number(documentId) : null;
+}
+export const OUTDATED_BUTTON = 'This button is too old. Tagvico may be connected to another Paperless since. Ask for the document again.';
+
 /** What a bot user reads after a failure: the reason when it is about the Paperless address. */
 export const failureReply = (error: unknown, otherwise: string): string =>
   (error as Error | null)?.name === 'ConnectionChangedError' ? errorMessage(error) : otherwise;

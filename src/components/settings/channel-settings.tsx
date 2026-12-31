@@ -6,6 +6,7 @@ import { InlineStatus } from './inline-status';
 import { SettingSwitch } from './setting-switch';
 import { SettingsRow, SettingsSection } from './settings-section';
 import type { ChannelId, ChannelSettingsView, ChannelState } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 const copy: Record<ChannelId, {
   title: string;
@@ -69,7 +70,7 @@ function ChannelCard({ initial, onMessage }: { initial: ChannelSettingsView; onM
     if (attempt >= 12) return;
     pollTimer.current = window.setTimeout(async () => {
       try {
-        const response = await fetch('/api/settings/channels', { cache: 'no-store' });
+        const response = await apiFetch('/api/settings/channels', { cache: 'no-store' });
         const body = await response.json();
         const status = body?.[channel];
         if (status) {
@@ -84,7 +85,7 @@ function ChannelCard({ initial, onMessage }: { initial: ChannelSettingsView; onM
 
   const save = async (update: Record<string, unknown>, success: string): Promise<ChannelSettingsView | null> => {
     try {
-      const response = await fetch(`/api/settings/channels/${channel}`, {
+      const response = await apiFetch(`/api/settings/channels/${channel}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(update)
@@ -110,7 +111,7 @@ function ChannelCard({ initial, onMessage }: { initial: ChannelSettingsView; onM
     setTesting(true);
     setTestResult(null);
     try {
-      const response = await fetch(`/api/settings/channels/${channel}/test`, { method: 'POST' });
+      const response = await apiFetch(`/api/settings/channels/${channel}/test`, { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       setTestResult(response.ok
         ? { kind: 'success', message: body.label || 'The token is accepted.' }

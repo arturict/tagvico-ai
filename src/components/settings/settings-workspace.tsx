@@ -37,6 +37,7 @@ import type {
   SettingsSectionId,
   TagGroup
 } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 const sections = [
   { id: 'paperless', Icon: FileStack },
@@ -193,7 +194,7 @@ function OwnerSettingsWorkspace({
 
   const applyPatch = (patch: Record<string, unknown>, successMessage = 'Settings saved.') => {
     const operation = mutationQueue.current.then(async () => {
-      const response = await fetch('/api/settings/v3', {
+      const response = await apiFetch('/api/settings/v3', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revision: settingsRef.current.revision, patch })
@@ -201,7 +202,7 @@ function OwnerSettingsWorkspace({
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         if (response.status === 409) {
-          const fresh = await fetch('/api/settings/v3', { cache: 'no-store' }).then((result) => result.json());
+          const fresh = await apiFetch('/api/settings/v3', { cache: 'no-store' }).then((result) => result.json());
           settingsRef.current = fresh;
           setSettings(fresh);
         }
@@ -255,7 +256,7 @@ function OwnerSettingsWorkspace({
     setModelsLoading(true);
     setModelsError('');
     try {
-      const response = await fetch(`/api/providers/${encodeURIComponent(instanceId)}/models`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/providers/${encodeURIComponent(instanceId)}/models`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not load models.');
       const models = (body.models || []) as ModelDescriptor[];
@@ -319,7 +320,7 @@ function OwnerSettingsWorkspace({
   const probeProvider = async (instanceId = configuredProviderId) => {
     setProbeStatus('Checking connection…');
     try {
-      const response = await fetch(`/api/providers/${encodeURIComponent(instanceId)}/probe`, { method: 'POST' });
+      const response = await apiFetch(`/api/providers/${encodeURIComponent(instanceId)}/probe`, { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Provider probe failed.');
       setProbeStatus(`Connected in ${body.latencyMs} ms · ${body.models} live models`);
@@ -343,7 +344,7 @@ function OwnerSettingsWorkspace({
         return;
       }
       try {
-        const response = await fetch(`/api/codex/login/${encodeURIComponent(loginId)}`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/codex/login/${encodeURIComponent(loginId)}`, { cache: 'no-store' });
         const body = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(body.error || 'Could not check ChatGPT sign-in.');
         setCodexLoginOutput(body.output || body.error || 'Waiting for sign-in…');
@@ -365,7 +366,7 @@ function OwnerSettingsWorkspace({
 
   const startCodexLogin = async () => {
     try {
-      const response = await fetch('/api/codex/login', { method: 'POST' });
+      const response = await apiFetch('/api/codex/login', { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not start ChatGPT sign-in.');
       setCodexLogin(body.loginId);
@@ -389,7 +390,7 @@ function OwnerSettingsWorkspace({
     }
     setAuth((current) => ({ ...current, loading: true }));
     try {
-      const response = await fetch(`/api/${providerId}/status`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/${providerId}/status`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       setAuth(providerAuthFromStatus(providerId, body));
     } catch {
@@ -399,7 +400,7 @@ function OwnerSettingsWorkspace({
 
   const startCopilotLogin = async () => {
     try {
-      const response = await fetch('/api/copilot/login', { method: 'POST' });
+      const response = await apiFetch('/api/copilot/login', { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not start GitHub Copilot sign-in.');
       setCopilotLogin(body.loginId);
@@ -407,7 +408,7 @@ function OwnerSettingsWorkspace({
       if (codexPollTimer.current !== null) window.clearInterval(codexPollTimer.current);
       codexPollTimer.current = window.setInterval(async () => {
         try {
-          const statusResponse = await fetch(`/api/copilot/login/${encodeURIComponent(body.loginId)}`, { cache: 'no-store' });
+          const statusResponse = await apiFetch(`/api/copilot/login/${encodeURIComponent(body.loginId)}`, { cache: 'no-store' });
           const status = await statusResponse.json().catch(() => ({}));
           if (!status.completed) return;
           if (codexPollTimer.current !== null) window.clearInterval(codexPollTimer.current);
@@ -429,7 +430,7 @@ function OwnerSettingsWorkspace({
 
   const logoutProvider = async (providerId: 'chatgpt' | 'codex' | 'copilot') => {
     try {
-      const response = await fetch(`/api/${providerId}/logout`, { method: 'POST' });
+      const response = await apiFetch(`/api/${providerId}/logout`, { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not sign out.');
       await loadProviderAuth(providerId);

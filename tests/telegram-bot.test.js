@@ -183,12 +183,17 @@ test('download callbacks use the requesting user Paperless client and return the
   let sent;
   service.sendDocument = async (...args) => { sent = args; };
 
-  await service.handleCallback({
-    id: 'callback-1',
-    from: { id: 123 },
-    data: 'doc:42',
-    message: { message_id: 4, chat: { id: 123, type: 'private' } }
-  });
+  const { documentButton } = require('../dist/services/companionBotInternals');
+  const tap = (data) => service.handleCallback({ id: 'callback-1', from: { id: 123 }, data, message: { message_id: 4, chat: { id: 123, type: 'private' } } });
+  // Telegram keeps old messages for good: 42 may be another document by now.
+  for (const old of ['doc:42', `doc:42:${'0'.repeat(32)}`]) {
+    await tap(old);
+    assert.match(calls.at(-1).body.text, /too old/, old);
+  }
+  assert.equal(selectedUser, undefined);
+  calls.length = 0;
+  assert.ok(`doc:${documentButton(999_999_999)}`.length <= 64, 'the most Telegram accepts');
+  await tap(`doc:${documentButton(42)}`);
 
   assert.equal(selectedUser.paperlessToken, 'alice-token');
   assert.deepEqual(calls.map(({ method }) => method), ['answerCallbackQuery', 'sendChatAction']);

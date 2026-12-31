@@ -216,15 +216,28 @@ test('chunkTelegramText splits below 4000 characters', () => {
 // Requester-bound button IDs
 // ============================================================
 
-test('discord_doc button customId encodes userId for binding', () => {
-  // The customId must match discord_doc:<docId>:<userId>
+test('a document button of another Paperless connection, or without one, downloads nothing', async () => {
+  const { documentButton } = require('../dist/services/companionBotInternals');
+  const { connectionState } = require('../dist/services/paperlessConnection');
   const userId = '123456789012345678';
-  const docId = 42;
-  const customId = `discord_doc:${docId}:${userId}`;
-  const match = customId.match(/^discord_doc:(\d+):(\d{17,20})$/);
-  assert.ok(match, 'customId should match expected format');
-  assert.equal(Number(match[1]), docId);
-  assert.equal(match[2], userId);
+  const service = new discordBot.DiscordBotService();
+  service.users = new Map([[userId, { discordId: userId, paperlessToken: 'tok', paperlessUrl: 'http://paperless/api' }]]);
+  const downloads = [];
+  service.paperlessFor = () => ({ downloadDocument: async (id) => { downloads.push(id); return { buffer: Buffer.from('pdf'), filename: 'a.pdf' }; } });
+  const tap = async (customId) => {
+    let reply;
+    await service.handleButton({
+      user: { id: userId }, channel: { type: 1 }, channelId: userId, customId,
+      reply: async (value) => { reply = value; }, deferReply: async () => {}, editReply: async (value) => { reply = value; }
+    });
+    return reply.content;
+  };
+  assert.equal(documentButton(42), `42:${connectionState().connection}`);
+  assert.match(await tap(`discord_doc:42:${userId}`), /too old/, 'a button of version 3.5.1');
+  assert.match(await tap(`discord_doc:${userId}:42:${'0'.repeat(32)}`), /too old/);
+  assert.deepEqual(downloads, []);
+  assert.match(await tap(`discord_doc:${userId}:${documentButton(42)}`), /document 42/);
+  assert.deepEqual(downloads, [42]);
 });
 
 test('discord_approval button customId encodes action and userId', () => {
@@ -238,15 +251,6 @@ test('discord_approval button customId encodes action and userId', () => {
   assert.equal(match[3], userId);
 });
 
-test('foreign userId in button customId does not match requesting user', () => {
-  const requestingUser = '111111111111111111';
-  const buttonOwner = '222222222222222222';
-  const customId = `discord_doc:42:${buttonOwner}`;
-  const match = customId.match(/^discord_doc:(\d+):(\d{17,20})$/);
-  assert.ok(match);
-  assert.notEqual(match[2], requestingUser, 'button owner should differ from requesting user');
-});
-
 test('document button handler rejects a foreign user before Paperless access', async () => {
   const service = new discordBot.DiscordBotService();
   service.users = new Map([['111111111111111111', {
@@ -258,7 +262,7 @@ test('document button handler rejects a foreign user before Paperless access', a
     user: { id: '111111111111111111' },
     channel: { type: 1 },
     channelId: '111111111111111111',
-    customId: 'discord_doc:42:222222222222222222',
+    customId: 'discord_doc:222222222222222222:42:abc',
     reply: async (value) => { reply = value; },
   });
   assert.match(reply.content, /another user/i);
@@ -752,7 +756,7 @@ test('a Discord message never carries more than 25 document buttons', async () =
     await service.sendTextWithDocumentButtons({ send: async (payload) => sent.push(payload) }, '100000000000000003', 'Found', documents, false);
     const rows = sent.at(-1).components.map((row) => row.toJSON().components);
     assert.deepEqual(rows.map((row) => row.length), [5, 5, 5, 5, 5]);
-    assert.equal(rows[0][0].custom_id, 'discord_doc:1:100000000000000003');
+    assert.match(rows[0][0].custom_id, /^discord_doc:100000000000000003:1:[0-9a-f]{32}$/);
   } finally {
     configModule.discord.maxDocuments = previous;
   }

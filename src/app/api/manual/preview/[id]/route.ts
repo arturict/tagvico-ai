@@ -1,9 +1,9 @@
-import { apiError, ApiError, requireApiUser } from '@/lib/server/auth';
+import { apiError, ApiError, requireApiUser, readsRecords } from '@/lib/server/auth';
 import { manualBackendRequest } from '@/lib/server/manual-backend';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
+export const GET = readsRecords(async (request: Request, context: { params: Promise<{ id: string }> }) => {
   try {
     await requireApiUser();
     const { id: rawId } = await context.params;
@@ -15,4 +15,4 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   } catch (error) {
     return apiError(error);
   }
-}
+});

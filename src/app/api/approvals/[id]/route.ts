@@ -1,5 +1,5 @@
 import { revalidatePath } from 'next/cache';
-import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, changesRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
 import { executeApproval } from '@root/services/approvalExecutor';
@@ -11,7 +11,7 @@ import { errorText } from '@root/services/safeError';
  * An approved change that could not be applied answers 502 with `{ error, approval }`, where
  * `approval.status` is `failed` and `error` is the real reason; the chat card reads `error` only.
  */
-export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+export const POST = changesRecords(async (request: Request, { params }: { params: Promise<{ id: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -41,4 +41,4 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   } catch (error) {
     return apiError(error);
   }
-}
+});

@@ -4,7 +4,8 @@ import {
   apiError,
   ApiError,
   readJsonBody,
-  requireApiUser
+  requireApiUser,
+  changesRecords
 } from '@/lib/server/auth';
 import { manualBackendRequest } from '@/lib/server/manual-backend';
 import { workspaceFor } from '@/lib/server/workspace';
@@ -22,7 +23,7 @@ type UpdateBody = {
 const text = (value: unknown, maxLength: number) =>
   typeof value === 'string' ? value.trim().slice(0, maxLength) : undefined;
 
-export async function POST(request: Request) {
+export const POST = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -59,4 +60,4 @@ export async function POST(request: Request) {
   } catch (error) {
     return apiError(error);
   }
-}
+});

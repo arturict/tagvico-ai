@@ -1,11 +1,12 @@
 const tagGroups = require('./tagGroupService');
 // models/document.ts creates the tables.
-const db = require('../models/document').getDatabase();
+const documentModel = require('../models/document');
+const db = documentModel.getDatabase();
 
 function enqueue(documentId: number, names: unknown) {
   const insert = db.prepare(`INSERT OR IGNORE INTO tag_exceptions
-    (document_id, suggested_name, normalized_name) VALUES (?, ?, ?)`);
-  const transaction = db.transaction((values: string[]) => values.forEach((name: string) => insert.run(documentId, name, tagGroups.normalizeTag(name))));
+    (id, document_id, suggested_name, normalized_name) VALUES (?, ?, ?, ?)`);
+  const transaction = db.transaction((values: string[]) => values.forEach((name: string) => insert.run(documentModel.newRecordId(), documentId, name, tagGroups.normalizeTag(name))));
   transaction(tagGroups.cleanTags(names));
 }
 

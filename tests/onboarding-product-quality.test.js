@@ -7,9 +7,9 @@ const read = (relativePath) => fs.readFileSync(path.join(__dirname, '..', relati
 
 test('first-run setup verifies both dependencies and resumes without browser-stored secrets', () => {
   const wizard = read('src/components/settings/setup-wizard.tsx');
-  assert.match(wizard, /fetch\('\/api\/paperless\/probe'/);
-  assert.match(wizard, /fetch\('\/api\/setup\/v3\/provider-probe'/);
-  assert.match(wizard, /fetch\('\/api\/setup\/v3\/codex\/login'/);
+  assert.match(wizard, /apiFetch\('\/api\/paperless\/probe'/);
+  assert.match(wizard, /apiFetch\('\/api\/setup\/v3\/provider-probe'/);
+  assert.match(wizard, /apiFetch\('\/api\/setup\/v3\/codex\/login'/);
   assert.match(wizard, /ChatGPT account/);
   assert.match(wizard, /const updateProviderValue/);
   assert.match(wizard, /Connection details changed\. Check the runtime again/);

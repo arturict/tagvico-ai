@@ -43,7 +43,7 @@ const swaggerDefinition = {
         type: 'apiKey',
         in: 'header',
         name: 'x-api-key',
-        description: 'API key for programmatic access. This key can be generated or regenerated using the /api/key-regenerate endpoint. Include the key in the x-api-key header for authentication.'
+        description: 'API key for programmatic access. This key can be generated or regenerated using the /api/key-regenerate endpoint. Include the key in the x-api-key header for authentication. A change that names a record or carries document text also needs the X-Tagvico-Connection header with the value from the answer that contained the record; without it the answer is 409.'
       },
     },
   },

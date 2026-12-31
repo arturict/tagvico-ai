@@ -1,11 +1,11 @@
-import { apiError, ApiError, requireApiUser } from '@/lib/server/auth';
+import { apiError, ApiError, requireApiUser, readsRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 import { listSessionApprovals } from '@/lib/server/agent/session-approvals';
 
 export const dynamic = 'force-dynamic';
 
 /** Proposals of one of the member's own conversations, including decided ones. */
-export async function GET(request: Request) {
+export const GET = readsRecords(async (request: Request) => {
   try {
     const user = await requireApiUser();
     const workspace = workspaceFor(user);
@@ -19,4 +19,4 @@ export async function GET(request: Request) {
   } catch (error) {
     return apiError(error);
   }
-}
+});

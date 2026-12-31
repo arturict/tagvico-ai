@@ -2,8 +2,9 @@
 //
 // Document ids only mean something inside one Paperless. So one data folder
 // belongs to exactly one Paperless: its address is stored in the same SQLite
-// database as the records about its documents, with a number that grows every
-// time a person confirms another address.
+// database as the records about its documents, with a random connection id. A
+// new id is made every time a person confirms an address, so none is ever used
+// for two of them.
 //
 // - While the configured address is another one than the stored one, nothing is
 //   read from or written to Paperless, no text goes to an AI provider and no
@@ -13,9 +14,12 @@
 //   to the Paperless it started with. The HTTP client asks assertMaySend()
 //   before every request and the database asks assertMayStore() before every
 //   record, so no caller has to remember the check.
+// - A page may be older than that. So everything it can act on comes with the
+//   connection id, and a request that acts on it has to send the id back (see
+//   assertSameConnection()).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
 import { errorText, PublicError } from './safeError';
 import { getWriteMode } from './writeMode';
@@ -37,8 +41,8 @@ export class WriteModeChangedError extends PublicError {
   }
 }
 
-/** One Paperless address, as confirmed the n-th time. */
-interface Identity { archive: string; generation: number }
+/** One Paperless address, as confirmed this one time. */
+interface Identity { archive: string; connection: string }
 
 interface Binding extends Identity {
   /** True when no person asked for this change, so it needs the automatic write mode. */
@@ -78,44 +82,60 @@ export function currentArchive(): string {
   return archiveOf(runtimeEnvironmentValue('PAPERLESS_API_URL', config.paperless.apiUrl));
 }
 
+/** `stored` is null when nobody can tell any more which Paperless the records belong to. */
 export type ConnectionState =
-  | { status: 'none'; configured: '' }
-  | { status: 'ok' | 'changed'; configured: string; stored: string; generation: number }
-  | { status: 'unreadable'; configured: string };
+  | { status: 'none'; configured: ''; connection: string }
+  | { status: 'ok' | 'changed'; configured: string; stored: string | null; connection: string }
+  | { status: 'unreadable'; configured: string; connection: '' };
 
-const openQuestion = (stored: string, configured: string) => new ConnectionChangedError(
-  `Tagvico is set to ${configured} now, but its records belong to ${stored}. Open Tagvico and choose whether this is the same Paperless. Until then nothing is processed or written.`
+const openQuestion = (stored: string | null, configured: string) => new ConnectionChangedError(
+  stored
+    ? `Tagvico is set to ${configured} now, but its records belong to ${stored}. Open Tagvico and choose whether this is the same Paperless. Until then nothing is processed or written.`
+    : `Tagvico cannot tell any more whether its records belong to ${configured}. Open Tagvico and choose whether this is the same Paperless as before. Until then nothing is processed or written.`
 );
 const unreadable = () => new ConnectionChangedError(
   'Tagvico cannot read which Paperless its records belong to, so nothing is processed or written. Restore documents.db from a backup and restart Tagvico.', 503
 );
 
-function validIdentity(address: unknown, generation: unknown): boolean {
-  return typeof address === 'string' && address !== '' && Number.isSafeInteger(generation) && Number(generation) > 0;
-}
+/** A connection id nobody had before. */
+export const newConnection = (): string => randomBytes(16).toString('hex');
+
+const isConnection = (value: unknown): value is string => typeof value === 'string' && value !== '';
 
 /**
- * Which Paperless the records belong to, compared with the configured one. On
- * the first start with this version the configured address is taken over.
+ * Which Paperless the records belong to, compared with the configured one. The
+ * address in paperless_identity is
+ *
+ * - the address the database was created or updated with, or a person confirmed;
+ * - empty when no Paperless was configured at that time. The first configured
+ *   address is taken over, because there are no records yet;
+ * - NULL when that is not known: the row got lost, or there are records after
+ *   all. Then a person has to say it.
  */
 export function connectionState(): ConnectionState {
   const configured = currentArchive();
-  if (!configured) return { status: 'none', configured: '' };
   try {
     // Loaded late, because the database asks this module before it stores something.
-    const documents = require('../models/document');
-    const db = (documents.default || documents).getDatabase();
-    const read = () => db.prepare('SELECT address, generation FROM paperless_identity WHERE id = 1').get();
+    const loaded = require('../models/document');
+    const documents = loaded.default || loaded;
+    const db = documents.getDatabase();
+    const read = () => db.prepare('SELECT address, connection FROM paperless_identity WHERE id = 1').get();
     let row = read();
     if (!row) {
-      db.prepare('INSERT OR IGNORE INTO paperless_identity (id, address) VALUES (1, ?)').run(configured);
+      db.prepare('INSERT OR IGNORE INTO paperless_identity (id, address, connection) VALUES (1, NULL, ?)').run(newConnection());
       row = read();
     }
-    if (!validIdentity(row?.address, row?.generation)) return { status: 'unreadable', configured };
-    return { status: row.address === configured ? 'ok' : 'changed', configured, stored: row.address, generation: row.generation };
+    if (row.address === '' && configured) {
+      db.prepare("UPDATE paperless_identity SET address = ? WHERE id = 1 AND address = ''").run(documents.hasPaperlessRecords() ? null : configured);
+      row = read();
+    }
+    const { address: stored, connection } = row;
+    if (!isConnection(connection) || (stored !== null && typeof stored !== 'string')) return { status: 'unreadable', configured, connection: '' };
+    if (!configured) return { status: 'none', configured: '', connection };
+    return { status: stored === configured ? 'ok' : 'changed', configured, stored, connection };
   } catch (error) {
     console.error('[ERROR] Reading which Paperless the records belong to:', errorText(error));
-    return { status: 'unreadable', configured };
+    return { status: 'unreadable', configured, connection: '' };
   }
 }
 
@@ -125,40 +145,46 @@ export function assertStillConnected(): void {
   if (state.status === 'unreadable') throw unreadable();
   if (state.status === 'changed') throw openQuestion(state.stored, state.configured);
   const binding = bindings.getStore();
-  if (!binding) return;
-  if (binding.archive !== state.configured || (state.status === 'ok' && binding.generation !== state.generation)) throw new ConnectionChangedError();
+  if (binding && (binding.archive !== state.configured || binding.connection !== state.connection)) throw new ConnectionChangedError();
 }
 
 /**
  * The same question for the database, which asks it before every change of a
  * record about a document and passes what paperless_identity says right now.
  */
-export function assertMayStore(address: unknown, generation: unknown): void {
-  if (address === null && generation === null) return;
-  if (!validIdentity(address, generation)) throw unreadable();
+export function assertMayStore(address: unknown, connection: unknown): void {
   const configured = currentArchive();
-  if (configured && configured !== address) throw openQuestion(String(address), configured);
+  if (!configured) return;
+  if (connection !== null && !isConnection(connection)) throw unreadable();
+  // An empty address is taken over by connectionState(), which runs before any work with Paperless.
+  if (connection === null || address !== configured) throw openQuestion(address ? String(address) : null, configured);
   const binding = bindings.getStore();
-  if (binding && configured && (binding.archive !== address || binding.generation !== generation)) throw new ConnectionChangedError();
+  if (binding && (binding.archive !== configured || binding.connection !== connection)) throw new ConnectionChangedError();
 }
 
-/** A short id of the connected Paperless, for a page that shows a document now and saves it later. */
+/** The connection id the running work belongs to. Everything a person can act on later is handed out with it. */
 export function connectionId(): string {
-  const { archive, generation } = boundIdentity();
-  return createHash('sha256').update(`${archive} ${generation}`).digest('hex').slice(0, 16);
+  return boundIdentity().connection;
 }
 
-/** For a request that says which Paperless its document came from. Older callers do not say it. */
-export function assertSameConnection(id: unknown): void {
-  if (id !== undefined && id !== null && id !== connectionId()) throw new ConnectionChangedError('Tagvico was connected to another Paperless since this was loaded. Load it again. Nothing was sent or saved.');
+/**
+ * For every request that acts on something a page or a program got earlier. It
+ * has to send the connection id that came with it: document 12 and suggestion 5
+ * are others in another Paperless. Nothing said never means "the current one".
+ */
+export function assertSameConnection(...said: unknown[]): void {
+  if (connectionState().status === 'unreadable') throw unreadable();
+  const ids = said.filter((id) => id !== undefined && id !== null && id !== '');
+  if (!ids.length) throw new ConnectionChangedError('This request does not say which Paperless it was made for. Reload the page and try again. Programs send the "connection" they got with the record. Nothing was sent or saved.');
+  if (ids.some((id) => id !== connectionId())) throw new ConnectionChangedError('Tagvico was connected to another Paperless since this was loaded. Reload the page and try again. Nothing was sent or saved.');
 }
 
 /** The Paperless the running work belongs to, to go on with it later. */
 export function boundIdentity(): Identity {
   const binding = bindings.getStore();
-  if (binding) return { archive: binding.archive, generation: binding.generation };
-  const state = connectionState();
-  return { archive: state.configured, generation: 'generation' in state ? state.generation : 0 };
+  if (binding) return { archive: binding.archive, connection: binding.connection };
+  const { configured, connection } = connectionState();
+  return { archive: configured, connection };
 }
 
 /** Everything `work` sends to Paperless goes to this Paperless or fails. */

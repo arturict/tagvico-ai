@@ -1,4 +1,4 @@
-import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, changesRecords, readsRecords } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
 import tagUnificationService from '@root/services/tagUnificationService';
 
@@ -11,7 +11,7 @@ function requireOwner(role: string) {
   }
 }
 
-export async function GET() {
+export const GET = readsRecords(async () => {
   try {
     const user = await requireApiUser();
     requireOwner(workspaceFor(user).role);
@@ -25,9 +25,9 @@ export async function GET() {
   } catch (error) {
     return apiError(error);
   }
-}
+});
 
-export async function POST(request: Request) {
+export const POST = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -46,4 +46,4 @@ export async function POST(request: Request) {
   } catch (error) {
     return apiError(error);
   }
-}
+});

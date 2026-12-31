@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink } from 'lucide-react';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type DocumentSummary = { id: number; title?: string; original_filename?: string };
 type NamedOption = { id?: number; name?: string };
@@ -48,7 +49,7 @@ async function json<T>(url: string, init?: RequestInit, timeoutMs = 15_000): Pro
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await apiFetch(url, { ...init, signal: controller.signal });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || 'The request failed.');
     return payload as T;

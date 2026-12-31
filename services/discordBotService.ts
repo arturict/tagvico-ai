@@ -50,7 +50,10 @@ import {
   chunkDiscordText,
   sanitizedFilename,
   answerDocumentQuestion,
+  buttonDocument,
   conversationKey,
+  documentButton,
+  OUTDATED_BUTTON,
   failureReply,
   buildActionApprovalPayload,
   fileUpload,
@@ -1030,15 +1033,25 @@ class DiscordBotService {
     }
 
     // --- Document download buttons ---
-    const docMatch = data.match(/^discord_doc:(\d+):(\d{17,20})$/);
+    const docMatch = data.match(/^discord_doc:(\d{17,20}):(\d+:\w+)$/);
+    // Buttons from before they said which Paperless they are about.
+    if (!docMatch && data.startsWith('discord_doc:')) {
+      await interaction.reply({ content: OUTDATED_BUTTON, flags: MessageFlags.Ephemeral });
+      return;
+    }
     if (docMatch) {
       // Reject foreign user or replayed interaction
-      const originator = docMatch[2];
+      const originator = docMatch[1];
       if (originator !== userId) {
         await interaction.reply({
           content: 'This download button belongs to another user.',
           flags: MessageFlags.Ephemeral,
         });
+        return;
+      }
+      const documentId = buttonDocument(docMatch[2]);
+      if (documentId === null) {
+        await interaction.reply({ content: OUTDATED_BUTTON, flags: MessageFlags.Ephemeral });
         return;
       }
       if (!this.downloadLimiter.tryConsume(userId)) {
@@ -1048,7 +1061,6 @@ class DiscordBotService {
         });
         return;
       }
-      const documentId = Number(docMatch[1]);
       // Home channel downloads must be ephemeral
       await interaction.deferReply({ flags: inHome ? MessageFlags.Ephemeral : undefined });
       try {
@@ -1153,7 +1165,7 @@ class DiscordBotService {
             const label = `📄 ${safeText(doc.title) || `Document ${doc.id}`}`.slice(0, 80);
             row.addComponents(
               new ButtonBuilder()
-                .setCustomId(`discord_doc:${doc.id}:${requestingUserId}`)
+                .setCustomId(`discord_doc:${requestingUserId}:${documentButton(doc.id)}`)
                 .setLabel(label)
                 .setStyle(ButtonStyle.Secondary)
             );

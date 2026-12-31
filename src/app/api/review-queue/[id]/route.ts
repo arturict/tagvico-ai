@@ -4,14 +4,17 @@ import {
   apiError,
   ApiError,
   readJsonBody,
-  requireApiUser
+  requireApiUser,
+  changesRecords
 } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
+import { CONNECTION_HEADER } from '../../../../../contracts/connection';
 import { backendBearerHeaders } from '../../../../../services/backendProxyAuth';
+import { connectionId } from '../../../../../services/paperlessConnection';
 
 type DecisionBody = { action?: 'apply' | 'reject'; note?: string };
 
-export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
+export const POST = changesRecords(async (request: Request, context: { params: Promise<{ id: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -34,7 +37,9 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...backendBearerHeaders(request)
+        ...backendBearerHeaders(request),
+        // changesRecords() compared it with what the page sent.
+        [CONNECTION_HEADER]: connectionId()
       },
       body: JSON.stringify(body.action === 'reject' ? { note: String(body.note || '').trim() || null } : {}),
       cache: 'no-store',
@@ -50,4 +55,4 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   } catch (error) {
     return apiError(error instanceof ApiError ? error : new ApiError(500, 'The review decision failed.'));
   }
-}
+});

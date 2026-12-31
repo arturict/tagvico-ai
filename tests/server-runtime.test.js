@@ -85,10 +85,10 @@ function startServer(t, { port, paperlessPort, automatic, settings = {} }) {
   return { child, dataDir, exited, output: () => output };
 }
 
-const call = (port, method, route, { key = oldKey, body } = {}) => fetch(`http://127.0.0.1:${port}${route}`, {
+const call = (port, method, route, { key = oldKey, body, connection } = {}) => fetch(`http://127.0.0.1:${port}${route}`, {
   method,
   redirect: 'manual',
-  headers: { 'x-api-key': key, ...(body ? { 'content-type': 'application/json' } : {}) },
+  headers: { 'x-api-key': key, ...(connection ? { 'x-tagvico-connection': connection } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
   ...(body ? { body: JSON.stringify(body) } : {})
 });
 
@@ -103,7 +103,8 @@ test('the configured server answers bodiless requests, nested queries and API ke
   await until(() => call(port, 'GET', '/health').then((response) => response.ok, () => false), server.output);
 
   // Express 5 leaves req.body undefined here; destructuring it would be a 500.
-  assert.equal((await call(port, 'POST', '/api/reset-documents')).status, 400);
+  const connection = (await call(port, 'GET', '/api/history?draw=1')).headers.get('x-tagvico-connection');
+  assert.equal((await call(port, 'POST', '/api/reset-documents', { connection })).status, 400);
   assert.equal((await call(port, 'POST', '/api/webhook/document')).status, 400);
 
   const sql = require('better-sqlite3');

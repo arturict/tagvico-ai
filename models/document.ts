@@ -1,6 +1,6 @@
 // models/document.js
 const Database = require('better-sqlite3');
-import crypto from 'node:crypto';
+import crypto, { randomInt } from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { resolveDataDirectory } from '../services/dataDirectory';
@@ -444,16 +444,29 @@ function initializeSchema() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY(document_id, normalized_name)
     );
-    -- The one Paperless all records about documents belong to (see
-    -- services/paperlessConnection.ts). An older version ignores this table.
-    CREATE TABLE IF NOT EXISTS paperless_identity (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      address TEXT NOT NULL,
-      generation INTEGER NOT NULL DEFAULT 1,
-      confirmed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
   `);
   runMigrations();
+  createPaperlessIdentity();
+}
+
+/**
+ * The one Paperless all records about documents belong to (see
+ * services/paperlessConnection.ts). Only a database without this table is new
+ * to that rule and takes the configured address over. A table without its row
+ * lost it, and that is no first start. An older version ignores this table.
+ */
+function createPaperlessIdentity() {
+  const { currentArchive, newConnection } = require('../services/paperlessConnection');
+  db.transaction(() => {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paperless_identity'").get()) return;
+    db.exec(`CREATE TABLE paperless_identity (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      address TEXT,
+      connection TEXT NOT NULL,
+      confirmed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.prepare('INSERT INTO paperless_identity (id, address, connection) VALUES (1, ?, ?)').run(currentArchive(), newConnection());
+  }).immediate();
 }
 
 /**
@@ -469,6 +482,18 @@ const PAPERLESS_TABLES = [
 // Opening the chat page makes a session, which says nothing about a document yet.
 const UNGUARDED_TABLES = ['companion_sessions'];
 
+/** Whether anything here is about a document of one certain Paperless. */
+function hasPaperlessRecords(): boolean {
+  return PAPERLESS_TABLES.filter((name) => !UNGUARDED_TABLES.includes(name))
+    .some((table) => db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get());
+}
+
+/**
+ * The id of a record a person acts on later. SQLite would give the number of a
+ * deleted record to a new one, and then an old page approves something else.
+ */
+const newRecordId = (): number => randomInt(1, 2 ** 47);
+
 let guardPaused = false;
 
 /** For local housekeeping that is right for every Paperless. `work` must not be async. */
@@ -483,15 +508,15 @@ function withoutPaperlessGuard<T>(work: () => T): T {
  * this connection and never in the file.
  */
 function guardPaperlessTables() {
-  db.function('tagvico_may_store', { varargs: false }, (address: unknown, generation: unknown) => {
-    if (!guardPaused) require('../services/paperlessConnection').assertMayStore(address, generation);
+  db.function('tagvico_may_store', { varargs: false }, (address: unknown, connection: unknown) => {
+    if (!guardPaused) require('../services/paperlessConnection').assertMayStore(address, connection);
     return null;
   });
   for (const table of PAPERLESS_TABLES.filter((name) => !UNGUARDED_TABLES.includes(name))) {
     for (const change of ['INSERT', 'UPDATE', 'DELETE']) {
       db.exec(`CREATE TEMP TRIGGER guard_${table}_${change.toLowerCase()} BEFORE ${change} ON main.${table} BEGIN
         SELECT tagvico_may_store(
-          (SELECT address FROM paperless_identity WHERE id = 1), (SELECT generation FROM paperless_identity WHERE id = 1));
+          (SELECT address FROM paperless_identity WHERE id = 1), (SELECT connection FROM paperless_identity WHERE id = 1));
       END`);
     }
   }
@@ -603,6 +628,8 @@ const getActiveProcessing = db.prepare(`
 
 const documentModel = {
   PAPERLESS_TABLES,
+  hasPaperlessRecords,
+  newRecordId,
   withoutPaperlessGuard,
 
   getDatabase() {
@@ -710,9 +737,9 @@ const documentModel = {
       `).run(documentId);
 
       const result = db.prepare(`
-        INSERT INTO review_suggestions (document_id, source, status, title)
-        VALUES (?, ?, 'staging', ?)
-      `).run(documentId, source || 'automatic', title || null);
+        INSERT INTO review_suggestions (id, document_id, source, status, title)
+        VALUES (?, ?, ?, 'staging', ?)
+      `).run(newRecordId(), documentId, source || 'automatic', title || null);
       return db.prepare('SELECT * FROM review_suggestions WHERE id = ?').get(result.lastInsertRowid);
     } catch (error) {
       // An active staging/pending/applying row is expected when the scheduler

@@ -1,5 +1,6 @@
 'use client';
 import { useState } from 'react';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 export function LoginForm({ firstRun = false }: { firstRun?: boolean }) {
   const [error, setError] = useState('');
@@ -10,7 +11,7 @@ export function LoginForm({ firstRun = false }: { firstRun?: boolean }) {
   </div> : null}<form className="auth-form" onSubmit={async (event) => {
     event.preventDefault(); setBusy(true); setError('');
     const data = new FormData(event.currentTarget);
-    try { const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.fromEntries(data)) }); const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(body.error || 'Login failed'); window.location.assign(firstRun ? '/companion?welcome=1' : '/companion'); }
+    try { const response = await apiFetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.fromEntries(data)) }); const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(body.error || 'Login failed'); window.location.assign(firstRun ? '/companion?welcome=1' : '/companion'); }
     catch (cause) { setError(cause instanceof TypeError ? 'Tagvico could not be reached. Check your connection and try again.' : cause instanceof Error ? cause.message : 'Login failed'); setBusy(false); }
   }}>
     <label className="auth-field"><span className="field-label">Username</span><input className="input input-40" name="username" autoComplete="username" required /></label>

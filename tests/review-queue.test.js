@@ -252,6 +252,10 @@ test('legacy review UI is retired while authenticated service mutations keep dur
       assert.equal(listed.status, 410);
       assert.match((await listed.json()).error, /Legacy review UI retired/);
 
+      const unnamed = await fetch(base + '/review/42/apply', { method: 'POST', headers });
+      assert.equal(unnamed.status, 409, 'a decision has to say for which Paperless it was made');
+      headers['x-tagvico-connection'] = listed.headers.get('x-tagvico-connection');
+
       const applied = await fetch(base + '/review/42/apply', {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
@@ -359,7 +363,10 @@ test('history restore replaces metadata exactly, including empty tags', () => {
       });
       const response = await fetch('http://127.0.0.1:' + server.address().port + '/api/history/901/restore', {
         method: 'POST',
-        headers: { 'x-api-key': 'review-route-key' }
+        headers: {
+          'x-api-key': 'review-route-key',
+          'x-tagvico-connection': require(path.join(root, 'dist/services/paperlessConnection.js')).connectionId()
+        }
       });
       assert.equal(response.status, 200, await response.text());
       assert.equal(patchCall.id, 901);

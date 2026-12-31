@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { startFakePaperless } = require('./fake-paperless');
 const { startFakeAi } = require('./fake-ai');
+const { REPORT } = require('./watch-model-requests');
 
 const root = path.join(__dirname, '../..');
 
@@ -66,7 +67,7 @@ async function startApp({ settings = {}, reply, prepare } = {}) {
   const launch = (args, environment) => {
     const child = spawn(process.execPath, args, {
       cwd: root,
-      env: { PATH: process.env.PATH, HOME: dataDirectory, NODE_ENV: 'production', TAGVICO_DATA_DIR: dataDirectory, TELEMETRY_ENABLED: 'no', COOKIE_SECURE_MODE: 'never', JWT_SECRET: saved.JWT_SECRET, ...environment },
+      env: { PATH: process.env.PATH, HOME: dataDirectory, NODE_ENV: 'production', TAGVICO_DATA_DIR: dataDirectory, TELEMETRY_ENABLED: 'no', COOKIE_SECURE_MODE: 'never', NODE_OPTIONS: `--require ${require.resolve('./watch-model-requests')}`, TAGVICO_TEST_AI_URL: ai.url, JWT_SECRET: saved.JWT_SECRET, ...environment },
       stdio: ['ignore', 'pipe', 'pipe']
     });
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => output.push(String(chunk)));
@@ -107,17 +108,27 @@ async function startApp({ settings = {}, reply, prepare } = {}) {
   database((db) => db.prepare("INSERT OR IGNORE INTO users (id, username, password) VALUES (1, 'owner', 'no-password')").run());
   const cookie = `jwt=${require('jsonwebtoken').sign({ id: 1, username: 'owner' }, saved.JWT_SECRET)}`;
 
+  /** The connection id that is valid now, as a page loaded this moment has it. */
+  const connection = () => database((db) => {
+    try {
+      const id = db.prepare('SELECT connection FROM paperless_identity').pluck().get();
+      return typeof id === 'string' ? id : '';
+    } catch { return ''; }
+  });
+  /** What a request says about its connection: that of a page loaded just now, unless a test gives another one. '' leaves it out. */
+  const connectionHeader = (id) => id ? { 'x-tagvico-connection': id } : {};
+
   /** A request of the signed-in browser. */
-  const call = async (route, body, method = body === undefined ? 'GET' : 'POST') => {
+  const call = async (route, body, method = body === undefined ? 'GET' : 'POST', from = connection()) => {
     const response = await fetch(`${url}${route}`, {
       method,
-      headers: { cookie, origin: url, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      headers: { cookie, origin: url, ...connectionHeader(from), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) })
     });
     const text = await response.text();
     let json = null;
     try { json = JSON.parse(text); } catch { /* a page */ }
-    return { status: response.status, text, json };
+    return { status: response.status, text, json, connection: response.headers.get('x-tagvico-connection') };
   };
 
   return {
@@ -129,15 +140,16 @@ async function startApp({ settings = {}, reply, prepare } = {}) {
     dataDirectory,
     apiKey: saved.API_KEY,
     call,
+    connection,
     saveSettings,
     /** A request of a program with the API key, straight to the backend. */
-    async api(route, body, method = body === undefined ? 'GET' : 'POST') {
+    async api(route, body, method = body === undefined ? 'GET' : 'POST', from = connection()) {
       const response = await fetch(`${backendUrl}${route}`, {
         method,
-        headers: { 'x-api-key': saved.API_KEY, 'content-type': 'application/json' },
+        headers: { 'x-api-key': saved.API_KEY, 'content-type': 'application/json', ...connectionHeader(from) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
       });
-      return { status: response.status, json: await response.json().catch(() => null) };
+      return { status: response.status, json: await response.json().catch(() => null), connection: response.headers.get('x-tagvico-connection') };
     },
     /** Waits until `check` returns something, and returns it. */
     async until(check, description = 'the expected state') {
@@ -160,6 +172,8 @@ async function startApp({ settings = {}, reply, prepare } = {}) {
       await stop();
       await Promise.all([paperless.close(), ai.close()]);
       fs.rmSync(dataDirectory, { recursive: true, force: true });
+      const unchecked = output.join('').indexOf(REPORT);
+      if (unchecked >= 0) throw new Error(output.join('').slice(unchecked, unchecked + 2000));
     }
   };
 }

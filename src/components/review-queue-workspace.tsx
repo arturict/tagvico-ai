@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type Suggestion = {
   id: number;
@@ -17,7 +18,7 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 15_000);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await apiFetch(url, { ...init, signal: controller.signal });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.reason || payload.error || 'The request failed.');
     return payload as T;
