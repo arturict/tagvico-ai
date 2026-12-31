@@ -5,9 +5,13 @@ namespace tagvico
 pub struct Fault {
     pub status: u16
     pub message: str
+    /// SQLite's extended error code, or 0 when the failure is not the database's.
+    pub code: i32
+    /// The form field the message belongs to, or "".
+    pub field: str
 }
 
-pub fn Fault.new(status: u16, message: str) -> Fault { Fault { status, message: message.clone() } }
+pub fn Fault.new(status: u16, message: str) -> Fault { Fault { status, message: message.clone(), code: 0, field: "" } }
 pub fn Fault.bad(message: str) -> Fault { Fault.new(400, message) }
 pub fn Fault.missing(message: str) -> Fault { Fault.new(404, message) }
 
@@ -16,4 +20,6 @@ pub fn Fault.not_ported(what: str) -> Fault {
     Fault.new(501, "$what is not available in the Blood version yet. Switch back to the current version to use it.")
 }
 
-pub fn Fault.of_db(e: tagvico.db.DbError) -> Fault { Fault.new(500, "Database error: ${e.message}") }
+pub fn Fault.of_db(code: i32, message: str) -> Fault { Fault { status: 500, message: "Database error: $message", code, field: "" } }
+pub fn Fault.is_unique(f: Fault) -> bool { f.code == 2067 || f.code == 1555 }
+pub fn Fault.on_field(status: u16, field: str, message: str) -> Fault { Fault { status, message: message.clone(), code: 0, field: field.clone() } }

@@ -45,15 +45,6 @@ const TRANSIENT: i64 = -1
 /// migrations: any other number is refused rather than converted.
 pub const SCHEMA_VERSION: i64 = 7
 
-@derive(Show)
-pub struct DbError {
-    pub code: i32
-    pub message: str
-}
-
-/// `true` when a statement broke a `UNIQUE` or primary key rule.
-pub fn DbError.is_unique(e: DbError) -> bool { e.code == 2067 || e.code == 1555 }
-
 /// One bound parameter.
 pub enum P {
     Null
@@ -61,6 +52,9 @@ pub enum P {
     F(f64)
     T(str)
 }
+
+/// A text parameter; copies, so the caller keeps its value.
+pub fn t(s: str) -> P { P.T(s.clone()) }
 
 pub fn text_or_null(v: Option<str>) -> P {
     if v is .Some(s) { P.T(s.clone()) } else { P.Null }
@@ -93,23 +87,23 @@ priv fn with_nul(s: str) -> std.bytes.Bytes {
     b
 }
 
-priv fn Conn.error(db: Conn) -> DbError needs { Sqlite } {
-    DbError { code: Sqlite.extended_errcode(db.raw), message: c_string(Sqlite.errmsg(db.raw)) }
+priv fn Conn.error(db: Conn) -> tagvico.Fault needs { Sqlite } {
+    tagvico.Fault.of_db(Sqlite.extended_errcode(db.raw), c_string(Sqlite.errmsg(db.raw)))
 }
 
 /// Opens `path`. `create` makes the file when it is missing.
-pub fn open(path: str, create: bool = false) -> Conn needs { Sqlite } fails { DbError } {
+pub fn open(path: str, create: bool = false) -> Conn needs { Sqlite } fails { tagvico.Fault } {
     let raw: u64 = 0
     let name = with_nul(path)
     let flags = OPEN_READWRITE | OPEN_FULLMUTEX | (if create { OPEN_CREATE } else { 0 })
     let rc = Sqlite.open_v2(name.view_of(), mut raw, flags, 0)
     let db = Conn { raw }
     if rc != 0 {
-        let e = if raw == 0 { DbError { code: rc, message: "out of memory" } } else { db.error() }
+        let e = if raw == 0 { tagvico.Fault.of_db(rc, "out of memory") } else { db.error() }
         if raw != 0 { let _ = Sqlite.close_v2(raw) }
         fail e
     }
-    let _ = Sqlite.busy_timeout(raw, 5000)
+    let _ = Sqlite.busy_timeout(raw, 30000)
     // Foreign keys are per connection in SQLite; the current version turns them on too.
     db.script("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;") catch {
         e => {
@@ -123,12 +117,12 @@ pub fn open(path: str, create: bool = false) -> Conn needs { Sqlite } fails { Db
 pub fn Conn.close(db: Conn) needs { Sqlite } { let _ = Sqlite.close_v2(db.raw) }
 
 /// Runs several statements without parameters or rows.
-pub fn Conn.script(db: Conn, sql: str) needs { Sqlite } fails { DbError } {
+pub fn Conn.script(db: Conn, sql: str) needs { Sqlite } fails { tagvico.Fault } {
     let text = with_nul(sql)
     if Sqlite.exec_all(db.raw, text.view_of(), 0, 0, 0) != 0 { fail db.error() }
 }
 
-priv fn Conn.prepare(db: Conn, sql: str, params: Vec<P>) -> u64 needs { Sqlite } fails { DbError } {
+priv fn Conn.prepare(db: Conn, sql: str, params: Vec<P>) -> u64 needs { Sqlite } fails { tagvico.Fault } {
     let stmt: u64 = 0
     let text = with_nul(sql)
     if Sqlite.prepare_v2(db.raw, text.view_of(), -1, mut stmt, 0) != 0 { fail db.error() }
@@ -164,7 +158,7 @@ priv fn read_column(stmt: u64, at: i32) -> std.json.Value needs { Sqlite } {
 }
 
 /// Every row of `sql`, each as a JSON object keyed by column name.
-pub fn Conn.rows(db: Conn, sql: str, params: Vec<P> = []) -> Vec<std.json.Value> needs { Sqlite } fails { DbError } {
+pub fn Conn.rows(db: Conn, sql: str, params: Vec<P> = []) -> Vec<std.json.Value> needs { Sqlite } fails { tagvico.Fault } {
     let stmt = db.prepare(sql, params)?
     let count = Sqlite.column_count(stmt)
     let names: Vec<str> = []
@@ -193,13 +187,13 @@ pub fn Conn.rows(db: Conn, sql: str, params: Vec<P> = []) -> Vec<std.json.Value>
 }
 
 /// The first row, or `.None`.
-pub fn Conn.row(db: Conn, sql: str, params: Vec<P> = []) -> Option<std.json.Value> needs { Sqlite } fails { DbError } {
+pub fn Conn.row(db: Conn, sql: str, params: Vec<P> = []) -> Option<std.json.Value> needs { Sqlite } fails { tagvico.Fault } {
     let all = db.rows(sql, params)?
     all.get_cloned(0)
 }
 
 /// The first column of the first row as a number, or `0`.
-pub fn Conn.count(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite } fails { DbError } {
+pub fn Conn.count(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite } fails { tagvico.Fault } {
     let stmt = db.prepare(sql, params)?
     let rc = Sqlite.step(stmt)
     let n: i64 = if rc == SQLITE_ROW { Sqlite.column_int64(stmt, 0) } else { 0 }
@@ -213,7 +207,7 @@ pub fn Conn.count(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite
 }
 
 /// Runs one writing statement and answers how many rows it changed.
-pub fn Conn.run(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite } fails { DbError } {
+pub fn Conn.run(db: Conn, sql: str, params: Vec<P> = []) -> i64 needs { Sqlite } fails { tagvico.Fault } {
     let stmt = db.prepare(sql, params)?
     let rc = Sqlite.step(stmt)
     if rc != SQLITE_ROW && rc != SQLITE_DONE {

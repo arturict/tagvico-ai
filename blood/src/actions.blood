@@ -1,0 +1,233 @@
+/// Action Cases, their steps and events. Same tables, limits and messages as
+/// `models/actionCenter.ts`, so either version can continue the other's rows.
+namespace tagvico.actions
+
+const CASE_STATUSES: [str; 5] = ["suggested", "open", "waiting", "done", "dismissed"]
+const PRIORITIES: [str; 4] = ["low", "normal", "high", "urgent"]
+
+pub fn one_of(x: str, xs: Vec<str>) -> bool { xs.contains(x) }
+
+fn is_status(x: str) -> bool {
+    for s in CASE_STATUSES { if s == x { return true } }
+    false
+}
+
+fn is_priority(x: str) -> bool {
+    for s in PRIORITIES { if s == x { return true } }
+    false
+}
+
+/// Trimmed text that must be there and fit.
+pub fn required(raw: str, label: str, max: u64 = 240) -> str fails { tagvico.Fault } {
+    let t = raw.trim()
+    if t.is_empty() { fail tagvico.Fault.bad("$label is required") }
+    if tagvico.text.len16(t) > max { fail tagvico.Fault.bad("$label must be at most $max characters") }
+    t.clone()
+}
+
+fn optional_text(raw: str, label: str, max: u64) -> str fails { tagvico.Fault } {
+    let t = raw.trim()
+    if tagvico.text.len16(t) > max { fail tagvico.Fault.bad("$label must be at most $max characters") }
+    t.clone()
+}
+
+fn due_date(v: std.json.Value) -> Option<str> fails { tagvico.Fault } {
+    let raw = tagvico.js.to_text(v)
+    let t = raw.trim()
+    if raw.is_empty() { return .None }
+    let digits = t.len() == 10 && t.byte(4) == '-' && t.byte(7) == '-'
+    if !digits { fail tagvico.Fault.bad("Due date must use YYYY-MM-DD") }
+    if !tagvico.text.is_date(t) { fail tagvico.Fault.bad("Due date is invalid") }
+    .Some(t.clone())
+}
+
+/// The active member `id`, or `.None`.
+pub fn member(db: tagvico.db.Conn, household: str, id: str) -> Option<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.row("SELECT * FROM household_members WHERE id=? AND household_id=? AND active=1", [tagvico.db.t(id), tagvico.db.t(household)])?
+}
+
+fn assignee(db: tagvico.db.Conn, household: str, v: std.json.Value) -> Option<str> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let id = tagvico.js.to_text(v)
+    if id.is_empty() { return .None }
+    if member(db, household, id)?.is_none() { fail tagvico.Fault.bad("Assignee is not an active member of this household") }
+    .Some(id)
+}
+
+// When a case last moved to "done", from the event log, so later edits do not move it.
+const DONE_AT: str = "COALESCE((SELECT MAX(e.created_at) FROM action_events e WHERE e.case_id = ac.id AND e.event_type = 'case.updated' AND json_extract(e.payload_json, '$$.status') = 'done'), ac.updated_at)"
+
+/// A row plus the camelCase names the interface reads.
+fn shaped(row: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for k in tagvico.js.keys(row) { out.push(k, tagvico.js.get(row, k)) }
+    for (name, column) in [
+        ("paperlessDocumentId", "paperless_document_id"), ("householdId", "household_id"),
+        ("assigneeMemberId", "assignee_member_id"), ("dueAt", "due_at"), ("createdAt", "created_at"),
+        ("updatedAt", "updated_at"), ("doneAt", "done_at"), ("lastSyncedAt", "last_synced_at"),
+        ("syncStatus", "sync_status"), ("syncError", "sync_error"),
+    ] { out.push(name, tagvico.js.get(row, column)) }
+    out.finish()
+}
+
+pub fn all(db: tagvico.db.Conn, household: str) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let rows = db.rows("SELECT ac.*, hm.display_name AS assignee_name,
+      CASE WHEN ac.status = 'done' THEN $DONE_AT END AS done_at,
+      (SELECT COUNT(*) FROM action_steps s WHERE s.case_id = ac.id) AS step_count,
+      (SELECT COUNT(*) FROM action_steps s WHERE s.case_id = ac.id AND s.status = 'done') AS completed_step_count
+    FROM action_cases ac LEFT JOIN household_members hm ON hm.id = ac.assignee_member_id
+    WHERE ac.household_id = ?
+    ORDER BY CASE ac.status WHEN 'suggested' THEN 0 WHEN 'open' THEN 1 WHEN 'waiting' THEN 2 ELSE 3 END,
+      CASE ac.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+      COALESCE(ac.due_at, '9999-12-31'), ac.updated_at DESC", [tagvico.db.t(household)])?
+    let out: Vec<std.json.Value> = []
+    for r in rows { out.push(shaped(r)) }
+    out
+}
+
+pub fn find(db: tagvico.db.Conn, household: str, id: str) -> Option<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let row = db.row("SELECT ac.*, hm.display_name AS assignee_name, CASE WHEN ac.status = 'done' THEN $DONE_AT END AS done_at
+      FROM action_cases ac LEFT JOIN household_members hm ON hm.id = ac.assignee_member_id
+      WHERE ac.id = ? AND ac.household_id = ?", [tagvico.db.t(id), tagvico.db.t(household)])? ?? return .None
+    let steps = db.rows("SELECT * FROM action_steps WHERE case_id = ? ORDER BY position, created_at", [tagvico.db.t(id)])?
+    let events: Vec<std.json.Value> = []
+    for e in db.rows("SELECT * FROM action_events WHERE case_id = ? ORDER BY created_at DESC LIMIT 100", [tagvico.db.t(id)])? {
+        events.push(tagvico.js.with(e, "payload", tagvico.js.parse(tagvico.js.s(e, "payload_json")) ?? tagvico.js.obj([])))
+    }
+    .Some(tagvico.js.with(tagvico.js.with(shaped(row), "steps", tagvico.js.list(steps)), "events", tagvico.js.list(events)))
+}
+
+/// `find`, or a refusal when the case is not there.
+pub fn need(db: tagvico.db.Conn, household: str, id: str, status: u16 = 400) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    find(db, household, id)? ?? fail tagvico.Fault.new(status, "Action case not found")
+}
+
+pub fn event(db: tagvico.db.Conn, case_id: str, actor: str, kind: str, payload: std.json.Value) needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let by: tagvico.db.P = if actor.is_empty() { .Null } else { tagvico.db.t(actor) }
+    let _ = db.run("INSERT INTO action_events (id, case_id, actor_member_id, event_type, payload_json) VALUES (?, ?, ?, ?, ?)",
+        [tagvico.db.t(tagvico.crypt.uuid()?), tagvico.db.t(case_id), by, tagvico.db.t(kind), tagvico.db.t(payload.encode())])?
+}
+
+pub fn create(db: tagvico.db.Conn, household: str, actor: str, input: std.json.Value, source: str) -> std.json.Value needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let title = required(tagvico.js.s(input, "title"), "Title")?
+    let doc = tagvico.js.n(input, "paperlessDocumentId")
+    if doc <= 0 { fail tagvico.Fault.bad("A valid Paperless document ID is required") }
+    let status = tagvico.js.s(input, "status")
+    if status.is_empty() { status = "open" }
+    if !is_status(status) { fail tagvico.Fault.bad("Invalid action status") }
+    let priority = tagvico.js.s(input, "priority")
+    if priority.is_empty() { priority = "normal" }
+    if !is_priority(priority) { fail tagvico.Fault.bad("Invalid action priority") }
+    let steps = tagvico.js.arr(input, "steps")
+    if steps.len() > 20 { fail tagvico.Fault.bad("An action may contain at most 20 initial steps") }
+    let summary = optional_text(tagvico.js.s(input, "summary"), "Summary", 2000)?
+    let due = due_date(tagvico.js.get(input, "dueAt"))?
+    let who = assignee(db, household, tagvico.js.get(input, "assigneeMemberId"))?
+    let confidence: tagvico.db.P = .Null
+    if !tagvico.js.is_null(input, "confidence") {
+        let c = tagvico.js.get(input, "confidence").as_f64() ?? -1.0
+        if !(c >= 0.0 && c <= 1.0) { fail tagvico.Fault.bad("Confidence must be between 0 and 1") }
+        confidence = .F(c)
+    }
+    let id = tagvico.crypt.uuid()?
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    if db.row("SELECT title FROM action_cases WHERE household_id=? AND paperless_document_id=?", [tagvico.db.t(household), .I(doc)])? is .Some(there) {
+        fail tagvico.Fault.bad("Document #$doc already has an action: “${tagvico.js.s(there, "title")}”. Open it instead of creating another.")
+    }
+    let _ = db.run("INSERT INTO action_cases
+      (id, household_id, paperless_document_id, title, summary, status, priority, due_at, assignee_member_id, source, confidence)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [tagvico.db.t(id), tagvico.db.t(household), .I(doc), tagvico.db.t(title), tagvico.db.t(summary), tagvico.db.t(status), tagvico.db.t(priority), tagvico.db.text_or_null(due), tagvico.db.text_or_null(who), tagvico.db.t(source), confidence])?
+    let position: i64 = 0
+    for step in steps {
+        let name = required(tagvico.js.s(step, "title"), "Step title")?
+        let step_due = due_date(tagvico.js.get(step, "dueAt"))?
+        let _ = db.run("INSERT INTO action_steps (id, case_id, title, due_at, position) VALUES (?, ?, ?, ?, ?)",
+            [tagvico.db.t(tagvico.crypt.uuid()?), tagvico.db.t(id), tagvico.db.t(name), tagvico.db.text_or_null(step_due), .I(position)])?
+        position += 1
+    }
+    event(db, id, actor, "case.created", tagvico.js.obj([("source", tagvico.js.text(source)), ("documentId", tagvico.js.num(doc))]))?
+    db.script("COMMIT")?
+    need(db, household, id)?
+}
+
+pub fn update(db: tagvico.db.Conn, household: str, id: str, actor: str, patch: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let now = need(db, household, id)?
+    let title = if tagvico.js.has(patch, "title") { required(tagvico.js.s(patch, "title"), "Title")? } else { tagvico.js.s(now, "title") }
+    let summary = if tagvico.js.has(patch, "summary") { optional_text(tagvico.js.s(patch, "summary"), "Summary", 2000)? } else { tagvico.js.s(now, "summary") }
+    let status = if tagvico.js.has(patch, "status") { tagvico.js.s(patch, "status") } else { tagvico.js.s(now, "status") }
+    let priority = if tagvico.js.has(patch, "priority") { tagvico.js.s(patch, "priority") } else { tagvico.js.s(now, "priority") }
+    let due = if tagvico.js.has(patch, "dueAt") { due_date(tagvico.js.get(patch, "dueAt"))? } else { tagvico.js.opt(now, "due_at") }
+    let who = if tagvico.js.has(patch, "assigneeMemberId") { assignee(db, household, tagvico.js.get(patch, "assigneeMemberId"))? } else { tagvico.js.opt(now, "assignee_member_id") }
+    if !is_status(status) { fail tagvico.Fault.bad("Invalid action status") }
+    if !is_priority(priority) { fail tagvico.Fault.bad("Invalid action priority") }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    let _ = db.run("UPDATE action_cases SET title=?, summary=?, status=?, priority=?, due_at=?, assignee_member_id=?, sync_status='pending', updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?",
+        [tagvico.db.t(title), tagvico.db.t(summary), tagvico.db.t(status), tagvico.db.t(priority), tagvico.db.text_or_null(due), tagvico.db.text_or_null(who), tagvico.db.t(id), tagvico.db.t(household)])?
+    event(db, id, actor, "case.updated", patch)?
+    db.script("COMMIT")?
+    need(db, household, id)?
+}
+
+pub fn add_step(db: tagvico.db.Conn, household: str, id: str, actor: str, input: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let _ = need(db, household, id)?
+    let title = required(tagvico.js.s(input, "title"), "Step title")?
+    let due = due_date(tagvico.js.get(input, "dueAt"))?
+    let step = tagvico.crypt.uuid()?
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    if db.count("SELECT COUNT(*) FROM action_steps WHERE case_id=?", [tagvico.db.t(id)])? >= 100 { fail tagvico.Fault.bad("An action may contain at most 100 steps") }
+    let position = db.count("SELECT COALESCE(MAX(position), -1) + 1 FROM action_steps WHERE case_id=?", [tagvico.db.t(id)])?
+    let _ = db.run("INSERT INTO action_steps (id, case_id, title, due_at, position) VALUES (?, ?, ?, ?, ?)", [tagvico.db.t(step), tagvico.db.t(id), tagvico.db.t(title), tagvico.db.text_or_null(due), .I(position)])?
+    event(db, id, actor, "step.created", tagvico.js.obj([("stepId", tagvico.js.text(step)), ("title", tagvico.js.get(input, "title"))]))?
+    db.script("COMMIT")?
+    need(db, household, id)?
+}
+
+pub fn update_step(db: tagvico.db.Conn, household: str, id: str, step_id: str, actor: str, patch: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let _ = need(db, household, id)?
+    let step = db.row("SELECT * FROM action_steps WHERE id=? AND case_id=?", [tagvico.db.t(step_id), tagvico.db.t(id)])? ?? fail tagvico.Fault.bad("Step not found")
+    let status = tagvico.js.s(step, "status")
+    if tagvico.js.has(patch, "status") {
+        status = tagvico.js.s(patch, "status")
+        if !(status == "open" || status == "done" || status == "dismissed") { fail tagvico.Fault.bad("Invalid step status") }
+    }
+    let title = if tagvico.js.has(patch, "title") { required(tagvico.js.s(patch, "title"), "Step title")? } else { tagvico.js.s(step, "title") }
+    let due = if tagvico.js.has(patch, "dueAt") { due_date(tagvico.js.get(patch, "dueAt"))? } else { tagvico.js.opt(step, "due_at") }
+    let _ = db.run("UPDATE action_steps SET title=?, status=?, due_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND case_id=?", [tagvico.db.t(title), tagvico.db.t(status), tagvico.db.text_or_null(due), tagvico.db.t(step_id), tagvico.db.t(id)])?
+    let payload = std.json.object()
+    payload.push("stepId", tagvico.js.text(step_id))
+    for k in tagvico.js.keys(patch) { if !(k == "stepId") { payload.push(k, tagvico.js.get(patch, k)) } }
+    event(db, id, actor, "step.updated", payload.finish())?
+    need(db, household, id)?
+}
+
+pub fn stats(db: tagvico.db.Conn, household: str) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.row("SELECT
+      SUM(CASE WHEN status IN ('suggested','open','waiting') THEN 1 ELSE 0 END) AS active,
+      SUM(CASE WHEN status='suggested' THEN 1 ELSE 0 END) AS suggestions,
+      SUM(CASE WHEN status IN ('suggested','open','waiting') AND date(due_at) < date('now') THEN 1 ELSE 0 END) AS overdue,
+      SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done
+      FROM action_cases WHERE household_id=?", [tagvico.db.t(household)])? ?? .Null
+}
+
+/// Records what a sync did. `updated_at` stays: it means an edit by a person.
+pub fn synced(db: tagvico.db.Conn, household: str, id: str, fingerprint: str, error: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let mark: tagvico.db.P = if fingerprint.is_empty() { .Null } else { tagvico.db.t(fingerprint) }
+    let why: tagvico.db.P = if error.is_empty() { .Null } else { tagvico.db.t(error) }
+    let _ = db.run("UPDATE action_cases SET paperless_fingerprint=?, sync_status=?, sync_error=?, last_synced_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?",
+        [mark, tagvico.db.t(if error.is_empty() { "synced" } else { "error" }), why, tagvico.db.t(id), tagvico.db.t(household)])?
+}
+
+pub fn sync_targets(db: tagvico.db.Conn, limit: i64) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.rows("SELECT ac.id AS case_id, ac.household_id, ac.sync_status,
+      COALESCE(ac.assignee_member_id, (
+        SELECT hm.id FROM household_members hm WHERE hm.household_id=ac.household_id AND hm.active=1
+        ORDER BY CASE WHEN hm.paperless_token_encrypted IS NOT NULL THEN 0 ELSE 1 END,
+          CASE hm.role WHEN 'owner' THEN 0 WHEN 'adult' THEN 1 ELSE 2 END LIMIT 1
+      )) AS member_id
+    FROM action_cases ac
+    WHERE ac.status NOT IN ('dismissed')
+    ORDER BY COALESCE(ac.last_synced_at, '1970-01-01') ASC LIMIT ?", [.I(limit)])?
+}

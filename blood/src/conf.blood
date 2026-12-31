@@ -1,0 +1,339 @@
+/// Settings: the same `data/.env`, `data/.review` and `data/.jwt-secret` files as the current
+/// version, with the same precedence. A non-empty container or host variable wins over a saved
+/// value; the AI selection saved from Settings wins when Settings manages it.
+namespace tagvico.conf
+
+/// What the process was started with. Read once, shared by every worker.
+pub shareable service Boot {
+    fn env(name: str) -> str;
+    fn data_dir() -> str;
+    fn web_dir() -> str;
+}
+
+pub layer Boot.With(move vars: Vec<(str, str)>, move data: str, move web: str): Boot {
+    fn env(name: str) -> str {
+        for (k, v) in vars { if k == name { return v.clone() } }
+        ""
+    }
+    fn data_dir() -> str { data.clone() }
+    fn web_dir() -> str { web.clone() }
+}
+
+/// Every variable the process got, as text.
+pub fn process_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        out.push((std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value)))
+    }
+    out
+}
+
+pub struct Conf {
+    priv saved: Vec<(str, str)>
+}
+
+priv fn ai_key(name: str) -> bool {
+    for k in AI_KEYS { if k == name { return true } }
+    false
+}
+
+const AI_KEYS: [str; 13] = [
+    "AI_PROVIDER", "COMPANION_PROVIDER", "AI_MODEL", "AI_REASONING_EFFORT", "OPENROUTER_MODEL",
+    "OLLAMA_MODEL", "OLLAMA_CLOUD_MODEL", "OPENCODE_MODEL", "COPILOT_MODEL", "COMPATIBLE_MODEL",
+    "CUSTOM_MODEL", "OPENAI_MODEL", "CODEX_MODEL",
+]
+
+pub fn is_on(v: str) -> bool {
+    let s = std.text.ascii_lower_str(v.trim())
+    s == "yes" || s == "true" || s == "1" || s == "on"
+}
+
+pub fn env_path() -> str needs { Boot } { std.path.join(Boot.data_dir(), ".env") }
+pub fn db_path() -> str needs { Boot } { std.path.join(Boot.data_dir(), "documents.db") }
+
+pub fn load() -> Conf needs { Boot, std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text(env_path())).ok() ?? ""
+    Conf { saved: parse_env(text) }
+}
+
+pub fn Conf.saved_value(c: Conf, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (k, v) in c.saved { if k == name { out = .Some(v.clone()) } }
+    out
+}
+
+pub fn Conf.saved_pairs(c: Conf) -> Vec<(str, str)> { c.saved.clone() }
+
+/// The value in effect for `name`, or `""`.
+pub fn Conf.get(c: Conf, name: str) -> str needs { Boot } {
+    if ai_key(name) && is_on(c.saved_value("TAGVICO_UI_MANAGED_AI_SELECTION") ?? "") {
+        if c.saved_value(name) is .Some(v) { return v.trim() }
+    }
+    let injected = Boot.env(name).trim()
+    if !injected.is_empty() { return injected }
+    let v: str = c.saved_value(name) ?? ""
+    v.trim()
+}
+
+pub fn Conf.or(c: Conf, name: str, fallback: str) -> str needs { Boot } {
+    let v = c.get(name)
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+/// Whether the host set `name`, so a value saved from Settings would have no effect.
+pub fn injected(name: str) -> bool needs { Boot } { !Boot.env(name).trim().is_empty() }
+
+pub fn Conf.on(c: Conf, name: str, fallback: bool) -> bool needs { Boot } {
+    let v = c.get(name)
+    if v.is_empty() { fallback } else { is_on(v) }
+}
+
+pub fn Conf.int(c: Conf, name: str, fallback: i64) -> i64 needs { Boot } {
+    (try std.text.parse_i64(c.get(name))).ok() ?? fallback
+}
+
+pub fn Conf.list(c: Conf, name: str) -> Vec<str> needs { Boot } {
+    let out: Vec<str> = []
+    for part in c.get(name).split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+/// Setup is complete once it saved a Paperless address and its marker.
+pub fn Conf.configured(c: Conf) -> bool {
+    let url: str = c.saved_value("PAPERLESS_API_URL") ?? ""
+    let marker: str = c.saved_value("TAGVICO_AI_INITIAL_SETUP") ?? c.saved_value("ARCHIVISTA_AI_INITIAL_SETUP") ?? ""
+    !url.is_empty() && marker == "yes"
+}
+
+/// Where Paperless answers, without a trailing slash and ending in `/api`.
+pub fn Conf.paperless_url(c: Conf) -> str needs { Boot } { api_url(c.get("PAPERLESS_API_URL")) }
+
+pub fn api_url(raw: str) -> str {
+    let end = std.text.rskip_bytes(raw, raw.len(), { b => b == '/' || b == ' ' })
+    let out = ""
+    out.push(raw[0..end].trim())
+    if !out.is_empty() && !std.text.ascii_lower_str(out).ends_with("/api") { out.push("/api") }
+    out
+}
+
+// dotenv files
+
+priv fn is_key_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' }
+
+priv fn find_byte(b: [u8], from: u64, want: u8) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if b[i] == want { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The quote that closes a value opened before `from`; an escaped one does not close it.
+priv fn closing(b: [u8], from: u64, quote: u8) -> Option<u64> {
+    let i = from
+    while i < b.len() {
+        if b[i] == quote && !(i > from && b[i - 1] == '\\') { return .Some(i) }
+        i += 1
+    }
+    find_byte(b, from, quote)
+}
+
+priv fn piece(b: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(b[from..to]) }
+
+/// Reads what the `dotenv` package reads: comments, `export`, the three quote styles and values
+/// that span lines.
+pub fn parse_env(text: str) -> Vec<(str, str)> {
+    let clean = text.replace("\r\n", "\n")
+    let b: [u8] = clean
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && std.text.is_ascii_space(b[i]) { i += 1 }
+        if i >= b.len() { break }
+        let eol = find_byte(b, i, '\n') ?? b.len()
+        let start = i
+        if b[i..eol].len() > 7 && piece(b, i, i + 7) == "export " { start = i + 7 }
+        let k = start
+        while k < eol && is_key_byte(b[k]) { k += 1 }
+        let eq = k
+        while eq < eol && b[eq] == ' ' { eq += 1 }
+        if k == start || eq >= eol || b[eq] != '=' {
+            i = eol + 1
+            continue
+        }
+        let key = piece(b, start, k)
+        let v = eq + 1
+        while v < eol && (b[v] == ' ' || b[v] == '\t') { v += 1 }
+        let quoted: Option<u64> = if v < eol && (b[v] == '\'' || b[v] == '"' || b[v] == '`') { closing(b, v + 1, b[v]) } else { .None }
+        if quoted is .Some(end) {
+            let raw = piece(b, v + 1, end)
+            if b[v] == '"' { raw = raw.replace("\\n", "\n").replace("\\r", "\r") }
+            out.push((key, raw))
+            i = (find_byte(b, end, '\n') ?? b.len()) + 1
+        } else {
+            let hash = find_byte(b[0..eol], v, '#') ?? eol
+            out.push((key, piece(b, v, hash).trim()))
+            i = eol + 1
+        }
+    }
+    out
+}
+
+priv fn plain(v: str) -> bool {
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !(std.text.is_ascii_alnum(c) || "_./:@,+*-".contains(std.text.from_utf8_lossy([c]))) { return false }
+    }
+    true
+}
+
+/// Writes pairs the way the current version's Settings does, so either version reads them back.
+pub fn format_env(pairs: Vec<(str, str)>) -> str fails { tagvico.Fault } {
+    let sorted = pairs.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let out = ""
+    for (k, v) in sorted {
+        if plain(v) { out.push("$k=$v\n") }
+        else if !v.contains("'") { out.push("$k='$v'\n") }
+        else if !v.contains("`") { out.push("$k=`$v`\n") }
+        else if !v.contains("\"") && !v.contains("\\n") && !v.contains("\\r") { out.push("$k=\"$v\"\n") }
+        else { fail tagvico.Fault.bad("Cannot save $k: the value uses every quote character") }
+    }
+    out
+}
+
+/// Replaces `path` in one step, readable by its owner only.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let tmp = "$path.${tagvico.crypt.uuid()?}.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+        let wrote = try std.sys.Fs.write_all(fd, text)
+        let synced = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close(move fd)?
+        wrote?
+        synced?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(tmp)
+            fail tagvico.Fault.new(500, "Could not write ${path}: $kind")
+        },
+    }
+}
+
+/// Saves `patch` over the stored settings and keeps every other key.
+pub fn save(patch: Vec<(str, str)>) needs { Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let merged = load().saved_pairs()
+    for (k, v) in patch {
+        let at: Option<u64> = .None
+        for i in 0..merged.len() { if merged[i].0 == k { at = .Some(i) } }
+        if at is .Some(i) { merged[i] = (k.clone(), v.clone()) } else { merged.push((k.clone(), v.clone())) }
+    }
+    write_private(env_path(), format_env(merged)?)?
+}
+
+/// The secret that signs sessions and seals stored tokens; made on first start.
+pub fn session_secret() -> str needs { Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let given = Boot.env("JWT_SECRET")
+    if !given.is_empty() {
+        if given.len() < 32 { fail tagvico.Fault.new(500, "JWT_SECRET must contain at least 32 characters") }
+        return given
+    }
+    let path = std.path.join(Boot.data_dir(), ".jwt-secret")
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    match found {
+        .Some(text) => {
+            let s = text.trim()
+            if s.len() < 32 { fail tagvico.Fault.new(500, "Stored JWT secret is invalid; restore data/.jwt-secret from backup") }
+            s
+        },
+        .None => {
+            // Only a missing file may be replaced: overwriting an unreadable one would sign
+            // everyone out and make stored Paperless tokens undecryptable.
+            let there = std.sys.Fs.exists(path) catch { _ => true }
+            if there { fail tagvico.Fault.new(500, "Could not read data/.jwt-secret") }
+            let made = std.enc.hex_str(tagvico.crypt.random(64)?)
+            write_private(path, "$made\n")?
+            made
+        },
+    }
+}
+
+// Write mode
+
+priv fn mode_of(v: str) -> str {
+    match std.text.ascii_lower_str(v.trim()) {
+        "automatic" | "auto" | "direct" | "full-access" | "full_access" => "automatic",
+        _ => "review",
+    }
+}
+
+fn saved_review_file() -> Vec<(str, str)> needs { Boot, std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text(std.path.join(Boot.data_dir(), ".review"))).ok() ?? ""
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("#") { continue }
+        let eq = (try l.find("=")).ok() ?? continue
+        out.push((l[0..eq].trim(), l[eq + 1..].trim()))
+    }
+    out
+}
+
+/// `review` (suggestions wait for a person) or `automatic`. Anything unclear means `review`.
+pub fn write_mode(c: Conf) -> str needs { Boot, std.sys.Fs } {
+    let set = c.get("TAGVICO_WRITE_MODE")
+    if !set.is_empty() { return mode_of(set) }
+    let dry = c.get("DRY_RUN")
+    if !dry.is_empty() { return if is_on(dry) { "review" } else { "automatic" } }
+    let mode: Option<str> = .None
+    let legacy: Option<str> = .None
+    for (k, v) in saved_review_file() {
+        if k == "WRITE_MODE" { mode = .Some(v.clone()) }
+        if k == "DRY_RUN" { legacy = .Some(v.clone()) }
+    }
+    if mode is .Some(m) { return mode_of(m) }
+    if legacy is .Some(l) { return if is_on(l) { "review" } else { "automatic" } }
+    "review"
+}
+
+pub fn save_write_mode(mode: str) needs { Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let m = mode_of(mode)
+    let dry = if m == "review" { "true" } else { "false" }
+    let body = "# Tagvico AI write behavior\n# WRITE_MODE=review queues suggestions for approval.\n# WRITE_MODE=automatic writes validated metadata directly to Paperless-ngx.\n# DRY_RUN is retained for backwards compatibility.\n"
+    for (k, v) in saved_review_file() { if !(k == "WRITE_MODE") && !(k == "DRY_RUN") { body.push("$k=$v\n") } }
+    body.push("WRITE_MODE=$m\nDRY_RUN=$dry\n")
+    write_private(std.path.join(Boot.data_dir(), ".review"), body)?
+}
+
+test "reads and writes dotenv files the current version understands" {
+    let text = "# comment\nA=1\nexport B = two # note\nC='it is # fine'\nD=\"x\\ny\"\nE=`a'b`\nJSON='{\n \"k\": 1\n}'\nEMPTY=\nbad line\nF=http://x:8000/api\n"
+    let got = Conf { saved: parse_env(text) }
+    assert got.saved_value("A") == .Some("1")
+    assert got.saved_value("B") == .Some("two")
+    assert got.saved_value("C") == .Some("it is # fine")
+    assert got.saved_value("D") == .Some("x\ny")
+    assert got.saved_value("E") == .Some("a'b")
+    assert got.saved_value("JSON") == .Some("{\n \"k\": 1\n}")
+    assert got.saved_value("EMPTY") == .Some("")
+    assert got.saved_value("F") == .Some("http://x:8000/api")
+    let again = parse_env(format_env(got.saved_pairs())?)
+    assert again.len() == got.saved_pairs().len()
+    assert (Conf { saved: again }).saved_value("JSON") == .Some("{\n \"k\": 1\n}")
+}
+
+test "injected values win, empty placeholders do not, and Settings can own the AI choice" {
+    provide { Boot.With([("PAPERLESS_API_URL", "http://host"), ("SCAN_INTERVAL", ""), ("AI_MODEL", "env-model")], "/data", "/web") } {
+        let c = Conf { saved: [("PAPERLESS_API_URL", "http://saved"), ("SCAN_INTERVAL", "0 * * * *"), ("AI_MODEL", "saved-model")] }
+        assert c.get("PAPERLESS_API_URL") == "http://host"
+        assert c.paperless_url() == "http://host/api"
+        assert c.get("SCAN_INTERVAL") == "0 * * * *"
+        assert c.get("AI_MODEL") == "env-model"
+        let managed = Conf { saved: [("AI_MODEL", "saved-model"), ("TAGVICO_UI_MANAGED_AI_SELECTION", "yes")] }
+        assert managed.get("AI_MODEL") == "saved-model"
+    }
+}

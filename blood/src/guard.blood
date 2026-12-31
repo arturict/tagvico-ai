@@ -1,0 +1,104 @@
+/// Only one Tagvico may write to a data folder, and only one to a Paperless.
+///
+/// The folder: a kernel lock on `.tagvico.lock`. The current version holds it shared, this one
+/// alone, so whichever comes second refuses to start. The kernel drops it when a process dies.
+///
+/// Paperless: two installs can have different folders and still share one Paperless, so the only
+/// place both can see is Paperless itself. This version leaves a small tag there, the lease,
+/// before it writes anything. The current version looks for it at start and every 30 seconds; if
+/// it was there first it answers by renaming the tag to a veto, and this version stops.
+namespace tagvico.guard
+
+pub const PREFIX: str = "tagvico-blood-lease"
+/// Longer than two looks of the current version, so a running one always gets to object.
+pub const CLAIM_SECONDS: i64 = 75
+pub const LEASE_SECONDS: i64 = 720
+pub const RENEW_SECONDS: i64 = 300
+
+pub struct Lease { pub tag: i64, pub mine: bool, pub until: i64 }
+
+/// Takes the folder. The lock lasts as long as the returned descriptor, so `main` keeps it.
+pub fn take_folder() -> std.os.Fd needs { tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+    let path = std.path.join(tagvico.conf.Boot.data_dir(), ".tagvico.lock")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail tagvico.Fault.new(500, "Cannot open $path: ${e.kind}") }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { e => {
+        std.sys.Fs.close(move fd) catch { _ignored => {} }
+        if e.kind is .WouldBlock { fail tagvico.Fault.new(409, "Another Tagvico already uses this data folder. Stop it first; two versions must never write to the same data.") }
+        fail tagvico.Fault.new(500, "This data folder does not support file locks (${e.kind}), so Tagvico cannot prove that it is the only one using it. Use a local folder or volume.")
+    } }
+    fd
+}
+
+/// A name for this data folder, made once. A lease under the same name is our own.
+pub fn instance() -> str needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let path = std.path.join(tagvico.conf.Boot.data_dir(), ".tagvico-instance")
+    let saved: Option<str> = try std.sys.Fs.read_text(path)
+    if saved is .Some(t) {
+        let id = t.trim()
+        if id.len() == 12 { return id.clone() }
+    }
+    let id = tagvico.crypt.uuid()?.replace("-", "")[0..12].clone()
+    tagvico.conf.write_private(path, id)?
+    id
+}
+
+/// What a lease tag says: whose it is and until when. `.None` for any other tag.
+pub fn read_name(name: str) -> Option<(str, str)> {
+    let p = name.split(" ")
+    if p.len() == 3 && p[0] == PREFIX { .Some((p[1].clone(), p[2].clone())) } else { .None }
+}
+
+/// Claims the Paperless or renews the claim. Fails when another Tagvico has it.
+pub fn claim(api: tagvico.paperless.Api, me: str) -> Lease needs { http.Client } fails { tagvico.Fault } {
+    let found = look(api)?
+    let (rows, now) = found
+    let mine: i64 = 0
+    let kept = false
+    for t in rows {
+        let .Some((who, until)) = read_name(tagvico.js.s(t, "name")) else { continue }
+        if who == me {
+            if until == "veto" {
+                let _ = api.raw(.Delete, "/tags/${tagvico.js.n(t, "id")}/", .None)
+                fail tagvico.Fault.new(409, "The current Tagvico version is running on this Paperless. Stop it first; two versions must never write to the same Paperless.")
+            }
+            mine = tagvico.js.n(t, "id")
+            kept = ((try std.text.parse_i64(until)).ok() ?? 0) > now
+        } else if ((try std.text.parse_i64(until)).ok() ?? 0) > now {
+            fail tagvico.Fault.new(409, "Another Tagvico (Blood version, $who) already uses this Paperless. Stop it first; two versions must never write to the same Paperless.")
+        }
+    }
+    let until = now + LEASE_SECONDS
+    let name = tagvico.js.text("$PREFIX $me $until")
+    let r = if mine > 0 {
+        api.raw(.Patch, "/tags/$mine/", .Some(tagvico.js.obj([("name", name)])))
+    } else {
+        api.raw(.Post, "/tags/", .Some(tagvico.js.obj([("name", name), ("color", tagvico.js.text("#7a1f2b")), ("matching_algorithm", tagvico.js.num(0)), ("is_inbox_tag", tagvico.js.yes(false))])))
+    }
+    if !r.ok() { fail tagvico.Fault.new(502, "Tagvico could not leave its lease tag in Paperless: ${r.problem()}") }
+    Lease { tag: tagvico.js.n(r.body, "id"), mine: kept, until }
+}
+
+fn look(api: tagvico.paperless.Api) -> (Vec<std.json.Value>, i64) needs { http.Client } fails { tagvico.Fault } {
+    let r = api.raw(.Get, "/tags/${tagvico.net.query([("name__istartswith", PREFIX.clone()), ("page_size", "100")])}", .None)
+    if !r.ok() { fail tagvico.Fault.new(502, "Paperless did not answer: ${r.problem()}") }
+    // The server's clock, so two machines with different clocks still agree.
+    if r.date == 0 { fail tagvico.Fault.new(502, "Paperless sent no date, so a lease cannot be timed") }
+    (tagvico.js.arr(r.body, "results"), r.date)
+}
+
+/// Whether the lease is still ours: nobody vetoed it and no other lease is older.
+pub fn holds(api: tagvico.paperless.Api, me: str, lease: Lease) -> bool needs { http.Client } fails { tagvico.Fault } {
+    let (rows, now) = look(api)?
+    let there = false
+    for t in rows {
+        let .Some((who, until)) = read_name(tagvico.js.s(t, "name")) else { continue }
+        if who == me { there = !(until == "veto") }
+        else if ((try std.text.parse_i64(until)).ok() ?? 0) > now && tagvico.js.n(t, "id") < lease.tag { return false }
+    }
+    there
+}
+
+/// Removes our lease; called when Tagvico stops in an orderly way.
+pub fn release(api: tagvico.paperless.Api, lease_tag: i64) needs { http.Client } {
+    if lease_tag > 0 { let _ = api.raw(.Delete, "/tags/$lease_tag/", .None, 4000) }
+}

@@ -1,0 +1,103 @@
+/// Changes the assistant proposes. Nothing runs before an owner or adult approves it.
+namespace tagvico.approvals
+
+fn is_kind(kind: str) -> bool {
+    match kind {
+        "action.create" | "action.update" | "paperless.patch" | "paperless.tag.create" | "paperless.tag.update" | "paperless.tag.delete" => true
+        _ => false
+    }
+}
+
+fn shaped(row: std.json.Value) -> std.json.Value {
+    let out = tagvico.js.with(row, "payload", tagvico.js.parse(tagvico.js.s(row, "payload_json")) ?? .Null)
+    let result = tagvico.js.s(row, "result_json")
+    tagvico.js.with(out, "result", if result.is_empty() { .Null } else { tagvico.js.parse(result) ?? .Null })
+}
+
+pub fn find(db: tagvico.db.Conn, household: str, id: str) -> Option<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let row = db.row("SELECT * FROM agent_approvals WHERE id=? AND household_id=?", [tagvico.db.t(id), tagvico.db.t(household)])? ?? return .None
+    .Some(shaped(row))
+}
+
+pub fn pending(db: tagvico.db.Conn, household: str) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let out: Vec<std.json.Value> = []
+    for r in db.rows("SELECT * FROM agent_approvals WHERE household_id=? AND status='pending' ORDER BY created_at DESC", [tagvico.db.t(household)])? {
+        out.push(tagvico.js.with(r, "payload", tagvico.js.parse(tagvico.js.s(r, "payload_json")) ?? .Null))
+    }
+    out
+}
+
+/// Every proposal of one conversation, decided ones too.
+pub fn of_session(db: tagvico.db.Conn, household: str, session: str) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let out: Vec<std.json.Value> = []
+    for r in db.rows("SELECT * FROM agent_approvals WHERE household_id=? AND session_id=? ORDER BY created_at ASC, rowid ASC", [tagvico.db.t(household), tagvico.db.t(session)])? { out.push(shaped(r)) }
+    out
+}
+
+pub fn propose(db: tagvico.db.Conn, household: str, session: str, member: str, kind: str, payload: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    if !is_kind(kind) { fail tagvico.Fault.bad("Unsupported approval action") }
+    if tagvico.actions.member(db, household, member)?.is_none() { fail tagvico.Fault.bad("Approval requester is not part of this household") }
+    if db.count("SELECT COUNT(*) FROM companion_sessions WHERE id=? AND household_id=?", [tagvico.db.t(session), tagvico.db.t(household)])? == 0 { fail tagvico.Fault.bad("Approval session is not part of this household") }
+    let text = payload.encode()
+    if text.len() > 131072 { fail tagvico.Fault.bad("Approval payload is too large") }
+    let id = tagvico.crypt.uuid()?
+    let _ = db.run("INSERT INTO agent_approvals (id, household_id, session_id, requested_by_member_id, action_type, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+        [tagvico.db.t(id), tagvico.db.t(household), tagvico.db.t(session), tagvico.db.t(member), tagvico.db.t(kind), tagvico.db.t(text)])?
+    find(db, household, id)? ?? .Null
+}
+
+/// Records the decision. One statement decides, so a proposal can never be decided twice.
+pub fn decide(db: tagvico.db.Conn, household: str, id: str, member: str, decision: str) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let who = tagvico.actions.member(db, household, member)? ?? .Null
+    let role = tagvico.js.s(who, "role")
+    if !(role == "owner" || role == "adult") { fail tagvico.Fault.bad("This household role cannot approve changes") }
+    let n = db.run("UPDATE agent_approvals SET status=?, decided_by_member_id=?, decided_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=? AND status='pending'",
+        [tagvico.db.t(decision), tagvico.db.t(member), tagvico.db.t(id), tagvico.db.t(household)])?
+    if n == 0 { fail tagvico.Fault.bad("Approval is no longer pending") }
+    find(db, household, id)? ?? .Null
+}
+
+fn complete(db: tagvico.db.Conn, household: str, id: str, status: str, result: std.json.Value) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("UPDATE agent_approvals SET status=?, result_json=?, executed_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=? AND status='approved'",
+        [tagvico.db.t(status), tagvico.db.t(result.encode()), tagvico.db.t(id), tagvico.db.t(household)])?
+}
+
+fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str, kind: str, p: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    if kind == "action.create" || kind == "action.update" {
+        let item = if kind == "action.create" { tagvico.actions.create(db, household, member, tagvico.js.with(p, "status", tagvico.js.text("open")), "ai")? }
+            else { tagvico.actions.update(db, household, tagvico.js.s(p, "caseId"), member, tagvico.js.get(p, "patch"))? }
+        // The case is saved; a failed sync is part of the result, not a failure of the approval.
+        let synced = match (try tagvico.sync.push(db, c, household, tagvico.js.s(item, "id"), member)) {
+            .Ok(r) => r.clone(),
+            .Err(e) => tagvico.js.obj([("ok", tagvico.js.yes(false)), ("error", tagvico.js.text(e.message))]),
+        }
+        return tagvico.js.obj([("case", item), ("sync", synced)])
+    }
+    let api = tagvico.sync.api_for(db, c, household, member)?
+    match kind {
+        "paperless.patch" => tagvico.sync.patch_document(api, tagvico.js.n(p, "documentId"), tagvico.js.get(p, "patch"))?
+        "paperless.tag.create" => tagvico.sync.create_tag(api, p)?
+        "paperless.tag.update" => tagvico.sync.update_tag(api, tagvico.js.n(p, "tagId"), tagvico.js.get(p, "patch"))?
+        "paperless.tag.delete" => {
+            let raw = tagvico.js.s(p, "tagName")
+            let count = tagvico.js.opt_n(p, "documentCount") ?? -1
+            if raw.trim().is_empty() || count < 0 { fail tagvico.Fault.bad("Tag deletion approval is missing its verified impact snapshot") }
+            tagvico.sync.delete_tag(api, tagvico.js.n(p, "tagId"), raw.trim(), count)?
+        }
+        _ => fail tagvico.Fault.bad("Unsupported approval action: $kind")
+    }
+}
+
+/// Runs an approved change once and stores what happened.
+pub fn execute(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let a = find(db, household, id)? ?? .Null
+    if !(tagvico.js.s(a, "status") == "approved") { fail tagvico.Fault.bad("Approval must be approved before execution") }
+    match (try run_change(db, c, household, member, tagvico.js.s(a, "action_type"), tagvico.js.get(a, "payload"))) {
+        .Ok(r) => complete(db, household, id, "executed", r)?
+        .Err(e) => {
+            complete(db, household, id, "failed", tagvico.js.obj([("error", tagvico.js.text(e.message))]))?
+            fail e.clone()
+        }
+    }
+    find(db, household, id)? ?? .Null
+}

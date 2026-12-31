@@ -1,0 +1,221 @@
+/// Action Cases in Paperless custom fields, and the Paperless changes an approval may run.
+/// Field names, order and fingerprints are those of `services/actionSyncService.ts`.
+namespace tagvico.sync
+
+/// The Paperless access of one member: their own token when they have one, the global token for
+/// the owner only. Nobody else silently borrows the owner's rights.
+pub fn api_for(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str) -> tagvico.paperless.Api needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let api = tagvico.paperless.of_conf(c)?
+    if !member.is_empty() {
+        let m = tagvico.actions.member(db, household, member)? ?? fail tagvico.Fault.bad("Household member not found")
+        let sealed = tagvico.js.s(m, "paperless_token_encrypted")
+        if !sealed.is_empty() { api.token = tagvico.crypt.unseal(tagvico.conf.session_secret()?, sealed)? }
+        else if !(tagvico.js.s(m, "role") == "owner") { fail tagvico.Fault.bad("A personal Paperless token is required for this household member") }
+    }
+    api
+}
+
+struct Schema { case_id: i64, status: i64, due: i64, assignee: i64, tag: i64 }
+
+fn field(api: tagvico.paperless.Api, name: str, kind: str) -> i64 needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+    let body = tagvico.js.obj([("name", tagvico.js.text(name)), ("data_type", tagvico.js.text(kind)), ("extra_data", tagvico.js.obj([]))])
+    let row = api.ensure("/custom_fields/", name, body)?
+    let id = tagvico.js.n(row, "id")
+    if id <= 0 { fail tagvico.Fault.bad("Paperless did not return the custom field $name") }
+    id
+}
+
+/// The four fields and the tag, made on first use with the global token.
+fn schema(c: tagvico.conf.Conf) -> Schema needs { http.Client, tagvico.state.State, tagvico.conf.Boot } fails { tagvico.Fault } {
+    let api = tagvico.paperless.of_conf(c)?
+    let key = "schema:${api.url}"
+    let saved = tagvico.js.ints(tagvico.js.items(tagvico.js.parse(tagvico.state.State.get(key)) ?? .Null))
+    if saved.len() == 5 { return Schema { case_id: saved[0], status: saved[1], due: saved[2], assignee: saved[3], tag: saved[4] } }
+    let case_id = field(api, "Tagvico Case ID", "string")?
+    let status = field(api, "Tagvico Status", "string")?
+    let due = field(api, "Tagvico Due", "date")?
+    let assignee = field(api, "Tagvico Assignee", "string")?
+    let tag = tagvico.js.n(api.ensure("/tags/", "tagvico/action", tagvico.js.obj([("name", tagvico.js.text("tagvico/action")), ("color", tagvico.js.text("#6d5dfc")), ("text_color", tagvico.js.text("#ffffff"))]))?, "id")
+    tagvico.state.State.put(key, "[$case_id,$status,$due,$assignee,$tag]")
+    Schema { case_id, status, due, assignee, tag }
+}
+
+fn fingerprint(document: std.json.Value) -> str {
+    let v = tagvico.js.obj([("custom_fields", tagvico.js.get(document, "custom_fields")), ("tags", tagvico.js.get(document, "tags"))])
+    std.enc.hex_str(std.crypto.sha256(v.encode()))
+}
+
+fn day(v: std.json.Value) -> std.json.Value {
+    let t = tagvico.js.to_text(v)
+    if t.is_empty() { .Null } else { tagvico.js.text(tagvico.text.clip(t, 10)) }
+}
+
+fn push_now(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> str needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let action = tagvico.actions.need(db, household, id)?
+    let doc = tagvico.js.n(action, "paperlessDocumentId")
+    let api = api_for(db, c, household, member)?
+    let s = schema(c)?
+    let before = api.document(doc, "id,custom_fields,tags")?
+    // Without the current fields a write would drop them, so an odd answer stops here.
+    if !tagvico.js.has(before, "custom_fields") || !tagvico.js.has(before, "tags") { fail tagvico.Fault.bad("Paperless did not return the document's fields") }
+    let fields: Vec<std.json.Value> = []
+    for f in tagvico.js.arr(before, "custom_fields") {
+        let k = tagvico.js.n(f, "field")
+        if !(k == s.case_id || k == s.status || k == s.due || k == s.assignee) { fields.push(f.clone()) }
+    }
+    for (k, v) in [
+        (s.case_id, tagvico.js.get(action, "id")), (s.status, tagvico.js.get(action, "status")),
+        (s.due, day(tagvico.js.get(action, "due_at"))), (s.assignee, tagvico.js.get(action, "assignee_name")),
+    ] { fields.push(tagvico.js.obj([("field", tagvico.js.num(k)), ("value", v.clone())])) }
+    let tags = tagvico.js.ints(tagvico.js.arr(before, "tags"))
+    if !tags.contains(s.tag) { tags.push(s.tag) }
+    let _ = api.patch("/documents/$doc/", tagvico.js.obj([("custom_fields", tagvico.js.list(fields)), ("tags", tagvico.js.numbers(tags))]))?
+    fingerprint(api.document(doc, "id,custom_fields,tags")?)
+}
+
+/// Writes the case to its document and records the outcome on the case either way.
+pub fn push(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let action = tagvico.actions.need(db, household, id)?
+    match (try push_now(db, c, household, id, member)) {
+        .Ok(mark) => {
+            tagvico.actions.synced(db, household, id, mark, "")?
+            tagvico.actions.event(db, id, member, "paperless.synced", tagvico.js.obj([("fingerprint", tagvico.js.text(mark))]))?
+            tagvico.js.obj([("ok", tagvico.js.yes(true)), ("documentId", tagvico.js.get(action, "paperlessDocumentId")), ("fingerprint", tagvico.js.text(mark))])
+        }
+        .Err(e) => {
+            tagvico.actions.synced(db, household, id, "", e.message)?
+            tagvico.actions.event(db, id, member, "paperless.sync_failed", tagvico.js.obj([("error", tagvico.js.text(e.message))]))?
+            fail e.clone()
+        }
+    }
+}
+
+/// Takes status and due date from the document when somebody changed them in Paperless.
+pub fn pull(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let action = tagvico.actions.need(db, household, id)?
+    let api = api_for(db, c, household, member)?
+    let s = schema(c)?
+    let doc = api.document(tagvico.js.n(action, "paperlessDocumentId"), "id,custom_fields,tags")?
+    let status = ""
+    let due: std.json.Value = .Null
+    for f in tagvico.js.arr(doc, "custom_fields") {
+        if tagvico.js.n(f, "field") == s.status { status = tagvico.js.s(f, "value") }
+        if tagvico.js.n(f, "field") == s.due { due = day(tagvico.js.get(f, "value")) }
+    }
+    let patch: Vec<(str, std.json.Value)> = []
+    let known = status == "suggested" || status == "open" || status == "waiting" || status == "done" || status == "dismissed"
+    if known && !(status == tagvico.js.s(action, "status")) { patch.push(("status", tagvico.js.text(status))) }
+    if !(due.encode() == day(tagvico.js.get(action, "due_at")).encode()) { patch.push(("dueAt", due.clone())) }
+    let changed: Vec<str> = []
+    for (k, _v) in patch { changed.push(k.clone()) }
+    if patch.len() > 0 { let _ = tagvico.actions.update(db, household, id, member, tagvico.js.obj(patch))? }
+    let mark = fingerprint(doc)
+    tagvico.actions.synced(db, household, id, mark, "")?
+    tagvico.actions.event(db, id, member, "paperless.pulled", tagvico.js.obj([("changed", tagvico.js.strings(changed)), ("fingerprint", tagvico.js.text(mark))]))?
+    tagvico.js.obj([("ok", tagvico.js.yes(true)), ("changed", tagvico.js.strings(changed)), ("case", tagvico.actions.need(db, household, id)?)])
+}
+
+pub fn reconcile(db: tagvico.db.Conn, c: tagvico.conf.Conf) -> (i64, i64, i64) needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let checked: i64 = 0
+    let changed: i64 = 0
+    let failed: i64 = 0
+    for t in tagvico.actions.sync_targets(db, 250)? {
+        let house = tagvico.js.s(t, "household_id")
+        let id = tagvico.js.s(t, "case_id")
+        let who = tagvico.js.s(t, "member_id")
+        let how = tagvico.js.s(t, "sync_status")
+        if how == "pending" || how == "error" {
+            if (try push(db, c, house, id, who)).is_ok() { checked += 1; changed += 1 } else { failed += 1 }
+        } else {
+            match (try pull(db, c, house, id, who)) {
+                .Ok(r) => { checked += 1; if tagvico.js.arr(r, "changed").len() > 0 { changed += 1 } }
+                .Err(_) => { failed += 1 }
+            }
+        }
+    }
+    (checked, changed, failed)
+}
+
+const PATCHABLE: [str; 8] = ["title", "tags", "correspondent", "document_type", "language", "custom_fields", "created", "owner"]
+
+pub fn patch_document(api: tagvico.paperless.Api, doc: i64, patch: std.json.Value) -> std.json.Value needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+    let safe: Vec<(str, std.json.Value)> = []
+    let names: Vec<str> = []
+    let fields = "id"
+    for k in tagvico.js.keys(patch) {
+        for ok in PATCHABLE { if ok == k { safe.push((k.clone(), tagvico.js.get(patch, k))); names.push(k.clone()); fields.push(","); fields.push(k) } }
+    }
+    if names.is_empty() { fail tagvico.Fault.bad("No supported Paperless fields were requested") }
+    let before = api.document(doc, fields)?
+    let _ = api.patch("/documents/$doc/", tagvico.js.obj(safe))?
+    let after = api.document(doc, fields)?
+    tagvico.js.obj([("ok", tagvico.js.yes(true)), ("documentId", tagvico.js.num(doc)), ("changedFields", tagvico.js.strings(names)), ("before", only(before, names)), ("after", only(after, names))])
+}
+
+fn only(v: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    for k in names { out.push(k, tagvico.js.get(v, k)) }
+    out.finish()
+}
+
+fn text_or_nil(v: std.json.Value, key: str) -> std.json.Value {
+    let t = tagvico.js.s(v, key)
+    if t.is_empty() { .Null } else { tagvico.js.text(t) }
+}
+
+pub fn brief_tag(t: std.json.Value) -> std.json.Value {
+    tagvico.js.obj([
+        ("id", tagvico.js.num(tagvico.js.n(t, "id"))), ("name", tagvico.js.text(tagvico.js.s(t, "name"))),
+        ("color", text_or_nil(t, "color")), ("textColor", text_or_nil(t, "text_color")),
+        ("documentCount", tagvico.js.num(std.num.max(tagvico.js.n(t, "document_count"), 0))),
+    ])
+}
+
+pub fn tag(api: tagvico.paperless.Api, id: i64) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
+    let t = api.get("/tags/$id/")?
+    let rule = tagvico.js.n(t, "matching_algorithm")
+    let out = tagvico.js.with(brief_tag(t), "matchingAlgorithm", if rule == 0 { .Null } else { tagvico.js.num(rule) })
+    tagvico.js.with(out, "isInsensitive", tagvico.js.yes(tagvico.js.b(t, "is_insensitive")))
+}
+
+pub fn create_tag(api: tagvico.paperless.Api, input: std.json.Value) -> std.json.Value needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+    let raw = tagvico.js.s(input, "name")
+    let name = raw.trim()
+    if name.is_empty() || tagvico.text.len16(name) > 128 { fail tagvico.Fault.bad("Tag name must contain 1 to 128 characters") }
+    let body: Vec<(str, std.json.Value)> = [("name", tagvico.js.text(name))]
+    for (from, to) in [("color", "color"), ("textColor", "text_color")] {
+        let v = tagvico.js.s(input, from)
+        if !v.is_empty() { body.push((to.clone(), tagvico.js.text(tagvico.text.clip(v, 32)))) }
+    }
+    let made = api.post("/tags/", tagvico.js.obj(body))?
+    tagvico.js.obj([("ok", tagvico.js.yes(true)), ("tag", tag(api, tagvico.js.n(made, "id"))?)])
+}
+
+pub fn update_tag(api: tagvico.paperless.Api, id: i64, patch: std.json.Value) -> std.json.Value needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+    let body: Vec<(str, std.json.Value)> = []
+    if tagvico.js.has(patch, "name") {
+        let raw = tagvico.js.s(patch, "name")
+        let name = raw.trim()
+        if name.is_empty() { fail tagvico.Fault.bad("Tag name cannot be empty") }
+        body.push(("name", tagvico.js.text(tagvico.text.clip(name, 128))))
+    }
+    for (from, to) in [("color", "color"), ("textColor", "text_color")] {
+        if tagvico.js.has(patch, from) { body.push((to.clone(), tagvico.js.text(tagvico.text.clip(tagvico.js.s(patch, from), 32)))) }
+    }
+    if body.is_empty() { fail tagvico.Fault.bad("No supported tag fields were requested") }
+    let before = tag(api, id)?
+    let _ = api.patch("/tags/$id/", tagvico.js.obj(body))?
+    tagvico.js.obj([("ok", tagvico.js.yes(true)), ("tagId", tagvico.js.num(id)), ("before", before), ("after", tag(api, id)?)])
+}
+
+/// Deletes only the tag the person saw: same name, same number of documents.
+pub fn delete_tag(api: tagvico.paperless.Api, id: i64, name: str, documents: i64) -> std.json.Value needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+    let before = tag(api, id)?
+    let now = tagvico.js.s(before, "name")
+    let count = tagvico.js.n(before, "documentCount")
+    if !(now == name) || count != documents {
+        fail tagvico.Fault.bad("Tag changed after approval: expected “$name” with $documents linked documents, found “$now” with $count. Review the deletion again.")
+    }
+    api.delete("/tags/$id/")?
+    tagvico.js.obj([("ok", tagvico.js.yes(true)), ("tagId", tagvico.js.num(id)), ("deleted", before)])
+}
