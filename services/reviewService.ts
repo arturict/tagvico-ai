@@ -84,7 +84,6 @@ interface StageSuggestionOptions {
   originalData?: JsonRecord;
   content?: string;
 }
-interface CustomFieldEntry { name: string; value: unknown }
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 function isEnabled(value: unknown) {
@@ -318,19 +317,6 @@ async function listPendingSuggestions(limit = 50) {
   return rows.map(parseSuggestion);
 }
 
-function customFieldEntries(raw: unknown): CustomFieldEntry[] {
-  if (!raw || typeof raw !== 'object') return [];
-  const entries: CustomFieldEntry[] = [];
-  for (const [key, value] of Object.entries(raw)) {
-    if (!value || typeof value !== 'object') continue;
-    const record = value as JsonRecord;
-    const name = cleanText(record.field_name || record.name || key);
-    if (!name || record.value === undefined) continue;
-    entries.push({ name, value: record.value });
-  }
-  return entries;
-}
-
 /**
  * Convert a stored, name-oriented proposal into the Paperless PATCH payload.
  * This is deliberately called only after a reviewer presses Apply.
@@ -349,7 +335,8 @@ async function materializeProposal(documentId: number, proposal: JsonRecord = {}
   }
 
   if (hasOwn(proposal, 'created') && cleanText(proposal.created)) {
-    updateData.created = paperlessService.normalizeDocumentDate(cleanText(proposal.created));
+    const created = paperlessService.normalizeDocumentDate(cleanText(proposal.created));
+    if (created) updateData.created = created;
   }
 
   if (hasOwn(proposal, 'document_type') && cleanText(proposal.document_type)) {
@@ -358,30 +345,13 @@ async function materializeProposal(documentId: number, proposal: JsonRecord = {}
   }
 
   if (hasOwn(proposal, 'custom_fields')) {
-    const liveFields = await customFieldsService.listFields();
-    const { valid } = customFieldsService.sanitize(liveFields, proposal.custom_fields);
-    const fieldsByName = new Map<string, JsonRecord>((liveFields || []).map((field: JsonRecord) => [String(field.name).toLowerCase(), field]));
-    const existing = await paperlessService.getExistingCustomFields(documentId);
-    const byId = new Map<number, JsonRecord>();
-
-    for (const current of existing || []) {
-      if (current && current.field !== undefined) byId.set(Number(current.field), current);
-    }
-    for (const entry of customFieldEntries(proposal.custom_fields)) {
-      const field = fieldsByName.get(entry.name.toLowerCase())
-        || await paperlessService.findExistingCustomField(entry.name);
-      if (!field?.id) continue;
-      let value;
-      if (Object.prototype.hasOwnProperty.call(valid, field.name)) {
-        value = valid[field.name];
-      } else {
-        const reason = customFieldsService.validateValue(field, entry.value);
-        if (reason) continue;
-        value = entry.value;
-      }
-      byId.set(Number(field.id), { field: field.id, value });
-    }
-    if (byId.size > 0) updateData.custom_fields = [...byId.values()];
+    const customFields = await customFieldsService.mergeSuggestions(
+      await customFieldsService.listFields(),
+      proposal.custom_fields,
+      await paperlessService.getExistingCustomFields(documentId),
+      (name: string) => paperlessService.findExistingCustomField(name)
+    );
+    if (customFields.length > 0) updateData.custom_fields = customFields;
   }
 
   if (hasOwn(proposal, 'correspondent') && cleanText(proposal.correspondent)) {

@@ -11,7 +11,7 @@ const controlledTaggingService = require('./controlledTaggingService');
 const customFieldsService = require('./customFieldsService');
 const ownerProfileService = require('./ownerProfileService');
 
-interface SourceDocument { id: number; title: string; created?: string; owner?: number }
+interface SourceDocument { id: number; title: string; created?: string; owner?: number | null; custom_fields?: Array<{ field: number; value: unknown }> }
 interface Analysis {
   document: {
     held_for_review?: string[];
@@ -34,7 +34,6 @@ interface DocumentUpdate {
   language?: string;
   owner?: number;
 }
-interface NamedResource { name: string }
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
@@ -95,84 +94,14 @@ async function buildUpdateData(analysis: Analysis, doc: SourceDocument, content 
   
   // Only process custom fields if custom fields detection is activated and not held
   if (config.limitFunctions?.activateCustomFields !== 'no' && analysis.document.custom_fields && !heldFields.includes('custom_fields')) {
-    const customFields = analysis.document.custom_fields;
-    const processedFields = [];
-
-    // Discover the live field list so we can validate model output against
-    // the declared Paperless type. Failures here are non-fatal — the
-    // legacy lookup-by-name path is still used as a fallback.
-    let liveFields = [];
-    try {
-      liveFields = await customFieldsService.listFields();
-    } catch (error) {
-      console.warn('[WARN] Custom field discovery failed, continuing with legacy lookup:', errorMessage(error));
-    }
-
-    // Validate + drop invalid values. The model output is sanitized
-    // against the live type list first; whatever passes is then turned
-    // into a Paperless-friendly { field, value } array. Values for
-    // fields the discovery step didn't return (e.g. legacy / unknown)
-    // fall through to the existing name lookup.
-    const { dropped: sanitizedDropped } = customFieldsService.sanitize(
-      liveFields,
-      customFields
+    const existing = doc.custom_fields || await paperlessService.getExistingCustomFields(doc.id);
+    const customFields = await customFieldsService.mergeSuggestions(
+      await customFieldsService.listFields(),
+      analysis.document.custom_fields,
+      existing,
+      (name: string) => paperlessService.findExistingCustomField(name)
     );
-    if (sanitizedDropped.length > 0) {
-      console.warn(
-        `[WARN] Dropped ${sanitizedDropped.length} custom field(s) that did not match their declared type`
-      );
-    }
-
-    // Get existing custom fields
-    const existingFields = await paperlessService.getExistingCustomFields(doc.id);
-    console.log(`[DEBUG] Found existing fields:`, existingFields);
-
-    // Keep track of which fields we've processed to avoid duplicates
-    const processedFieldIds = new Set();
-
-    // First, add any new/updated fields
-    for (const key in customFields) {
-      const customField = customFields[key];
-
-      if (!customField.field_name || !customField.value?.trim()) {
-        console.log(`[DEBUG] Skipping empty/invalid custom field`);
-        continue;
-      }
-
-      const fieldDetails = await paperlessService.findExistingCustomField(customField.field_name);
-      if (fieldDetails?.id) {
-        const trimmedValue = customField.value.trim();
-        const liveField = liveFields.find(
-          (f: NamedResource) => String(f.name).toLowerCase() === String(fieldDetails.name).toLowerCase()
-        );
-        if (liveField) {
-          // Re-check the value against the declared type after trimming.
-          const reason = customFieldsService.validateValue(liveField, trimmedValue);
-          if (reason) {
-            console.warn(
-              `[WARN] Custom field "${liveField.name}" value rejected: ${reason}`
-            );
-            continue;
-          }
-        }
-        processedFields.push({
-          field: fieldDetails.id,
-          value: trimmedValue
-        });
-        processedFieldIds.add(fieldDetails.id);
-      }
-    }
-
-    // Then add any existing fields that weren't updated
-    for (const existingField of existingFields) {
-      if (!processedFieldIds.has(existingField.field)) {
-        processedFields.push(existingField);
-      }
-    }
-
-    if (processedFields.length > 0) {
-      updateData.custom_fields = processedFields;
-    }
+    if (customFields.length > 0) updateData.custom_fields = customFields;
   } else if (heldFields.includes('custom_fields')) {
     console.log('[DEBUG] Custom fields held for review, skipping auto-apply');
   }

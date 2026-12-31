@@ -58,7 +58,7 @@ test('review suggestions apply and reject by durable suggestion id', () => {
         getOrCreateDocumentType: async () => ({ id: 12 }),
         getExistingCustomFields: async () => [],
         findExistingCustomField: async (name) => name === 'Cost center'
-          ? { id: 13, name: 'Cost center', type: 'string' }
+          ? { id: 13, name: 'Cost center', data_type: 'string' }
           : null,
         normalizeDocumentDate: (value) => value === '10.07.2026' ? '2026-07-10' : value,
         getUsers: async () => []
@@ -78,16 +78,7 @@ test('review suggestions apply and reject by durable suggestion id', () => {
       loaded: true,
       exports: { processSuggestions: async () => ({ tagIds: [9], errors: [] }) }
     };
-    require.cache[customFieldsPath] = {
-      id: customFieldsPath,
-      filename: customFieldsPath,
-      loaded: true,
-      exports: {
-        listFields: async () => [],
-        sanitize: () => ({ valid: {}, dropped: [] }),
-        validateValue: (field, value) => field.type === 'string' && typeof value === 'string' ? null : 'invalid'
-      }
-    };
+    require(customFieldsPath).listFields = async () => [];
 
     const model = require(modelPath);
     const review = require(path.join(root, 'dist/services/reviewService.js'));

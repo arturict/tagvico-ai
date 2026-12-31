@@ -118,12 +118,14 @@ function parseCurrencyAmount(value: unknown): number | null {
   const lastDot = cleaned.lastIndexOf('.');
   const lastComma = cleaned.lastIndexOf(',');
   let normalized;
-  if (lastDot === -1 && lastComma === -1) {
-    normalized = cleaned;
-  } else if (lastDot > lastComma) {
-    normalized = cleaned.replace(/,/g, '');
+  if (lastDot !== -1 && lastComma !== -1) {
+    normalized = lastDot > lastComma ? cleaned.replace(/,/g, '') : cleaned.replace(/\./g, '').replace(',', '.');
   } else {
-    normalized = cleaned.replace(/\./g, '').replace(',', '.');
+    // Only one kind of mark. Money has no third decimal, so "1.234" and
+    // "1,234,567" are thousands and "12,34" is a decimal.
+    normalized = /^[-+]?[1-9]\d{0,2}([.,]\d{3})+$/.test(cleaned)
+      ? cleaned.replace(/[.,]/g, '')
+      : cleaned.replace(',', '.');
   }
   const parsed = Number(normalized);
   return Number.isFinite(parsed) ? parsed : null;
@@ -162,12 +164,16 @@ function parseLocalizedDate(value: unknown): string | null {
     if (month >= 1 && month <= 12) return formatIsoDate(year, month, day);
   }
 
-  // "2026-03-12" / ISO
-  if (!Number.isNaN(Date.parse(trimmed))) {
-    const d = new Date(trimmed);
-    if (!Number.isNaN(d.getTime())) {
-      return formatIsoDate(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
-    }
+  // "2026-03-12", with or without a time. The written day counts, whatever the
+  // time zone of this machine.
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/);
+  if (isoMatch) return formatIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+
+  // "March 12, 2026" is read as local midnight, so read it back the same way.
+  // Without a year in the text, Date.parse would make one up.
+  const parsed = new Date(trimmed);
+  if (/\d{4}/.test(trimmed) && !Number.isNaN(parsed.getTime())) {
+    return formatIsoDate(parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate());
   }
 
   return null;
@@ -175,7 +181,7 @@ function parseLocalizedDate(value: unknown): string | null {
 
 function formatIsoDate(year: number, month: number, day: number): string | null {
   if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return null;
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
   const mm = String(month).padStart(2, '0');
   const dd = String(day).padStart(2, '0');
   return `${year}-${mm}-${dd}`;

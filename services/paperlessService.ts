@@ -1,6 +1,6 @@
 // services/paperlessService.js
 import axios from 'axios';
-import { PAPERLESS_ACCEPT } from './paperlessApi';
+import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
  
 const config = require('../config/config');
  
@@ -8,15 +8,18 @@ const triggerTagPolicy = require('./triggerTagPolicy');
 import { parse, isValid, parseISO, format } from 'date-fns';
  
 const { compareMetadata } = require('./metadataDiff');
- 
-const ocrNormalizer = require('./ocrNormalizer');
 
 type AxiosClient = ReturnType<typeof axios.create>;
 interface NamedResource { id: number; name: string; [key: string]: unknown }
+interface ScannableDocument { id: number; title: string; created?: string; tags?: number[]; owner?: number | null }
 interface ProcessingOptions { restrictToExistingTags?: boolean; restrictToExistingCorrespondents?: boolean }
 interface DocumentUpdate { [key: string]: unknown; tags?: number[]; title?: string; created?: string; correspondent?: unknown }
 const MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024;
 const PAPERLESS_REQUEST_TIMEOUT_MS = 15_000;
+// Names are small, so one page can hold many. Documents stay at 100 because
+// Paperless checks permissions for each one, which is slow on small servers.
+const NAMES_PAGE_SIZE = 250;
+const DOCUMENTS_PAGE_SIZE = 100;
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -54,27 +57,33 @@ class PaperlessService {
 
   initialize() {
     if (!this.client && config.paperless.apiUrl && config.paperless.apiToken) {
-      this.client = axios.create({
-        baseURL: config.paperless.apiUrl,
-        timeout: PAPERLESS_REQUEST_TIMEOUT_MS,
-        headers: {
-          'Authorization': `Token ${config.paperless.apiToken}`,
-          Accept: PAPERLESS_ACCEPT,
-          'Content-Type': 'application/json'
-        }
-      });
+      this.client = createPaperlessClient(config.paperless.apiUrl, config.paperless.apiToken, PAPERLESS_REQUEST_TIMEOUT_MS);
     }
   }
 
-  normalizeDocumentDate(value: unknown) {
-    let dateObject = parseISO(String(value || ''));
-    if (!isValid(dateObject)) dateObject = parse(String(value || ''), 'dd.MM.yyyy', new Date());
-    if (!isValid(dateObject)) dateObject = parse(String(value || ''), 'dd-MM-yyyy', new Date());
-    if (!isValid(dateObject)) {
-      console.warn(`[WARN] Invalid date format: ${value}, using fallback date: 01.01.1990`);
-      dateObject = new Date(1990, 0, 1);
+  /** The date as Paperless expects it, or null when the text is not a date. */
+  normalizeDocumentDate(value: unknown): string | null {
+    const text = String(value || '').trim();
+    for (const date of [parseISO(text), parse(text, 'dd.MM.yyyy', new Date()), parse(text, 'dd-MM-yyyy', new Date())]) {
+      if (isValid(date)) return format(date, 'yyyy-MM-dd');
     }
-    return format(dateObject, 'yyyy-MM-dd');
+    return null;
+  }
+
+  /**
+   * Every entry of a Paperless list. Throws when a page cannot be read, so a
+   * partial list is never mistaken for a complete one.
+   */
+  async listAll(path: string, params: Record<string, string | number> = {}): Promise<NamedResource[]> {
+    this.initialize();
+    if (!this.client) throw new Error('Paperless client not initialized');
+    const entries: NamedResource[] = [];
+    for (let page = 1; ; page += 1) {
+      const { data } = await this.client.get(path, { params: { page_size: NAMES_PAGE_SIZE, ...params, page } });
+      if (!Array.isArray(data?.results)) throw new Error(`Paperless returned an unexpected answer for ${path}`);
+      for (const entry of data.results) entries.push(entry);
+      if (!data.next) return entries;
+    }
   }
 
   async getThumbnailImage(documentId: number | string) {
@@ -94,11 +103,7 @@ class PaperlessService {
       return null;
     } catch (error) {
       console.error(`[ERROR] fetching thumbnail for document ${documentId}:`, errorMessage(error));
-      if (errorResponse(error)) {
-        console.log('[ERROR] status:', errorResponse(error).status);
-        console.log('[ERROR] headers:', errorResponse(error).headers);
-      }
-      return null; // Behalten Sie das return null bei, damit der Prozess weiterlaufen kann
+      return null; // Analysis goes on with the text alone.
     }
   }
 
@@ -116,71 +121,16 @@ class PaperlessService {
     this.lastTagRefresh = 0;
   }
 
-  // Lädt alle existierenden Tags
   async refreshTagCache() {
-      try {
-        console.log('[DEBUG] Refreshing tag cache...');
-        this.tagCache.clear();
-        let nextUrl: string | null = '/tags/';
-        while (nextUrl) {
-          const response: { data: { results: NamedResource[]; next: string | null } } = await this.client.get(nextUrl);
-
-          // Validate response structure
-          if (!response?.data?.results) {
-            console.error('[ERROR] Invalid response structure from API:', response?.data);
-            break;
-          }
-
-          response.data.results.forEach((tag: NamedResource) => {
-            this.tagCache.set(tag.name.toLowerCase(), tag);
-          });
-
-          // Fix: Extract only path and query from next URL to prevent HTTP downgrade
-          if (response.data.next) {
-            try {
-              const nextUrlObj: URL = new URL(response.data.next);
-              const baseUrlObj = new URL(this.client.defaults.baseURL ?? '');
-
-              // Extract path relative to baseURL to avoid double /api/ prefix
-              let relativePath: string = nextUrlObj.pathname;
-              if (baseUrlObj.pathname && baseUrlObj.pathname !== '/') {
-                // Remove the base path if it's included in the next URL path
-                relativePath = relativePath.replace(baseUrlObj.pathname, '');
-              }
-              // Ensure path starts with /
-              if (!relativePath.startsWith('/')) {
-                relativePath = '/' + relativePath;
-              }
-
-              nextUrl = relativePath + nextUrlObj.search;
-              console.log('[DEBUG] Next page URL:', nextUrl);
-            } catch (e) {
-              console.error('[ERROR] Failed to parse next URL:', errorMessage(e));
-              nextUrl = null;
-            }
-          } else {
-            nextUrl = null;
-          }
-        }
-        this.lastTagRefresh = Date.now();
-        console.log(`[DEBUG] Tag cache refreshed. Found ${this.tagCache.size} tags.`);
-      } catch (error) {
-        console.error('[ERROR] refreshing tag cache:', errorMessage(error));
-        throw error;
-      }
-    }
+    const tags = await this.listAll('/tags/');
+    this.tagCache = new Map(tags.map((tag) => [tag.name.toLowerCase(), tag]));
+    this.lastTagRefresh = Date.now();
+    console.log(`[DEBUG] Tag cache refreshed. Found ${this.tagCache.size} tags.`);
+  }
 
   async initializeWithCredentials(apiUrl: string, apiToken: string) {
-    this.client = axios.create({
-      baseURL: apiUrl,
-      timeout: PAPERLESS_REQUEST_TIMEOUT_MS,
-      headers: {
-        'Authorization': `Token ${apiToken}`,
-        Accept: PAPERLESS_ACCEPT,
-        'Content-Type': 'application/json'
-      }
-    });
-    
+    this.client = createPaperlessClient(apiUrl, apiToken, PAPERLESS_REQUEST_TIMEOUT_MS);
+
     // Test the connection against a versioned, authenticated endpoint. The API
     // root redirects to the HTML schema view, which rejects a strict versioned
     // Accept header with 406 and would report a healthy instance as broken.
@@ -220,17 +170,17 @@ class PaperlessService {
     }
   }
 
+  /**
+   * The custom-field values of a document. Throws when they cannot be read:
+   * Paperless replaces the whole list on every write, so an empty answer here
+   * would delete the values that are already there.
+   */
   async getExistingCustomFields(documentId: number | string) {
-    try {
-      const response = await this.client.get(`/documents/${documentId}/`);
-      console.log('[DEBUG] Document response custom fields:', response.data.custom_fields);
-      return response.data.custom_fields || [];
-    } catch (error) {
-      console.error(`[ERROR] fetching document ${documentId}:`, errorMessage(error));
-      return [];
-    }
+    this.initialize();
+    const response = await this.client.get(`/documents/${documentId}/`);
+    return response.data.custom_fields || [];
   }
-  
+
   async findExistingCustomField(fieldName: string) {
     const normalizedName = fieldName.toLowerCase();
     
@@ -261,88 +211,24 @@ class PaperlessService {
   }
 
   async refreshCustomFieldCache() {
-      try {
-        console.log('[DEBUG] Refreshing custom field cache...');
-        this.customFieldCache.clear();
-        let nextUrl: string | null = '/custom_fields/';
-        while (nextUrl) {
-          const response: { data: { results: NamedResource[]; next: string | null } } = await this.client.get(nextUrl);
+    const fields = await this.listAll('/custom_fields/');
+    this.customFieldCache = new Map(fields.map((field) => [field.name.toLowerCase(), field]));
+    this.lastCustomFieldRefresh = Date.now();
+    console.log(`[DEBUG] Custom field cache refreshed. Found ${this.customFieldCache.size} fields.`);
+  }
 
-          // Validate response structure
-          if (!response?.data?.results) {
-            console.error('[ERROR] Invalid response structure from API:', response?.data);
-            break;
-          }
-
-          response.data.results.forEach((field: NamedResource) => {
-            this.customFieldCache.set(field.name.toLowerCase(), field);
-          });
-
-          // Fix: Extract only path and query from next URL to prevent HTTP downgrade
-          if (response.data.next) {
-            try {
-              const nextUrlObj: URL = new URL(response.data.next);
-              const baseUrlObj = new URL(this.client.defaults.baseURL ?? '');
-
-              // Extract path relative to baseURL to avoid double /api/ prefix
-              let relativePath: string = nextUrlObj.pathname;
-              if (baseUrlObj.pathname && baseUrlObj.pathname !== '/') {
-                // Remove the base path if it's included in the next URL path
-                relativePath = relativePath.replace(baseUrlObj.pathname, '');
-              }
-              // Ensure path starts with /
-              if (!relativePath.startsWith('/')) {
-                relativePath = '/' + relativePath;
-              }
-
-              nextUrl = relativePath + nextUrlObj.search;
-              console.log('[DEBUG] Next page URL:', nextUrl);
-            } catch (e) {
-              console.error('[ERROR] Failed to parse next URL:', errorMessage(e));
-              nextUrl = null;
-            }
-          } else {
-            nextUrl = null;
-          }
-        }
-        this.lastCustomFieldRefresh = Date.now();
-        console.log(`[DEBUG] Custom field cache refreshed. Found ${this.customFieldCache.size} fields.`);
-      } catch (error) {
-        console.error('[ERROR] refreshing custom field cache:', errorMessage(error));
-        throw error;
-      }
-    }
-
-
-  async findExistingTag(tagName: string) {
-    const normalizedName = tagName.toLowerCase();
-    
-    // 1. Zuerst im Cache suchen
+  /** The tag with this name, or null when Paperless has none. Throws when Paperless cannot be asked. */
+  async findExistingTag(tagName: string): Promise<NamedResource | null> {
+    const normalizedName = tagName.trim().toLowerCase();
     const cachedTag = this.tagCache.get(normalizedName);
-    if (cachedTag) {
-      console.log(`[DEBUG] Found tag "${tagName}" in cache with ID ${cachedTag.id}`);
-      return cachedTag;
-    }
+    if (cachedTag) return cachedTag;
 
-    // 2. Direkte API-Suche
-    try {
-      const response = await this.client.get('/tags/', {
-        params: {
-          name__iexact: normalizedName  // Case-insensitive exact match
-        }
-      });
-
-      if (response.data.results.length > 0) {
-        const foundTag = response.data.results[0];
-        console.log(`[DEBUG] Found existing tag "${tagName}" via API with ID ${foundTag.id}`);
-        this.tagCache.set(normalizedName, foundTag);
-        return foundTag;
-      }
-    } catch (error) {
-      console.warn(`[ERROR] searching for tag "${tagName}":`, errorMessage(error));
-    }
-
-    return null;
+    this.initialize();
+    const response = await this.client.get('/tags/', { params: { name__iexact: normalizedName } });
+    const foundTag = response.data.results[0];
+    if (!foundTag) return null;
+    this.tagCache.set(normalizedName, foundTag);
+    return foundTag;
   }
 
   async createTagSafely(tagName: string) {
@@ -525,135 +411,39 @@ class PaperlessService {
     }
   }
 
-  async getTags() {
-    this.initialize();
-    if (!this.client) {
-      console.error('[DEBUG] Client not initialized');
+  async getTags({ throwOnError = false }: { throwOnError?: boolean } = {}) {
+    try {
+      return await this.listAll('/tags/', { ordering: 'name' });
+    } catch (error) {
+      console.error('[ERROR] fetching tags:', errorMessage(error));
+      if (throwOnError) throw error;
       return [];
     }
-
-    let tags: NamedResource[] = [];
-    let page = 1;
-    let hasMore = true;
-
-    while (hasMore) {
-      try {
-        const params = {
-          page,
-          page_size: 100,  // Maximale Seitengröße für effizientes Laden
-          ordering: 'name'  // Optional: Sortierung nach Namen
-        };
-
-        const response = await this.client.get('/tags/', { params });
-        
-        if (!response?.data?.results || !Array.isArray(response.data.results)) {
-          console.error(`[DEBUG] Invalid API response on page ${page}`);
-          break;
-        }
-
-        tags = tags.concat(response.data.results);
-        hasMore = response.data.next !== null;
-        page++;
-
-        console.log(
-          `[DEBUG] Fetched page ${page-1}, got ${response.data.results.length} tags. ` +
-          `[DEBUG] Total so far: ${tags.length}`
-        );
-
-        // Kleine Verzögerung um die API nicht zu überlasten
-        await new Promise(resolve => setTimeout(resolve, 100));
-
-      } catch (error) {
-        console.error(`[ERRRO] fetching tags page ${page}:`, errorMessage(error));
-        if (errorResponse(error)) {
-          console.error('[DEBUG] Response status:', errorResponse(error).status);
-          console.error('[DEBUG] Response data:', errorResponse(error).data);
-        }
-        break;
-      }
-    }
-
-    return tags;
   }
 
-  async getTagCount() {
+  // Asking for one entry with one field: the answer carries the total anyway,
+  // and a full page of documents would include their OCR text.
+  async countOf(path: string) {
     this.initialize();
     try {
-      const response = await this.client.get('/tags/', {
-        params: { count: true }
-      });
+      const response = await this.client.get(path, { params: { page_size: 1, fields: 'id' } });
       return response.data.count;
     } catch (error) {
-      console.error('[ERROR] fetching tag count:', errorMessage(error));
+      console.error(`[ERROR] counting ${path}:`, errorMessage(error));
       return 0;
     }
   }
 
-  async getCorrespondentCount() {
-    this.initialize();
-    try {
-      const response = await this.client.get('/correspondents/', {
-        params: { count: true }
-      });
-      return response.data.count;
-    } catch (error) {
-      console.error('[ERROR] fetching correspondent count:', errorMessage(error));
-      return 0;
-    }
-  }
+  async getTagCount() { return this.countOf('/tags/'); }
 
-  async getDocumentCount() {
-    this.initialize();
-    try {
-      const response = await this.client.get('/documents/', {
-        params: { count: true }
-      });
-      return response.data.count;
-    } catch (error) {
-      console.error('[ERROR] fetching document count:', errorMessage(error));
-      return 0;
-    }
-  }
+  async getCorrespondentCount() { return this.countOf('/correspondents/'); }
+
+  async getDocumentCount() { return this.countOf('/documents/'); }
 
   async listCorrespondentsNames({ throwOnError = false }: { throwOnError?: boolean } = {}) {
-    this.initialize();
-    let allCorrespondents: NamedResource[] = [];
-    let page = 1;
-    let hasNextPage = true;
-  
     try {
-      while (hasNextPage) {
-        const response = await this.client.get('/correspondents/', {
-          params: {
-            fields: 'id,name',
-            count: true,
-            page: page
-          }
-        });
-  
-        const { results, next } = response.data;
-        
-        // Füge die Ergebnisse der aktuellen Seite hinzu
-        allCorrespondents = allCorrespondents.concat(
-          results.map((correspondent: NamedResource) => ({
-            name: correspondent.name,
-            id: correspondent.id,
-            document_count: correspondent.document_count
-          }))
-        );
-  
-        // Prüfe, ob es eine nächste Seite gibt
-        hasNextPage = next !== null;
-        page++;
-  
-        // Optional: Füge eine kleine Verzögerung hinzu, um die API nicht zu überlasten
-        if (hasNextPage) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
-      }
-  
-      return allCorrespondents;
-  
+      const correspondents = await this.listAll('/correspondents/', { fields: 'id,name' });
+      return correspondents.map(({ id, name, document_count }) => ({ id, name, document_count }));
     } catch (error) {
       console.error('[ERROR] fetching correspondent names:', errorMessage(error));
       if (throwOnError) throw error;
@@ -662,40 +452,9 @@ class PaperlessService {
   }
 
   async listDocumentTypesNames({ throwOnError = false }: { throwOnError?: boolean } = {}) {
-    this.initialize();
-    let allDocumentTypes: NamedResource[] = [];
-    let page = 1;
-    let hasNextPage = true;
-  
     try {
-      while (hasNextPage) {
-        const response = await this.client.get('/document_types/', {
-          params: {
-            fields: 'id,name',
-            count: true,
-            page: page
-          }
-        });
-  
-        const { results, next } = response.data;
-        
-        allDocumentTypes = allDocumentTypes.concat(
-          results.map((docType: NamedResource) => ({
-            name: docType.name,
-            id: docType.id
-          }))
-        );
-  
-        hasNextPage = next !== null;
-        page++;
-  
-        if (hasNextPage) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
-      }
-  
-      return allDocumentTypes;
-  
+      const documentTypes = await this.listAll('/document_types/', { fields: 'id,name' });
+      return documentTypes.map(({ id, name }) => ({ id, name }));
     } catch (error) {
       console.error('[ERROR] fetching document type names:', errorMessage(error));
       if (throwOnError) throw error;
@@ -704,262 +463,62 @@ class PaperlessService {
   }
 
   async listTagNames() {
-    this.initialize();
-    let allTags: NamedResource[] = [];
-    let currentPage = 1;
-    let hasMorePages = true;
-  
     try {
-      while (hasMorePages) {
-        const response = await this.client.get('/tags/', {
-          params: {
-            fields: 'name',
-            count: true,
-            page: currentPage,
-            page_size: 100 // Sie können die Seitengröße nach Bedarf anpassen
-          }
-        });
-  
-        // Füge die Tags dieser Seite zum Gesamtergebnis hinzu
-        allTags = allTags.concat(
-          response.data.results.map((tag: NamedResource) => ({
-            name: tag.name,
-            document_count: tag.document_count
-          }))
-        );
-  
-        // Prüfe, ob es weitere Seiten gibt
-        hasMorePages = response.data.next !== null;
-        currentPage++;
-      }
-  
-      return allTags;
+      const tags = await this.listAll('/tags/');
+      return tags.map(({ name, document_count }) => ({ name, document_count }));
     } catch (error) {
-      console.error('[DEBUG] Error fetching tag names:', errorMessage(error));
+      console.error('[ERROR] fetching tag names:', errorMessage(error));
       return [];
     }
   }
-  
-  async getAllDocuments() {
+
+  /**
+   * Every document a scan may work on. Throws when a page or a configured tag
+   * cannot be read: without the ignore tags a scan would touch documents the
+   * user excluded.
+   */
+  async getAllDocuments(): Promise<ScannableDocument[]> {
     this.initialize();
-    if (!this.client) {
-      console.error('[DEBUG] Client not initialized');
-      return [];
-    }
-
-    let documents: Record<string, unknown>[] = [];
-    let page = 1;
-    let hasMore = true;
-    const triggerPolicy = triggerTagPolicy.getPolicy(process.env);
-    const shouldFilterByTags = triggerPolicy.filterActive;
-    const tagIds: number[] = [];
-    const ignoredTagIds: number[] = [];
-
-    if (config.ignoreTags) {
-      await this.ensureTagCache();
-      for (const tagName of String(config.ignoreTags).split(',').map((tag) => tag.trim()).filter(Boolean)) {
-        const ignored = await this.findExistingTag(tagName);
-        if (ignored?.id) ignoredTagIds.push(Number(ignored.id));
+    if (!this.client) throw new Error('Paperless client not initialized');
+    const tagIdsFor = async (names: string[]) => {
+      if (names.length) await this.ensureTagCache();
+      const ids: number[] = [];
+      for (const name of names) {
+        const tag = await this.findExistingTag(name);
+        if (tag) ids.push(Number(tag.id));
       }
-    }
+      return ids;
+    };
 
-    // Vorverarbeitung der Tags, wenn Filter aktiv ist
+    const ignored = new Set(await tagIdsFor(String(config.ignoreTags || '').split(',').map((tag) => tag.trim()).filter(Boolean)));
+    const triggerPolicy = triggerTagPolicy.getPolicy(process.env);
     if (triggerPolicy.fellBackToAllDocuments) {
       console.warn('[WARN] Trigger-tag filtering was enabled without tags. Scanning all eligible documents instead.');
     }
-
-    if (shouldFilterByTags) {
-      // Hole die Tag-IDs für die definierten Tags
-      await this.ensureTagCache();
-      
-      for (const tagName of triggerPolicy.tags) {
-        const tag = await this.findExistingTag(tagName);
-        if (tag) {
-          tagIds.push(tag.id);
-        }
-      }
-      
-      if (tagIds.length === 0) {
-        console.warn('[DEBUG] None of the specified tags were found');
+    const params: Record<string, string | number> = {
+      page_size: DOCUMENTS_PAGE_SIZE,
+      fields: 'id,title,created,added,tags,correspondent,owner'
+    };
+    if (triggerPolicy.filterActive) {
+      const triggerIds = await tagIdsFor(triggerPolicy.tags);
+      if (!triggerIds.length) {
+        console.warn('[WARN] None of the trigger tags exist in Paperless. Nothing to scan.');
         return [];
       }
-      
-      console.log('[DEBUG] Filtering documents for tag IDs:', tagIds);
+      params.tags__id__in = triggerIds.join(',');
     }
 
-    while (hasMore) {
-      try {
-        const params: Record<string, string | number> = {
-          page,
-          page_size: 100,
-          fields: 'id,title,created,added,tags,correspondent'
-        };
-
-        // Füge Tag-Filter hinzu, wenn Tags definiert sind
-        if (shouldFilterByTags && tagIds.length > 0) {
-          // Füge jeden Tag-ID als separaten Parameter hinzu
-          // Verwende tags__id__in für multiple Tag-Filterung
-          params.tags__id__in = tagIds.join(',');
-        }
-
-        const response = await this.client.get('/documents/', { params });
-        
-        if (!response?.data?.results || !Array.isArray(response.data.results)) {
-          console.error(`[DEBUG] Invalid API response on page ${page}`);
-          break;
-        }
-
-        documents = documents.concat(response.data.results.filter((document: { tags?: unknown[] }) => {
-          if (!ignoredTagIds.length || !Array.isArray(document.tags)) return true;
-          return !document.tags.some((tag: unknown) => ignoredTagIds.includes(Number(
-            typeof tag === 'object' && tag !== null && 'id' in tag ? tag.id : tag)));
-        }));
-        hasMore = response.data.next !== null;
-        page++;
-
-        console.log(
-          `[DEBUG] Fetched page ${page-1}, got ${response.data.results.length} documents. ` +
-          `[DEBUG] Total so far: ${documents.length}`
-        );
-
-        // Kleine Verzögerung um die API nicht zu überlasten
-        await new Promise(resolve => setTimeout(resolve, 100));
-
-      } catch (error) {
-        console.error(`[ERROR]  fetching documents page ${page}:`, errorMessage(error));
-        if (errorResponse(error)) {
-          console.error('[ERROR] Response status:', errorResponse(error).status);
-        }
-        break;
-      }
-    }
-
-    console.log(`[DEBUG] Finished fetching. Found ${documents.length} documents.`);
-    return documents;
-}
-
-  async getAllDocumentIds() {
-    /**
-     * Get all Document IDs from the Paperless API.
-     * 
-     * @returns    An array of all Document IDs.
-     * @throws     An error if the request fails.
-     * @note       This method is used to get all Document IDs for further processing.
-     */
-    this.initialize();
-    try {
-      const response = await this.client.get('/documents/', {
-        params: { 
-          page: 1,
-          page_size: 100,
-          fields: 'id',
-        }
-      });
-      return response.data.results.map((doc: { id: number }) => doc.id);
-    } catch (error) {
-      console.error('[ERROR] fetching document IDs:', errorMessage(error));
-      return [];
-    }
+    const documents = await this.listAll('/documents/', params) as unknown as ScannableDocument[];
+    const eligible = ignored.size
+      ? documents.filter((document) => !(document.tags || []).some((tag) => ignored.has(Number(tag))))
+      : documents;
+    console.log(`[DEBUG] Found ${eligible.length} documents.`);
+    return eligible;
   }
 
   async getAllDocumentIdsUnfiltered() {
-    this.initialize();
-    const ids: number[] = [];
-    let page = 1;
-    let hasMore = true;
-    while (hasMore) {
-      const response = await this.client.get('/documents/', { params: { page, page_size: 100, fields: 'id' } });
-      const results = Array.isArray(response.data?.results) ? response.data.results : [];
-      ids.push(...results.map((document: { id: unknown }) => Number(document.id)).filter(Number.isInteger));
-      hasMore = Boolean(response.data?.next);
-      page += 1;
-    }
-    return ids;
-  }
-
-  async getAllDocumentIdsScan() {
-    /**
-     * Get all Document IDs from the Paperless API.
-     * 
-     * @returns    An array of all Document IDs.
-     * @throws     An error if the request fails.
-     * @note       This method is used to get all Document IDs for further processing.
-     */
-    this.initialize();
-    if (!this.client) {
-      console.error('[DEBUG] Client not initialized');
-      return [];
-    }
-
-    let documents: Record<string, unknown>[] = [];
-    let page = 1;
-    let hasMore = true;
-    const triggerPolicy = triggerTagPolicy.getPolicy(process.env);
-    const shouldFilterByTags = triggerPolicy.filterActive;
-    const tagIds: number[] = [];
-
-    // Vorverarbeitung der Tags, wenn Filter aktiv ist
-    if (triggerPolicy.fellBackToAllDocuments) {
-      console.warn('[WARN] Trigger-tag filtering was enabled without tags. Scanning all eligible documents instead.');
-    }
-
-    if (shouldFilterByTags) {
-      // Hole die Tag-IDs für die definierten Tags
-      await this.ensureTagCache();
-      
-      for (const tagName of triggerPolicy.tags) {
-        const tag = await this.findExistingTag(tagName);
-        if (tag) {
-          tagIds.push(tag.id);
-        }
-      }
-      
-      if (tagIds.length === 0) {
-        console.warn('[DEBUG] None of the specified tags were found');
-        return [];
-      }
-      
-      console.log('[DEBUG] Filtering documents for tag IDs:', tagIds);
-    }
-
-    while (hasMore) {
-      try {
-        const params = {
-          page,
-          page_size: 100,
-          fields: 'id'
-        };
-
-        const response = await this.client.get('/documents/', { params });
-        
-        if (!response?.data?.results || !Array.isArray(response.data.results)) {
-          console.error(`[ERROR] Invalid API response on page ${page}`);
-          break;
-        }
-
-        documents = documents.concat(response.data.results);
-        hasMore = response.data.next !== null;
-        page++;
-
-        console.log(
-          `[DEBUG] Fetched page ${page-1}, got ${response.data.results.length} documents. ` +
-          `[DEBUG] Total so far: ${documents.length}`
-        );
-
-        // Kleine Verzögerung um die API nicht zu überlasten
-        await new Promise(resolve => setTimeout(resolve, 100));
-
-      } catch (error) {
-        console.error(`[ERROR] fetching documents page ${page}:`, errorMessage(error));
-        if (errorResponse(error)) {
-          console.error('[DEBUG] Response status:', errorResponse(error).status);
-        }
-        break;
-      }
-    }
-
-    console.log(`[DEBUG] Finished fetching. Found ${documents.length} documents.`);
-    return documents;
+    const documents = await this.listAll('/documents/', { page_size: DOCUMENTS_PAGE_SIZE, fields: 'id' });
+    return documents.map((document) => Number(document.id)).filter(Number.isInteger);
   }
 
   async getCorrespondentNameById(correspondentId: number) {
@@ -979,46 +538,6 @@ class PaperlessService {
     }
   }
   
-  async getTagNameById(tagId: number) {
-    /**
-     * Get the Name of a Tag by its ID.
-     *
-     * @param   id  The id of the tag.
-     * @returns    The name of the tag.
-     */
-    this.initialize();
-    try {
-      const response = await this.client.get(`/tags/${tagId}/`);
-      return response.data.name;
-    } catch (error) {
-      console.error(`[ERROR] fetching tag name for ID ${tagId}:`, errorMessage(error));
-      return null;
-    }
-  }
-
-  async getDocumentsWithTitleTagsCorrespondentCreated () {
-    /**
-     * Get all documents with metadata (title, tags, correspondent, created date).
-     * 
-     * @returns    An array of documents with metadata.
-     * @throws     An error if the request fails.
-     * @note       This method is used to get all documents with metadata for further processing 
-     */
-    
-    this.initialize();
-    try {
-      const response = await this.client.get('/documents/', {
-        params: {
-          fields: 'id,title,tags,correspondent,created'
-        }
-      });
-      return response.data.results;
-    } catch (error) {
-      console.error('[ERROR] fetching documents with metadata:', errorMessage(error));
-      return [];
-    }
-  }
-
   // Aktualisierte getDocuments Methode
   async getDocuments() {
     return this.getAllDocuments();
@@ -1028,22 +547,6 @@ class PaperlessService {
     this.initialize();
     const response = await this.client.get(`/documents/${documentId}/`);
     return response.data.content;
-  }
-
-  /**
-   * Like getDocumentContent, but also returns a `normalized` copy of the
-   * OCR text suitable for matching / tagging. The original spelling is
-   * always preserved so the field can be safely written back to
-   * Paperless if needed.
-   *
-   * @param {number|string} documentId
-   * @param {string} [locale] - Locale hint for the normalizer (e.g. "de-CH").
-   * @returns {Promise<{ content: string, normalized: string, locale: string }>}
-   */
-  async getDocumentContentNormalized(documentId: number | string, locale?: string) {
-    const content = await this.getDocumentContent(documentId);
-    const { original, normalized } = ocrNormalizer.normalize(content, locale);
-    return { content: original, normalized, locale: locale || '' };
   }
 
   async getDocument(documentId: number | string) {
@@ -1057,219 +560,44 @@ class PaperlessService {
     }
   }
 
-  async searchForCorrespondentById(id: number) {
+  /** Exact name lookup, ignoring case. A partial search would only see its first page. */
+  async findByName(path: string, name: string): Promise<{ id: number; name: string } | null> {
+    this.initialize();
+    const response = await this.client.get(path, { params: { name__iexact: name } });
+    const match = response.data.results[0];
+    return match ? { id: match.id, name: match.name } : null;
+  }
+
+  /** Create an entry, or return the one another process created in the meantime. */
+  async createNamed(path: string, values: { name: string; [key: string]: unknown }): Promise<{ id: number; name: string }> {
     try {
-      const response = await this.client.get('/correspondents/', {
-          params: {
-              id: id
-          }
-      });
-
-      const results = response.data.results;
-      
-      if (results.length === 0) {
-          console.log(`[DEBUG] No correspondent with "${id}" found`);
-          return null;
-      }
-      
-      if (results.length > 1) {
-          console.log(`[DEBUG] Multiple correspondents found:`);
-          results.forEach((c: NamedResource) => {
-              console.log(`- ID: ${c.id}, Name: ${c.name}`);
-          });
-          return results;
-      }
-
-      // Genau ein Ergebnis gefunden
-      return {
-          id: results[0].id,
-          name: results[0].name
-      };
-
-  } catch (error) {
-      console.error('[ERROR] while seraching for existing correspondent:', errorMessage(error));
+      const response = await this.client.post(path, values);
+      console.log(`[DEBUG] Created ${path} entry with ID ${response.data.id}`);
+      return response.data;
+    } catch (error) {
+      const existing = errorResponse(error).status === 400 ? await this.findByName(path, values.name) : null;
+      if (existing) return existing;
       throw error;
+    }
   }
-}
-
-async searchForExistingCorrespondent(correspondent: string) {
-  try {
-      const response = await this.client.get('/correspondents/', {
-          params: {
-              name__icontains: correspondent
-          }
-      });
-
-      const results = response.data.results;
-      
-      if (results.length === 0) {
-          console.log(`[DEBUG] No correspondent with name "${correspondent}" found`);
-          return null;
-      }
-      
-      // Check for exact match in the results - thanks to @skius for the hint!
-      const exactMatch = results.find((c: NamedResource) => c.name.toLowerCase() === correspondent.toLowerCase());
-      if (exactMatch) {
-          console.log(`[DEBUG] Found exact match for correspondent "${correspondent}" with ID ${exactMatch.id}`);
-          return {
-              id: exactMatch.id,
-              name: exactMatch.name
-          };
-      }
-
-      // No exact match found, return null
-      console.log(`[DEBUG] No exact match found for "${correspondent}"`);
-      return null;
-
-  } catch (error) {
-      console.error('[ERROR] while searching for existing correspondent:', errorMessage(error));
-      throw error;
-  }
-}
 
   async getOrCreateCorrespondent(name: string, options: ProcessingOptions = {}) {
-    this.initialize();
-    
-    // Check if we should restrict to existing correspondents
-    // Explicitly check options first, then env var
-    const restrictToExistingCorrespondents = options.restrictToExistingCorrespondents === true || 
-                                           (options.restrictToExistingCorrespondents === undefined && 
-                                            process.env.RESTRICT_TO_EXISTING_CORRESPONDENTS === 'yes');
-    
-    console.log(`[DEBUG] Processing correspondent with restrictToExistingCorrespondents=${restrictToExistingCorrespondents}`);
-  
-    try {
-        // Search for the correspondent
-        const existingCorrespondent = await this.searchForExistingCorrespondent(name);
-        console.log("[DEBUG] Response Correspondent Search: ", existingCorrespondent);
-    
-        if (existingCorrespondent) {
-            console.log(`[DEBUG] Found existing correspondent "${name}" with ID ${existingCorrespondent.id}`);
-            return existingCorrespondent;
-        }
-        
-        // If we're restricting to existing correspondents and none was found, return null
-        if (restrictToExistingCorrespondents) {
-            console.log(`[DEBUG] Correspondent "${name}" does not exist and restrictions are enabled, returning null`);
-            return null;
-        }
-    
-        // Create new correspondent only if restrictions are not enabled
-        try {
-            const createResponse = await this.client.post('/correspondents/', { 
-                name: name 
-            });
-            console.log(`[DEBUG] Created new correspondent "${name}" with ID ${createResponse.data.id}`);
-            return createResponse.data;
-        } catch (createError) {
-            if (errorResponse(createError)?.status === 400 &&
-                String(errorResponse(createError).data?.error ?? '').includes('unique constraint')) {
-              
-                // Race condition check - another process might have created it
-                const retryResponse = await this.client.get('/correspondents/', {
-                    params: { name: name }
-                });
-              
-                const justCreatedCorrespondent = retryResponse.data.results.find(
-                    (c: NamedResource) => c.name.toLowerCase() === name.toLowerCase()
-                );
-              
-                if (justCreatedCorrespondent) {
-                    console.log(`[DEBUG] Retrieved correspondent "${name}" after constraint error with ID ${justCreatedCorrespondent.id}`);
-                    return justCreatedCorrespondent;
-                }
-            }
-            throw createError;
-        }
-    } catch (error) {
-        console.error(`[ERROR] Failed to process correspondent "${name}":`, errorMessage(error));
-        throw error;
-    }
-}
-
-async searchForExistingDocumentType(documentType: string) {
-  try {
-      const response = await this.client.get('/document_types/', {
-          params: {
-              name__icontains: documentType
-          }
-      });
-
-      const results = response.data.results;
-      
-      if (results.length === 0) {
-          console.log(`[DEBUG] No document type with name "${documentType}" found`);
-          return null;
-      }
-      
-      // Check for exact match in the results
-      const exactMatch = results.find((dt: NamedResource) => dt.name.toLowerCase() === documentType.toLowerCase());
-      if (exactMatch) {
-          console.log(`[DEBUG] Found exact match for document type "${documentType}" with ID ${exactMatch.id}`);
-          return {
-              id: exactMatch.id,
-              name: exactMatch.name
-          };
-      }
-
-      // No exact match found, return null
-      console.log(`[DEBUG] No exact match found for "${documentType}"`);
+    const restricted = options.restrictToExistingCorrespondents
+      ?? process.env.RESTRICT_TO_EXISTING_CORRESPONDENTS === 'yes';
+    const existing = await this.findByName('/correspondents/', name);
+    if (existing) return existing;
+    if (restricted) {
+      console.log('[DEBUG] The suggested correspondent does not exist and new ones are not allowed.');
       return null;
-
-  } catch (error) {
-      console.error('[ERROR] while searching for existing document type:', errorMessage(error));
-      throw error;
+    }
+    return this.createNamed('/correspondents/', { name });
   }
-}
 
-async getOrCreateDocumentType(name: string) {
-  this.initialize();
-  
-  try {
-      // Suche nach existierendem document_type
-      const existingDocType = await this.searchForExistingDocumentType(name);
-      console.log("[DEBUG] Response Document Type Search: ", existingDocType);
-  
-      if (existingDocType) {
-          console.log(`[DEBUG] Found existing document type "${name}" with ID ${existingDocType.id}`);
-          return existingDocType;
-      }
-  
-      // Erstelle neuen document_type
-      try {
-          const createResponse = await this.client.post('/document_types/', { 
-              name: name,
-              matching_algorithm: 1, // 1 = ANY
-              match: "",  // Optional: Kann später angepasst werden
-              is_insensitive: true
-          });
-          console.log(`[DEBUG] Created new document type "${name}" with ID ${createResponse.data.id}`);
-          return createResponse.data;
-      } catch (createError) {
-          if (errorResponse(createError)?.status === 400 &&
-              String(errorResponse(createError).data?.error ?? '').includes('unique constraint')) {
-            
-              // Race condition check
-              const retryResponse = await this.client.get('/document_types/', {
-                  params: { name: name }
-              });
-            
-              const justCreatedDocType = retryResponse.data.results.find(
-                  (dt: NamedResource) => dt.name.toLowerCase() === name.toLowerCase()
-              );
-            
-              if (justCreatedDocType) {
-                  console.log(`[DEBUG] Retrieved document type "${name}" after constraint error with ID ${justCreatedDocType.id}`);
-                  return justCreatedDocType;
-              }
-          }
-          throw createError;
-      }
-  } catch (error) {
-      console.error(`[ERROR] Failed to process document type "${name}":`, errorMessage(error));
-      throw error;
+  async getOrCreateDocumentType(name: string) {
+    const existing = await this.findByName('/document_types/', name);
+    // matching_algorithm 1 = "any word"
+    return existing || this.createNamed('/document_types/', { name, matching_algorithm: 1, match: '', is_insensitive: true });
   }
-}
 
   async removeUnusedTagsFromDocument(documentId: number | string, keepTagIds: number[]) {
     this.initialize();
@@ -1346,18 +674,6 @@ async getOrCreateDocumentType(name: string) {
         return null;
     }
 }
-  //Remove if not needed?
-  async getOwnerOfDocument(documentId: number | string) {
-    this.initialize();
-    try {
-      const response = await this.client.get(`/documents/${documentId}/`);
-      return response.data.owner;
-    } catch (error) {
-      console.error(`[ERROR] fetching owner of document ${documentId}:`, errorMessage(error));
-      return null;
-    }
-  }
-
   // Checks if the document is accessable by the current user
   async getPermissionOfDocument(documentId: number | string) {
     this.initialize();
@@ -1441,7 +757,7 @@ async getOrCreateDocumentType(name: string) {
     } catch (error) {
       return {
         ok: false,
-        error: `PATCH failed: ${errorMessage(error)}`,
+        error: `PATCH failed: ${paperlessErrorMessage(error)}`,
         status: errorResponse(error)?.status
       };
     }
@@ -1461,75 +777,46 @@ async getOrCreateDocumentType(name: string) {
     return { ok: true, before, after, diff };
   }
 
-  async updateDocument(documentId: number | string, updates: DocumentUpdate) {
+  /**
+   * Write metadata without removing anything the document already has: tags are
+   * added and an existing correspondent stays. Returns the updated document, or
+   * null when Paperless did not accept the write (it throws with `throwOnError`).
+   *
+   * `current` is the document as just read, for callers that already have it.
+   */
+  async updateDocument(
+    documentId: number | string,
+    updates: DocumentUpdate,
+    { current, throwOnError = false }: { current?: DocumentUpdate; throwOnError?: boolean } = {}
+  ) {
     this.initialize();
-    if (!this.client) return;
+    if (!this.client) {
+      if (throwOnError) throw new Error('Paperless client not initialized');
+      return null;
+    }
     try {
-      const currentDoc = await this.getDocument(documentId);
-      
-      if (updates.tags) {
-        console.log(`[DEBUG] Current tags for document ${documentId}:`, currentDoc.tags);
-        console.log(`[DEBUG] Adding new tags:`, updates.tags);
-        console.log(`[DEBUG] Current correspondent:`, currentDoc.correspondent);
-        console.log(`[DEBUG] New correspondent:`, updates.correspondent);
-                
-        const combinedTags = [...new Set([...currentDoc.tags, ...updates.tags])];
-        updates.tags = combinedTags;
-        
-        console.log(`[DEBUG] Combined tags:`, combinedTags);
-      }
-
-      if (currentDoc.correspondent && updates.correspondent) {
-        console.log('[DEBUG] Document already has a correspondent, keeping existing one:', currentDoc.correspondent);
-        delete updates.correspondent;
-      }
-
-      let updateData: DocumentUpdate;
-      try {
-        if (updates.created) {
-          updateData = {
-            ...updates,
-            created: this.normalizeDocumentDate(updates.created),
-          };
-        } else {
-          updateData = { ...updates };
+      const before = current || await this.getDocument(documentId);
+      const patch: DocumentUpdate = { ...updates };
+      if (patch.tags) patch.tags = [...new Set([...(before.tags || []), ...patch.tags])];
+      if (before.correspondent && patch.correspondent) delete patch.correspondent;
+      if (patch.created !== undefined) {
+        const created = this.normalizeDocumentDate(patch.created);
+        if (created) patch.created = created;
+        else {
+          console.warn(`[WARN] The suggested date for document ${documentId} is not a date. Keeping the current one.`);
+          delete patch.created;
         }
-      } catch (error) {
-        console.warn('[WARN] Error parsing date:', errorMessage(error));
-        console.warn('[DEBUG] Received Date:', updates);
-        updateData = {
-          ...updates,
-          created: format(new Date(1990, 0, 1), 'yyyy-MM-dd'),
-        };
       }
-
-      // // Handle custom fields update
-      // if (updateData.custom_fields) {
-      //   console.log('[DEBUG] Custom fields update detected');
-      //   try {
-      //     // First, delete existing custom fields
-      //     console.log(`[DEBUG] Deleting existing custom fields for document ${documentId}`);
-      //     await this.client.delete(`/documents/${documentId}/custom_fields/`);
-      //   } catch (error) {
-      //     // If deletion fails, try updating with empty array first
-      //     console.warn('[WARN] Could not delete custom fields, trying to clear them:', errorMessage(error));
-      //     await this.client.patch(`/documents/${documentId}/`, { custom_fields: [] });
-      //   }
-      // }
-      
-      // Validate title length before sending to API
-      if (updateData.title && updateData.title.length > 128) {
-        updateData.title = updateData.title.substring(0, 124) + '…';
+      if (patch.title && patch.title.length > 128) {
+        patch.title = `${patch.title.substring(0, 124)}…`;
         console.warn(`[WARN] Title truncated to 128 characters for document ${documentId}`);
       }
-      
-      console.log('[DEBUG] Final update data:', updateData);
-      await this.client.patch(`/documents/${documentId}/`, updateData);
-      console.log(`[SUCCESS] Updated document ${documentId} with:`, updateData);
-      return await this.getDocument(documentId);
+      const response = await this.client.patch(`/documents/${documentId}/`, patch);
+      console.log(`[SUCCESS] Updated document ${documentId}: ${Object.keys(patch).join(', ')}`);
+      return response.data?.id ? response.data : await this.getDocument(documentId);
     } catch (error) {
-      console.log(error);
-      console.error(`[ERROR] updating document ${documentId}:`, errorMessage(error));
+      console.error(`[ERROR] updating document ${documentId}:`, paperlessErrorMessage(error));
+      if (throwOnError) throw new Error(`Paperless did not accept the update: ${paperlessErrorMessage(error)}`, { cause: error });
       return null;
     }
   }
