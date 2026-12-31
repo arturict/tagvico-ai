@@ -1,0 +1,80 @@
+name: Blood version (pre-alpha)
+
+# Builds and tests blood/ only. It has no write permission and no registry sign-in, so it cannot
+# publish an image or a release.
+on:
+  pull_request:
+    paths: &paths
+      - 'blood/**'
+      - 'tests/contract/**'
+      - 'tests/single-writer.test.js'
+      - 'models/document.ts'
+      - 'scripts/single-writer.js'
+      - 'scripts/start-production.js'
+      - 'scripts/switch-version.sh'
+      - 'docker-compose.blood.yml'
+      - 'docker-compose.e2e.yml'
+      - '.github/workflows/blood.yml'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAGVICO_E2E_PAPERLESS_PORT: '4311'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build with the pinned compiler
+        run: |
+          docker build -f blood/Dockerfile --target build -t blood-build .
+          docker build -f blood/Dockerfile -t tagvico-blood .
+          mkdir -p blood/target
+          docker run --rm --entrypoint cat blood-build /work/tagvico > blood/target/tagvico
+          chmod +x blood/target/tagvico
+
+      - name: Blood tests
+        run: docker run --rm blood-build /opt/blood/blood test
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Build the current version
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Start the throwaway Paperless
+        run: docker compose -f docker-compose.e2e.yml up -d --wait paperless-ngx
+
+      - name: Same checks for both versions
+        run: |
+          wait_for() { timeout 90 sh -c "until curl -sf http://localhost:$1/health; do sleep 1; done"; echo; }
+          docker run -d --name blood --network host -e TAGVICO_AI_PORT=4310 -e ALLOW_REMOTE_SETUP=yes tagvico-blood
+          wait_for 4310
+          CONTRACT_BASE_URL=http://localhost:4310 node --test tests/contract/contract.test.mjs || { docker logs blood; exit 1; }
+          docker stop blood
+          TAGVICO_AI_PORT=4312 TAGVICO_DATA_DIR="$RUNNER_TEMP/node-data" ALLOW_REMOTE_SETUP=yes NODE_ENV=production node scripts/start-production.js > "$RUNNER_TEMP/node.log" 2>&1 &
+          wait_for 4312
+          CONTRACT_BASE_URL=http://localhost:4312 node --test tests/contract/contract.test.mjs || { tail -n 100 "$RUNNER_TEMP/node.log"; exit 1; }
+          pkill -TERM -f scripts/start-production.js
+
+      # In the same Debian the binary was built on.
+      - name: Change between the versions and keep them apart
+        run: >
+          docker run --rm --init --network host -v "$PWD:/work" -w /work node:24.24-trixie-slim
+          sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends libsqlite3-0 >/dev/null && node --test tests/contract/switch.test.mjs'
