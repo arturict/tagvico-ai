@@ -189,7 +189,10 @@ const login = await responseJson(await request('/api/auth/login', { method: 'POS
 assert.equal(login.response.status, 200, JSON.stringify(login.body));
 const cookie = login.response.headers.get('set-cookie')?.split(';')[0];
 assert.ok(cookie?.startsWith('jwt='));
-const authenticatedHeaders = { ...headers, cookie };
+// What a page carries: every change says for which Paperless connection it was made.
+const opened = await responseJson(await request('/api/paperless-connection', { headers: { cookie } }));
+assert.equal(opened.body.status, 'ok', JSON.stringify(opened.body));
+const authenticatedHeaders = { ...headers, cookie, 'x-tagvico-connection': opened.body.connection };
 
 const settings = await responseJson(await request('/api/settings/v3', { headers: { cookie } }));
 assert.equal(settings.response.status, 200, JSON.stringify(settings.body));
@@ -435,6 +438,31 @@ assert.equal(titleOnly.response.status, 200, JSON.stringify(titleOnly.body));
 const renamed = await paperless(`/documents/${announcedId}/`);
 assert.equal(renamed.title, 'Only the title');
 assert.deepEqual([renamed.tags, renamed.correspondent], [named.tags, named.correspondent], 'a title-only save keeps the rest');
+
+// The compose file sets IGNORE_TAGS. The tag counts whoever owns it, and a nested tag is not taken for a hidden one.
+// Paperless refuses the second one the other way round.
+const ownPrivate = await create('/tags/', { name: 'Release private', owner: paperlessUser.id });
+const sharedPrivate = await create('/tags/', { name: 'Release private', owner: null });
+assert.notEqual(sharedPrivate.id, ownPrivate.id);
+const parentTag = await create('/tags/', { name: 'Release folder' });
+const nestedTag = await create('/tags/', { name: 'Release nested', parent: parentTag.id });
+const analyze = () => request('/api/manual/analyze', {
+  method: 'POST', headers: authenticatedHeaders, body: JSON.stringify({ id: announcedId, content: 'Second synthetic energy invoice.' })
+});
+const setTags = (tags) => paperless(`/documents/${announcedId}/`, { method: 'PATCH', body: JSON.stringify({ tags }) });
+for (const tag of [sharedPrivate, ownPrivate]) {
+  await setTags([inboxTag.id, tag.id]);
+  const refused = await responseJson(await analyze());
+  assert.equal(refused.response.status, 409, `the ignore tag of owner ${tag.owner} counts: ${JSON.stringify(refused.body)}`);
+  assert.match(String(refused.body.error), /has an ignore tag/);
+  const rescan = await responseJson(await request(`/api/history/${announcedId}/rescan`, { method: 'POST', headers: authenticatedHeaders }));
+  assert.equal(rescan.response.status, 200, JSON.stringify(rescan.body));
+  const { processed, stagedForReview, failed } = await scan();
+  assert.deepEqual([processed, stagedForReview, failed], [0, 0, 0], 'the scan leaves it alone as well');
+}
+await setTags([nestedTag.id]);
+const nested = await responseJson(await analyze());
+assert.equal(nested.response.status, 200, `a tag below another one has to be found: ${JSON.stringify(nested.body)}`);
 
 for (const page of ['/actions', `/actions/${actionId}`, '/companion', '/settings']) {
   const response = await request(page, { headers: { cookie } });

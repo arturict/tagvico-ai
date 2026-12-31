@@ -199,6 +199,82 @@ test('no way into the app touches a document with an ignore tag', async () => {
   assert.deepEqual(paperless.changes(), []);
 });
 
+/** Every way in, one after the other, for document 1. Returns nothing when all of them left it alone. */
+async function assertLeftAlone(reason) {
+  const left = app.log().split('Document 1 is left alone').length;
+  assert.equal((await app.api('/api/webhook/document', { document_id: 1 })).status, 202);
+  await app.until(() => app.log().split('Document 1 is left alone').length > left || app.ai.requests.length, 'the webhook to finish');
+  assert.equal((await scan()).visible, 0);
+  const manual = await app.call('/api/manual/analyze', { id: 1, content: CONTENT });
+  assert.equal(manual.status, 409, manual.text);
+  assert.match(manual.json.error, reason);
+  assert.equal(app.ai.requests.length, 0);
+  assert.deepEqual(paperless.changes(), []);
+}
+
+test('an ignore tag counts for every owner who has a tag with that name', async () => {
+  // Paperless allows the same name once per owner. The first match is not the one of this document.
+  paperless.add('tags', { id: 60, name: 'Private', owner: 1 });
+  for (let owner = 2; owner < 140; owner += 1) paperless.add('tags', { id: 100 + owner, name: 'Private', owner });
+  paperless.add('tags', { id: 61, name: 'PRIVATE', owner: 200 });
+  for (const id of [61, 239]) {
+    paperless.addDocument({ id: 1, title: 'Diary', content: CONTENT, tags: [id] });
+    paperless.requests.length = 0;
+    await assertLeftAlone(/has an ignore tag/);
+  }
+});
+
+test('a document with a tag Tagvico cannot see is left alone, because it may be an ignore tag', async () => {
+  paperless.add('tags', { id: 3, name: 'Tax' });
+  paperless.add('tags', { id: 61, name: 'Private', hidden: true });
+  paperless.addDocument({ id: 1, title: 'Diary', content: CONTENT, tags: [3, 61] });
+  await assertLeftAlone(/cannot see every tag/);
+  assert.match(app.log(), /cannot see all of their tags/);
+  // Without ignore tags there is nothing to find out.
+  await use({ IGNORE_TAGS: '' });
+  try { assert.equal((await scan()).processed, 1); } finally { await use({ IGNORE_TAGS: 'Private' }); }
+});
+
+test('an ignore tag set while its document is about to be changed stops the change', async () => {
+  paperless.add('tags', { id: 3, name: 'Tax' });
+  paperless.add('tags', { id: 9, name: 'Private' });
+  paperless.addDocument({ id: 1, title: 'Diary', content: CONTENT, tags: [3] });
+  state.during = () => {
+    // The first lookup of the tags after the AI answered.
+    meanwhile((method, path) => method === 'GET' && path === '/api/tags/', () => { paperless.document(1).tags = [3, 9]; });
+  };
+  await scan();
+  assert.equal(paperless.document(1).title, 'Diary');
+  assert.deepEqual(patches(), []);
+});
+
+test('a scan finds the documents of every trigger tag with that name', async () => {
+  await use({ PROCESS_PREDEFINED_DOCUMENTS: 'yes', TAGS: 'Inbox' });
+  try {
+    paperless.add('tags', { id: 20, name: 'Inbox', owner: 1 });
+    paperless.add('tags', { id: 21, name: 'inbox', owner: 2 });
+    paperless.addDocument({ id: 1, title: 'First', content: CONTENT, tags: [20] });
+    paperless.addDocument({ id: 2, title: 'Second', content: CONTENT, tags: [21] });
+    paperless.addDocument({ id: 3, title: 'Third', content: CONTENT });
+    assert.equal((await scan()).visible, 2);
+  } finally {
+    await use({ PROCESS_PREDEFINED_DOCUMENTS: 'no', TAGS: '' });
+  }
+});
+
+test('of several entries with one name the shared one is used, however Paperless sorts them', async () => {
+  for (const collection of ['tags', 'correspondents', 'document_types']) {
+    const name = { tags: 'Invoice', correspondents: 'City Power', document_types: 'Invoice' }[collection];
+    paperless.add(collection, { id: 30, name, owner: 2 });
+    paperless.add(collection, { id: 31, name, owner: null });
+    paperless.add(collection, { id: 32, name, owner: 3 });
+  }
+  paperless.addDocument({ id: 1, title: 'Old', content: CONTENT });
+  assert.equal((await scan()).processed, 1);
+  const { tags, correspondent, document_type } = paperless.document(1);
+  assert.deepEqual([tags, correspondent, document_type], [[31], 31, 31]);
+});
+
 test('a tag renamed to an ignore tag counts at once', async () => {
   paperless.add('tags', { id: 9, name: 'Family' });
   paperless.addDocument({ id: 2, title: 'First', content: CONTENT });

@@ -319,6 +319,7 @@ export const COMPANION_TOOL_ERRORS = {
   access: 'Paperless access is not set up for you. Ask an owner to add your Paperless token.',
   notFound: 'Paperless has no document or tag with that ID.',
   excluded: 'This document has an ignore tag, so the assistant cannot read or change it.',
+  ambiguousTag: 'Paperless has several tags with exactly this name. List the tags and choose one by its ID.',
   connection: 'The Paperless address changed. Open Tagvico and answer the question about it first.',
   generic: 'This step could not be completed. No private error details are shown.'
 } as const;

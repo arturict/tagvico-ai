@@ -99,10 +99,18 @@ export async function writeChanges(client: AxiosClient, path: string, before: Pa
 
 /** Reads a document and makes sure Tagvico may change it at this moment. */
 async function readForChange(client: AxiosClient, documentId: number, evenIfExcluded: boolean): Promise<PaperlessFields> {
-  const { DocumentExcludedError, ignoredTagIds } = require('./filingRules') as typeof import('./filingRules');
-  const ignored = evenIfExcluded ? new Set<number>() : await ignoredTagIds();
-  const document: PaperlessFields = (await client.get(`/documents/${documentId}/`)).data;
-  if ((document.tags as unknown[] || []).some((tag) => ignored.has(Number(tag)))) throw new DocumentExcludedError();
+  const { assertMayProcess, hasIgnoreTags } = require('./filingRules') as typeof import('./filingRules');
+  const read = async (): Promise<PaperlessFields> => (await client.get(`/documents/${documentId}/`)).data;
+  let document = await read();
+  if (!evenIfExcluded && hasIgnoreTags()) {
+    const checked = new Set<unknown>();
+    // Looking the tags up takes a moment, so the document is read again after it until no tag is new.
+    while (!Array.isArray(document.tags) || document.tags.some((tag) => !checked.has(tag))) {
+      await assertMayProcess(document);
+      for (const tag of document.tags as unknown[]) checked.add(tag);
+      document = await read();
+    }
+  }
   if (document.user_can_change === false) throw new PublicError('The Paperless account may not edit this document. Nothing was changed.', 409);
   return document;
 }
@@ -135,10 +143,20 @@ export async function addDocumentNote(client: AxiosClient, documentId: number, n
   await client.post(`/documents/${documentId}/notes/`, { note }, { checkedDocument: documentId } as object);
 }
 
+/**
+ * The one of several entries with the same name to use: Paperless lets every
+ * owner have their own "Invoice". What belongs to nobody is meant for everybody,
+ * and after that the oldest one counts, so it is the same one every time.
+ */
+export function preferred<T extends { id: number; owner?: unknown }>(entries: T[]): T | null {
+  const rank = (entry: T) => [entry.owner == null ? 0 : 1, Number(entry.id)];
+  return [...entries].sort((a, b) => rank(a)[0] - rank(b)[0] || rank(a)[1] - rank(b)[1])[0] || null;
+}
+
 /** Exact name lookup, ignoring case. A partial search would only see its first page. */
 export async function findByName(client: AxiosClient, path: string, name: string): Promise<NamedResource | null> {
-  const response = await client.get(path, { params: { name__iexact: name } });
-  return response.data?.results?.[0] || null;
+  const response = await client.get(path, { params: { name__iexact: name, page_size: 100 } });
+  return preferred(response.data?.results || []);
 }
 
 /**

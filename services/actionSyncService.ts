@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import * as actionCenter from '../models/actionCenter';
-import { assertMayProcess, ignoredTagIds } from './filingRules';
+import { assertMayProcess, hasIgnoreTags } from './filingRules';
 import { decryptSecret } from './secretBox';
 import { bindPaperless, currentConnection } from './paperlessConnection';
 import { createPaperlessClient } from './paperlessHttp';
@@ -147,7 +147,7 @@ export async function patchPaperlessDocument(householdId: string, memberId: stri
 /** Throws when the document has an ignore tag now. For proposals of the assistant, which a tag also stops. */
 export async function assertDocumentAllowed(householdId: string, memberId: string | null, documentId: number) {
   // Without ignore tags an action stays possible while Paperless is away.
-  if (!(await ignoredTagIds()).size) return;
+  if (!hasIgnoreTags()) return;
   const { data } = await clientFor(householdId, memberId).get(`/documents/${documentId}/`, { params: { fields: 'id,tags' } });
   await assertMayProcess(data);
 }
@@ -216,6 +216,12 @@ export async function listPaperlessTags(
         documentCount: Math.max(0, Number(tag.document_count) || 0)
       })).filter((tag: { id: number; name: string }) => Number.isSafeInteger(tag.id) && tag.id > 0 && tag.name)
     : [];
+}
+
+/** Every tag with exactly this name: each owner can have their own. */
+export async function paperlessTagsNamed(householdId: string, memberId: string | null, name: string): Promise<PaperlessResource[]> {
+  const { data } = await clientFor(householdId, memberId).get('/tags/', { params: { name__iexact: name, page_size: 100 } });
+  return data?.results || [];
 }
 
 function presentTag(tag: Record<string, unknown>) {

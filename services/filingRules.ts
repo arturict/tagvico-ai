@@ -6,7 +6,6 @@
 
 import { bindPaperless, currentConnection } from './paperlessConnection';
 import { createPaperlessClient } from './paperlessHttp';
-import { findByName } from './paperlessWrite';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
 import { PublicError } from './safeError';
 
@@ -25,40 +24,74 @@ function mayCreate(resource: CreatableResource): boolean {
   return existingOnly !== 'yes';
 }
 
-/** Thrown for a document the user excluded with an ignore tag. */
+type Exclusion = 'ignored' | 'unknown';
+
+/** Thrown for a document the user excluded with an ignore tag, or when nobody can tell whether they did. */
 export class DocumentExcludedError extends PublicError {
-  constructor() {
-    super('This document has an ignore tag, so Tagvico leaves it alone. Remove the tag in Paperless or change the ignore tags in Settings.', 409);
+  constructor(reason: Exclusion) {
+    super(reason === 'ignored'
+      ? 'This document has an ignore tag, so Tagvico leaves it alone. Remove the tag in Paperless or change the ignore tags in Settings.'
+      : 'Tagvico cannot see every tag of this document, so it cannot rule out an ignore tag and leaves the document alone. Let the Paperless account of Tagvico view all tags.', 409);
     this.name = 'DocumentExcludedError';
   }
 }
 
+const comparable = (name: unknown) => String(name).trim().toLowerCase();
+const ignoreNames = (): Set<string> => new Set(parseTags(runtimeEnvironmentValue('IGNORE_TAGS', config.ignoreTags)).map(comparable));
+
+const hasIgnoreTags = (): boolean => ignoreNames().size > 0;
+
+const LOOKUP_SIZE = 100;
+
 /**
- * The ids of the ignore tags as Paperless has them at this moment: a remembered
- * id would miss a tag that was renamed. Throws when Paperless cannot be asked.
- * The saved account looks them up, because a household member may not see each tag.
+ * The names of these tags as Paperless has them at this moment. The question is
+ * asked by id, not by name: several people can each have a tag called "Private",
+ * and a remembered id would miss a tag that was renamed. A tag this account may
+ * not see is not in the answer. The saved account asks, because a household
+ * member may see fewer tags.
  */
-async function ignoredTagIds(): Promise<Set<number>> {
-  const names: string[] = parseTags(runtimeEnvironmentValue('IGNORE_TAGS', config.ignoreTags));
-  if (!names.length) return new Set();
+async function tagNames(ids: number[]): Promise<Map<number, string>> {
   const { url, token } = currentConnection();
   const client = createPaperlessClient(url, token, 15_000);
-  const tags = await bindPaperless({ token: undefined }, () => Promise.all(names.map((name) => findByName(client, '/tags/', name))));
-  return new Set(tags.flatMap((tag) => tag ? [Number(tag.id)] : []));
+  const names = new Map<number, string>();
+  await bindPaperless({ token: undefined }, async () => {
+    for (let start = 0; start < ids.length; start += LOOKUP_SIZE) {
+      const id__in = ids.slice(start, start + LOOKUP_SIZE).join(',');
+      for (let page = 1, more = true; more; page += 1) {
+        const { data } = await client.get('/tags/', { params: { id__in, page_size: LOOKUP_SIZE, page } });
+        if (!Array.isArray(data?.results)) throw new PublicError('Paperless returned an unexpected answer for /tags/');
+        for (const tag of data.results) names.set(Number(tag.id), comparable(tag.name));
+        more = Boolean(data.next);
+      }
+    }
+  });
+  return names;
 }
 
-/** For each document whether Tagvico may work on it. */
-async function mayProcess(documents: Array<{ tags?: unknown }>): Promise<boolean[]> {
-  const ignored = await ignoredTagIds();
-  return documents.map(({ tags }) => {
-    if (!ignored.size) return true;
-    // Without its tags nobody can tell, so the document stays out.
-    return Array.isArray(tags) && !tags.some((tag) => ignored.has(Number(tag)));
+/** For each document why Tagvico may not work on it, or null. Throws when Paperless cannot be asked. */
+async function exclusions(documents: Array<{ tags?: unknown }>): Promise<Array<Exclusion | null>> {
+  const ignored = ignoreNames();
+  if (!ignored.size) return documents.map(() => null);
+  const lists = documents.map(({ tags }) => Array.isArray(tags) ? tags.map(Number) : null);
+  const names = await tagNames([...new Set(lists.flatMap((ids) => ids || []))]);
+  return lists.map((ids) => {
+    if (ids?.some((id) => ignored.has(names.get(id) ?? ''))) return 'ignored';
+    // Without all its tags nobody can tell, so the document stays out.
+    return !ids || ids.some((id) => !names.has(id)) ? 'unknown' : null;
   });
 }
 
-async function assertMayProcess(document: { tags?: unknown }): Promise<void> {
-  if (!(await mayProcess([document]))[0]) throw new DocumentExcludedError();
+/** The documents Tagvico may work on. */
+async function withoutExcluded<T extends { tags?: unknown }>(documents: T[]): Promise<T[]> {
+  const reasons = await exclusions(documents);
+  const unknown = reasons.filter((reason) => reason === 'unknown').length;
+  if (unknown) console.warn(`[WARN] Left ${unknown} documents alone, because the Paperless account of Tagvico cannot see all of their tags. One of them could be an ignore tag.`);
+  return documents.filter((_, index) => !reasons[index]);
 }
 
-export { assertMayProcess, ignoredTagIds, mayCreate, mayProcess };
+async function assertMayProcess(document: { tags?: unknown }): Promise<void> {
+  const [reason] = await exclusions([document]);
+  if (reason) throw new DocumentExcludedError(reason);
+}
+
+export { assertMayProcess, hasIgnoreTags, mayCreate, withoutExcluded };

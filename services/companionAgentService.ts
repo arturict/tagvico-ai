@@ -10,6 +10,7 @@ import * as actionCenter from '../models/actionCenter';
 import * as actionSync from './actionSyncService';
 import {
   classifyCompanionToolError,
+  COMPANION_TOOL_ERRORS,
   companionDocumentIds,
   companionToolActivity,
   groundCompanionCitations,
@@ -143,9 +144,9 @@ export type CompanionToolExecutors = Record<CompanionToolName, (input: unknown) 
 async function resolveTag(context: CompanionToolContext, input: { tagId?: number; tagName?: string }) {
   if (input.tagId) return actionSync.getPaperlessTag(context.householdId, context.memberId, input.tagId);
   const requested = String(input.tagName || '').trim();
-  const tags = await actionSync.listPaperlessTags(context.householdId, context.memberId, requested, 50);
-  const tag = tags.find((candidate: { name?: unknown }) =>
-    String(candidate.name || '').localeCompare(requested, undefined, { sensitivity: 'accent' }) === 0);
+  const [tag, another] = await actionSync.paperlessTagsNamed(context.householdId, context.memberId, requested);
+  // The proposal would only show the name, so nobody could see that it is the wrong one.
+  if (another) throw new Error(COMPANION_TOOL_ERRORS.ambiguousTag);
   if (!tag) throw new Error(`No exact Paperless tag named "${requested}" was found`);
   return actionSync.getPaperlessTag(context.householdId, context.memberId, Number(tag.id));
 }

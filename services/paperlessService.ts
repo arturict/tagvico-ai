@@ -2,7 +2,7 @@
 import axios from 'axios';
 import { archiveOf, boundToken, currentConnection } from './paperlessConnection';
 import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
-import { changeDocument, type ChangeOptions, createNamed, deleteEntry, findByName } from './paperlessWrite';
+import { changeDocument, type ChangeOptions, createNamed, deleteEntry, findByName, preferred } from './paperlessWrite';
 import { errorText as errorMessage, PublicError } from './safeError';
  
 const config = require('../config/config');
@@ -10,7 +10,7 @@ const config = require('../config/config');
 const { parseLocalizedDate } = require('./ocrNormalizer');
 const triggerTagPolicy = require('./triggerTagPolicy');
  
-const { ignoredTagIds, mayCreate } = require('./filingRules');
+const { mayCreate, withoutExcluded } = require('./filingRules');
 
 type AxiosClient = ReturnType<typeof axios.create>;
 interface NamedResource { id: number; name: string; [key: string]: unknown }
@@ -38,6 +38,8 @@ class PaperlessService {
   /** Address and token the client was made for; null for a client set from outside. */
   connection: string | null;
   tagCache: Map<string, NamedResource>;
+  /** Every tag of the last refresh. The cache by name has only one of those with the same name. */
+  tagList: NamedResource[];
   customFieldCache: Map<string, NamedResource>;
   lastTagRefresh: number;
   CACHE_LIFETIME: number;
@@ -46,6 +48,7 @@ class PaperlessService {
     this.client = null as unknown as AxiosClient;
     this.connection = null;
     this.tagCache = new Map();
+    this.tagList = [];
     this.customFieldCache = new Map();
     this.lastTagRefresh = 0;
     this.CACHE_LIFETIME = (config.tagCacheTtlSeconds || 300) * 1000;
@@ -55,6 +58,7 @@ class PaperlessService {
     this.client = null as unknown as AxiosClient;
     this.connection = null;
     this.tagCache.clear();
+    this.tagList = [];
     this.customFieldCache.clear();
     this.lastTagRefresh = 0;
   }
@@ -145,24 +149,30 @@ class PaperlessService {
   async cachedTags(shownIds: number[] = []): Promise<NamedResource[]> {
     this.initialize();
     await this.ensureTagCache();
-    const tags = [...this.tagCache.values()];
-    const known = new Set(tags.map((tag) => tag.id));
+    const known = new Set(this.tagList.map((tag) => tag.id));
     const outdated = Date.now() - this.lastTagRefresh > DISPLAY_REFRESH_MS;
-    if (!outdated || shownIds.every((id) => known.has(id))) return tags;
+    if (!outdated || shownIds.every((id) => known.has(id))) return [...this.tagList];
     await this.refreshTagCache();
-    return [...this.tagCache.values()];
+    return [...this.tagList];
   }
 
   clearTagCache() {
     this.tagCache.clear();
+    this.tagList = [];
     this.lastTagRefresh = 0;
   }
 
   async refreshTagCache() {
     const tags = await this.listAll('/tags/');
-    this.tagCache = new Map(tags.map((tag) => [tag.name.toLowerCase(), tag]));
+    this.tagCache = new Map();
+    for (const tag of tags) {
+      const name = tag.name.toLowerCase();
+      const same = this.tagCache.get(name);
+      this.tagCache.set(name, same ? preferred([same, tag]) as NamedResource : tag);
+    }
+    this.tagList = tags;
     this.lastTagRefresh = Date.now();
-    console.log(`[DEBUG] Tag cache refreshed. Found ${this.tagCache.size} tags.`);
+    console.log(`[DEBUG] Tag cache refreshed. Found ${tags.length} tags.`);
   }
 
   async initializeWithCredentials(apiUrl: string, apiToken: string) {
@@ -231,8 +241,7 @@ class PaperlessService {
     const cachedTag = this.cached(this.tagCache, normalizedName);
     if (cachedTag) return cachedTag;
 
-    const response = await this.client.get('/tags/', { params: { name__iexact: normalizedName } });
-    const foundTag = response.data.results[0];
+    const foundTag = await this.findByName('/tags/', normalizedName);
     if (!foundTag) return null;
     this.remember(this.tagCache, normalizedName, foundTag);
     return foundTag;
@@ -384,14 +393,10 @@ class PaperlessService {
     }
   }
 
+  /** Every tag with one of these names, whoever it belongs to. */
   async tagIdsFor(names: string[]): Promise<number[]> {
-    if (names.length) await this.ensureTagCache();
-    const ids: number[] = [];
-    for (const name of names) {
-      const tag = await this.findExistingTag(name);
-      if (tag) ids.push(Number(tag.id));
-    }
-    return ids;
+    const found = await Promise.all(names.map((name) => this.listAll('/tags/', { name__iexact: name }, { exact: true })));
+    return [...new Set(found.flat().map((tag) => Number(tag.id)))];
   }
 
   /**
@@ -402,7 +407,6 @@ class PaperlessService {
   async getAllDocuments(): Promise<ScannableDocument[]> {
     this.initialize();
     if (!this.client) throw new Error('Paperless client not initialized');
-    const ignored: Set<number> = await ignoredTagIds();
     const triggerPolicy = triggerTagPolicy.getPolicy(process.env);
     if (triggerPolicy.fellBackToAllDocuments) {
       console.warn('[WARN] Trigger-tag filtering was enabled without tags. Scanning all eligible documents instead.');
@@ -421,9 +425,7 @@ class PaperlessService {
     }
 
     const documents = await this.listAll('/documents/', params) as unknown as ScannableDocument[];
-    const eligible = ignored.size
-      ? documents.filter((document) => !(document.tags || []).some((tag) => ignored.has(Number(tag))))
-      : documents;
+    const eligible: ScannableDocument[] = await withoutExcluded(documents);
     console.log(`[DEBUG] Found ${eligible.length} documents.`);
     return eligible;
   }

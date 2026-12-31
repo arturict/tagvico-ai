@@ -76,7 +76,8 @@ async function startFakePaperless(options = {}) {
   };
 
   const list = (name, url) => {
-    let results = [...store[name].values()];
+    // With `hidden` the account may not see the entry, but its id is still in the documents.
+    let results = [...store[name].values()].filter((item) => !item.hidden);
     const number = (key) => (url.searchParams.get(key) || '').split(',').filter(Boolean).map(Number);
     const iexact = url.searchParams.get('name__iexact')?.toLowerCase();
     const icontains = url.searchParams.get('name__icontains')?.toLowerCase();

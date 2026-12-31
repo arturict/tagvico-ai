@@ -96,6 +96,7 @@ services:
       TAGVICO_AI_PORT: "3000"
       ALLOW_REMOTE_SETUP: "yes"
       COOKIE_SECURE_MODE: never
+      IGNORE_TAGS: Release private
     ports:
       - "${TAGVICO_E2E_APP_PORT:-4310}:3000"
     volumes:
