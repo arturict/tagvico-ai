@@ -7,6 +7,7 @@
 // the wrong form, so a value that cannot be converted is left out.
 
 import { createPaperlessClient } from './paperlessHttp';
+import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
 const { parseCurrencyAmount, parseLocalizedDate } = require('./ocrNormalizer');
@@ -122,7 +123,7 @@ async function listFields(paperlessUrl?: string, token?: string): Promise<Custom
       if (!data.next) break;
     }
   } catch (error) {
-    console.warn('[WARN] Failed to list custom fields:', error instanceof Error ? error.message : String(error));
+    console.warn('[WARN] Failed to list custom fields:', errorMessage(error));
     return cache.url === url && cache.token === tk ? cache.fields : [];
   }
 
@@ -261,7 +262,7 @@ async function mergeSuggestions(
     const field = fields.get(name.toLowerCase()) || normalizeField(await findField(name));
     const converted = toPaperlessValue(field || undefined, entry.value);
     if ('reason' in converted || !field?.id) {
-      console.warn(`[WARN] Custom field "${field?.name || name}" left out: ${'reason' in converted ? converted.reason : 'unknown field'}`);
+      console.warn(`[WARN] ${field?.name ? `Custom field "${field.name}"` : 'A suggested custom field'} left out: ${'reason' in converted ? converted.reason : 'unknown field'}`);
       continue;
     }
     merged.set(Number(field.id), { field: field.id, value: converted.value });

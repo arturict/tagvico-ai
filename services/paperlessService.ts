@@ -1,6 +1,7 @@
 // services/paperlessService.js
 import axios from 'axios';
 import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
+import { errorText as errorMessage } from './safeError';
  
 const config = require('../config/config');
  
@@ -20,9 +21,6 @@ const PAPERLESS_REQUEST_TIMEOUT_MS = 15_000;
 // Paperless checks permissions for each one, which is slow on small servers.
 const NAMES_PAGE_SIZE = 250;
 const DOCUMENTS_PAGE_SIZE = 100;
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 function errorResponse(error: unknown): { status?: number; headers?: unknown; data?: Record<string, unknown> } {
   if (typeof error === 'object' && error !== null && 'response' in error) {
     return (error as { response?: { status?: number; headers?: unknown; data?: Record<string, unknown> } }).response ?? {};
@@ -172,7 +170,7 @@ class PaperlessService {
         }
       });
       const newField = response.data;
-      console.log(`[DEBUG] Successfully created custom field "${fieldName}" with ID ${newField.id}`);
+      console.log(`[DEBUG] Created custom field ${newField.id}`);
       this.customFieldCache.set(fieldName.toLowerCase(), newField);
       return newField;
     } catch (error) { 
@@ -203,7 +201,7 @@ class PaperlessService {
     
     const cachedField = this.customFieldCache.get(normalizedName);
     if (cachedField) {
-      console.log(`[DEBUG] Found custom field "${fieldName}" in cache with ID ${cachedField.id}`);
+      console.log(`[DEBUG] Found custom field ${cachedField.id} in the cache`);
       return cachedField;
     }
 
@@ -216,12 +214,12 @@ class PaperlessService {
 
       if (response.data.results.length > 0) {
         const foundField = response.data.results[0];
-        console.log(`[DEBUG] Found existing custom field "${fieldName}" via API with ID ${foundField.id}`);
+        console.log(`[DEBUG] Found custom field ${foundField.id}`);
         this.customFieldCache.set(normalizedName, foundField);
         return foundField;
       }
     } catch (error) {
-      console.warn(`[ERROR] searching for custom field "${fieldName}":`, errorMessage(error));
+      console.warn('[ERROR] searching for a custom field:', errorMessage(error));
     }
 
     return null;
@@ -255,7 +253,7 @@ class PaperlessService {
       // Versuche zuerst, den Tag zu erstellen
       const response = await this.client.post('/tags/', { name: tagName });
       const newTag = response.data;
-      console.log(`[DEBUG] Successfully created tag "${tagName}" with ID ${newTag.id}`);
+      console.log(`[DEBUG] Created tag ${newTag.id}`);
       this.tagCache.set(normalizedName, newTag);
       return newTag;
     } catch (error) {
@@ -365,7 +363,7 @@ class PaperlessService {
       // Process regular tags
       for (const tagName of tagsArray) {
         if (!tagName || typeof tagName !== 'string') {
-          console.warn(`[DEBUG] Skipping invalid tag name: ${tagName}`);
+          console.warn('[DEBUG] Skipping an invalid tag name');
           errors.push({ tagName, error: 'Invalid tag name' });
           continue;
         }
@@ -385,7 +383,7 @@ class PaperlessService {
           if (!tag && !restrictToExistingTags) {
             tag = await this.createTagSafely(tagName);
           } else if (!tag && restrictToExistingTags) {
-            console.log(`[DEBUG] Tag "${tagName}" does not exist and restrictions are enabled, skipping`);
+            console.log('[DEBUG] A suggested tag does not exist and new ones are not allowed.');
             errors.push({ tagName, error: 'Tag does not exist and restrictions are enabled' });
             continue;
           }
@@ -397,7 +395,7 @@ class PaperlessService {
           }
   
         } catch (error) {
-          console.error(`[ERROR] processing tag "${tagName}":`, errorMessage(error));
+          console.error('[ERROR] processing a tag:', errorMessage(error));
           errors.push({ tagName, error: errorMessage(error) });
         }
       }
@@ -416,7 +414,7 @@ class PaperlessService {
             tagIds.push(aiTag.id);
           }
         } catch (error) {
-          console.error(`[ERROR] processing AI tag "${process.env.AI_PROCESSED_TAG_NAME}":`, errorMessage(error));
+          console.error('[ERROR] processing the AI-processed tag:', errorMessage(error));
           errors.push({ tagName: process.env.AI_PROCESSED_TAG_NAME, error: errorMessage(error) });
         }
       }

@@ -148,7 +148,7 @@ function addToHistory(
       JSON.stringify(options.metrics || {})
     );
     if (result.changes > 0) {
-      console.log(`[DEBUG] Document ${title} added to history with diff (${Array.isArray(diff) ? diff.length : 0} entries)`);
+      console.log(`[DEBUG] Document ${documentId} added to history with diff (${Array.isArray(diff) ? diff.length : 0} entries)`);
       return true;
     }
     return false;

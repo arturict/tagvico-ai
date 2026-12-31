@@ -1,0 +1,129 @@
+'use strict';
+
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { startFakePaperless } = require('./fake-paperless');
+const { startFakeAi } = require('./fake-ai');
+
+const root = path.join(__dirname, '../..');
+
+const freePort = () => new Promise((resolve) => {
+  const server = net.createServer().listen(0, '127.0.0.1', () => {
+    const { port } = server.address();
+    server.close(() => resolve(port));
+  });
+});
+
+/**
+ * The built app as a container runs it: the backend and the Next.js server in
+ * their own processes, set up and signed in. Tests talk to the public web
+ * address, so what they see is what a browser sees.
+ *
+ * @param {object} [options]
+ * @param {Record<string, string>} [options.settings] Saved settings (the .env in the data directory).
+ * @param {(request: object) => unknown} [options.reply] AI answer for a request.
+ */
+async function startApp({ settings = {}, reply } = {}) {
+  const dataDirectory = fs.mkdtempSync(path.join(process.env.TAGVICO_TEST_DATA_ROOT || os.tmpdir(), 'app-'));
+  const paperless = await startFakePaperless();
+  const ai = await startFakeAi({ reply });
+  const saved = {
+    PAPERLESS_API_URL: paperless.apiUrl,
+    PAPERLESS_API_TOKEN: paperless.token,
+    AI_PROVIDER: 'compatible',
+    COMPATIBLE_BASE_URL: ai.url,
+    COMPATIBLE_MODEL: 'fake-model',
+    COMPATIBLE_API_KEY: 'fake-provider-credential',
+    OLLAMA_API_URL: ai.url.replace(/\/v1$/, ''),
+    OLLAMA_MODEL: 'fake-model',
+    OLLAMA_API_KEY: 'fake-provider-credential',
+    DISABLE_AUTOMATIC_PROCESSING: 'yes',
+    TAGVICO_AI_INITIAL_SETUP: 'yes',
+    API_KEY: 'app-api-key-for-tests',
+    JWT_SECRET: 'app-jwt-secret-of-sufficient-length',
+    ...settings
+  };
+  const envPath = path.join(dataDirectory, '.env');
+  const saveSettings = (changes = {}) => {
+    Object.assign(saved, changes);
+    fs.writeFileSync(envPath, Object.entries(saved).map(([key, value]) => `${key}='${value}'\n`).join(''));
+  };
+  saveSettings();
+
+  const [port, backendPort] = [await freePort(), await freePort()];
+  const output = [];
+  const children = [];
+  const launch = (args, environment) => {
+    const child = spawn(process.execPath, args, {
+      cwd: root,
+      env: { PATH: process.env.PATH, HOME: dataDirectory, NODE_ENV: 'production', TAGVICO_DATA_DIR: dataDirectory, TELEMETRY_ENABLED: 'no', COOKIE_SECURE_MODE: 'never', JWT_SECRET: saved.JWT_SECRET, ...environment },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => output.push(String(chunk)));
+    children.push(child);
+    return child;
+  };
+  const url = `http://127.0.0.1:${port}`;
+  const backendUrl = `http://127.0.0.1:${backendPort}`;
+  const ready = async (address) => {
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      if ((await fetch(address).catch(() => null))?.ok) return;
+      if (children.some((child) => child.exitCode !== null)) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`${address} did not start:\n${output.join('').slice(-3000)}`);
+  };
+  launch(['dist/server.js'], { TAGVICO_AI_PORT: String(backendPort) });
+  await ready(`${backendUrl}/health`);
+  launch([require.resolve('next/dist/bin/next'), 'start', '-p', String(port)], { TAGVICO_BACKEND_URL: backendUrl });
+  await ready(`${url}/login`);
+
+  const Database = require('better-sqlite3');
+  const database = (action) => {
+    const db = new Database(path.join(dataDirectory, 'documents.db'));
+    try { return action(db); } finally { db.close(); }
+  };
+  database((db) => db.prepare("INSERT INTO users (id, username, password) VALUES (1, 'owner', 'no-password')").run());
+  const cookie = `jwt=${require('jsonwebtoken').sign({ id: 1, username: 'owner' }, saved.JWT_SECRET)}`;
+
+  /** A request of the signed-in browser. */
+  const call = async (route, body, method = body === undefined ? 'GET' : 'POST') => {
+    const response = await fetch(`${url}${route}`, {
+      method,
+      headers: { cookie, origin: url, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+    const text = await response.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* a page */ }
+    return { status: response.status, text, json };
+  };
+
+  return {
+    url,
+    backendUrl,
+    paperless,
+    ai,
+    database,
+    dataDirectory,
+    apiKey: saved.API_KEY,
+    call,
+    saveSettings,
+    /** Everything both processes have logged so far. */
+    log: () => output.join(''),
+    async close() {
+      await Promise.all(children.map((child) => new Promise((resolve) => {
+        if (child.exitCode !== null) return resolve();
+        child.once('exit', resolve);
+        child.kill('SIGTERM');
+      })));
+      await Promise.all([paperless.close(), ai.close()]);
+      fs.rmSync(dataDirectory, { recursive: true, force: true });
+    }
+  };
+}
+
+module.exports = { startApp };

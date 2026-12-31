@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
 const paperlessService = require('./paperlessService');
@@ -63,10 +64,9 @@ class OcrService {
       const child = spawn('pdftoppm', ['-png', '-f', '1', '-l', String(config.ocr.maxPages), '-r', '160', input, outputPrefix], {
         stdio: ['ignore', 'ignore', 'pipe']
       });
-      let stderr = '';
-      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.stderr.resume();
       child.once('error', reject);
-      child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`PDF rendering failed: ${stderr.trim() || `exit ${code}`}`)));
+      child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`PDF rendering failed (exit ${code})`)));
     });
     const pages = (await fs.readdir(directory))
       .filter((name) => /^page-\d+\.png$/.test(name))
@@ -164,7 +164,7 @@ class OcrService {
           return { text, wroteBack };
         } catch (error) {
           lastError = error;
-          const message = error instanceof Error ? error.message : String(error);
+          const message = errorMessage(error);
           if (attempt < maxAttempts) {
             await documentModel.updateOcrQueueStatus(documentId, 'pending', { error: message });
             progress('retry', `OCR attempt ${attempt} failed. Retrying automatically.`);

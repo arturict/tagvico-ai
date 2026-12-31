@@ -1,5 +1,6 @@
 import * as actionCenter from '../models/actionCenter';
 import * as sync from './actionSyncService';
+import { errorText as errorMessage } from './safeError';
 
 export async function executeApproval(householdId: string, approvalId: string, memberId: string) {
   const approval = actionCenter.getApproval(householdId, approvalId);
@@ -11,7 +12,7 @@ export async function executeApproval(householdId: string, approvalId: string, m
         const created = actionCenter.createCase(householdId, memberId, { ...(approval.payload as actionCenter.ActionCaseInput), source: 'ai', status: 'open' });
         let synced: unknown;
         try { synced = await sync.pushCase(householdId, String(created?.id), memberId); }
-        catch (error) { synced = { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+        catch (error) { synced = { ok: false, error: errorMessage(error) }; }
         result = { case: created, sync: synced };
         break;
       }
@@ -20,7 +21,7 @@ export async function executeApproval(householdId: string, approvalId: string, m
         const updated = actionCenter.updateCase(householdId, payload.caseId, memberId, payload.patch);
         let synced: unknown;
         try { synced = await sync.pushCase(householdId, payload.caseId, memberId); }
-        catch (error) { synced = { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+        catch (error) { synced = { ok: false, error: errorMessage(error) }; }
         result = { case: updated, sync: synced };
         break;
       }
@@ -60,7 +61,7 @@ export async function executeApproval(householdId: string, approvalId: string, m
     }
     return actionCenter.completeApproval(householdId, approvalId, 'executed', result);
   } catch (error) {
-    actionCenter.completeApproval(householdId, approvalId, 'failed', { error: error instanceof Error ? error.message : String(error) });
+    actionCenter.completeApproval(householdId, approvalId, 'failed', { error: errorMessage(error) });
     throw error;
   }
 }

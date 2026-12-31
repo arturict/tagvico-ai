@@ -6,8 +6,10 @@
 // document at the same time.
 
 import { modelNotice } from './modelLifecycle';
-import { classifyProviderFailure, requestedWaitMs } from './providerFailure';
+import { classifyProviderFailure, ProviderError, requestedWaitMs } from './providerFailure';
+import type { ProviderFailure } from './providerFailure';
 import { applySavedSettings } from './settingsRuntimeSync';
+import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
 const AIServiceFactory = require('./aiServiceFactory');
@@ -33,8 +35,9 @@ interface PaperlessDocument {
 }
 type DocumentReference = Pick<PaperlessDocument, 'id' | 'title'>;
 interface Analysis {
-  error?: unknown;
-  cause?: unknown;
+  error?: string;
+  failure?: ProviderFailure;
+  retryAfterMs?: number | null;
   document: { correspondent?: string; [key: string]: unknown };
   metrics?: { promptTokens?: number; completionTokens?: number; totalTokens?: number } | null;
 }
@@ -73,7 +76,6 @@ export const retryDelay = { baseMs: 2_000 };
 
 const MAX_RETRY_WAIT_MS = 60_000;
 
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 /** Adds why the saved model stopped working when its provider retired it. */
 function withModelNotice(message: string): string {
   const notice = modelNotice(config.aiProvider, config.aiModel);
@@ -210,7 +212,7 @@ async function processOnce(document: DocumentReference, vocabulary: Vocabulary, 
       customPrompt,
       await analysisOptions()
     );
-    if (analysis.error) throw new Error(`Document analysis failed: ${analysis.error}`, { cause: analysis.cause });
+    if (analysis.error) throw new ProviderError(`Document analysis failed: ${analysis.error}`, analysis.failure || 'document', analysis.retryAfterMs);
 
     if (reservation) {
       const suggestion = await reviewService.stageSuggestion(reservation.id, { doc: original, analysis, originalData: original, content });

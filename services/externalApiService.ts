@@ -1,4 +1,5 @@
 import axios, { type AxiosRequestConfig } from 'axios';
+import { errorText as errorMessage } from './safeError';
 const config = require('../config/config');
 const dns = require('node:dns');
 const http = require('node:http');
@@ -481,7 +482,7 @@ class ExternalApiService {
 
       return data;
     } catch (error) {
-      console.error('[ERROR] Failed to fetch data from external API:', error instanceof Error ? error.message : String(error));
+      console.error('[ERROR] Failed to fetch data from external API:', errorMessage(error));
       if (axios.isAxiosError(error) && error.response) {
         console.error('[ERROR] API Response status:', error.response.status);
       }

@@ -1,4 +1,5 @@
 const express = require('express');
+const { errorText: errorMessage } = require('../services/safeError');
 type RequestValue = string | number | boolean | null | undefined | string[] | number[] | UnknownRecord | UnknownRecord[];
 interface Req {
   body: Record<string, RequestValue>;
@@ -97,8 +98,6 @@ type SetupProviderStatus = { ok: boolean; models: string[]; error?: string };
 interface NamedItem { id: number; name: string; model?: string; size?: number; modified_at?: string }
 interface SaveOptions { currentConfig?: Record<string, string | undefined>; apiToken?: string; jwtToken?: string; processedCustomFields?: UnknownRecord[] }
 
-const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
 
 const errorCode = (error: unknown): string | undefined => {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
@@ -3004,53 +3003,41 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
- *       500:
- *         description: Server error or AI provider not configured
+ *       502:
+ *         description: The AI provider or Paperless did not answer. The text names the reason without repeating the request.
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/manual/analyze', express.json(), async (req: Req, res: Res) => {
+  const { content, id } = req.body;
+  if (!content || typeof content !== 'string') {
+    return res.status(400).json({ error: 'Valid content string is required' });
+  }
   try {
-    const { content, id } = req.body;
-    let existingCorrespondentList = await paperlessService.listCorrespondentsNames();
-    existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedItem) => correspondent.name);
-    let existingTagsList = await paperlessService.listTagNames();
-    existingTagsList = existingTagsList.map((tags: NamedItem) => tags.name);
-    const existingDocumentTypes = await paperlessService.listDocumentTypesNames();
-    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
-    
-    if (!content || typeof content !== 'string') {
-      console.log('Invalid content received:', content);
-      return res.status(400).json({ error: 'Valid content string is required' });
+    const names = async (list: Promise<NamedItem[]>) => (await list).map(({ name }) => name);
+    const [tags, correspondents, documentTypes] = await Promise.all([
+      names(paperlessService.getTags({ throwOnError: true })),
+      names(paperlessService.listCorrespondentsNames({ throwOnError: true })),
+      names(paperlessService.listDocumentTypesNames({ throwOnError: true }))
+    ]);
+    const analysis = await AIServiceFactory.getService().analyzeDocument(content, tags, correspondents, documentTypes, id || []);
+    if (analysis.error) {
+      console.error(`[ERROR] Manual analysis of document ${Number(id) || 'without id'}:`, analysis.error);
+      return res.status(502).json({ error: analysis.error });
     }
 
-    const aiService = AIServiceFactory.getService();
-    if (!aiService || typeof aiService.analyzeDocument !== 'function') {
-      return res.status(500).json({ error: 'AI provider not configured' });
+    if (id && analysis.metrics) {
+      const { promptTokens, completionTokens, totalTokens } = analysis.metrics;
+      await documentModel.addOpenAIMetrics(id, promptTokens, completionTokens, totalTokens);
     }
-
-    const analyzeDocument = await aiService.analyzeDocument(content, existingTagsList, existingCorrespondentList, existingDocumentTypesList, id || []);
-
-    // Persist token metrics when the active provider reports them (OpenAI/OpenRouter compatible).
-    if (id && analyzeDocument && analyzeDocument.metrics) {
-      try {
-        await documentModel.addOpenAIMetrics(
-          id,
-          analyzeDocument.metrics.promptTokens,
-          analyzeDocument.metrics.completionTokens,
-          analyzeDocument.metrics.totalTokens
-        );
-      } catch (metricsError) {
-        console.warn('Could not persist token metrics:', errorMessage(metricsError));
-      }
-    }
-
-    return res.json(analyzeDocument);
+    // Only what the page shows: a provider's answer object is never passed on whole.
+    const { document, metrics, truncated } = analysis;
+    return res.json({ document, metrics, truncated });
   } catch (error) {
-    console.error('Analysis error:', error);
-    return res.status(500).json({ error: errorMessage(error) });
+    console.error('[ERROR] Manual analysis:', errorMessage(error));
+    return res.status(502).json({ error: errorMessage(error) });
   }
 });
 

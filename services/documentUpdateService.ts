@@ -6,6 +6,7 @@
 // cannot differ between the ways a document reaches Tagvico.
 
 const config = require('../config/config');
+const { errorText: errorMessage } = require('./safeError');
 const paperlessService = require('./paperlessService');
 const controlledTaggingService = require('./controlledTaggingService');
 const customFieldsService = require('./customFieldsService');
@@ -35,7 +36,6 @@ interface DocumentUpdate {
   owner?: number;
 }
 
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 async function buildUpdateData(analysis: Analysis, doc: SourceDocument, content = ''): Promise<DocumentUpdate> {
   const updateData: DocumentUpdate = {};
@@ -47,7 +47,7 @@ async function buildUpdateData(analysis: Analysis, doc: SourceDocument, content 
   if (config.limitFunctions?.activateTagging !== 'no' && !heldFields.includes('tags')) {
     const { tagIds, errors } = await controlledTaggingService.processSuggestions(doc.id, analysis.document.tags);
     if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
+      console.warn(`[WARN] ${errors.length} tag(s) of document ${doc.id} could not be used.`);
     }
     updateData.tags = tagIds;
   } else if (config.limitFunctions?.activateTagging === 'no' && config.addAIProcessedTag === 'yes') {
@@ -57,7 +57,7 @@ async function buildUpdateData(analysis: Analysis, doc: SourceDocument, content 
     const tags = config.addAIProcessedTags.split(',');
     const { tagIds, errors } = await paperlessService.processTags(tags);
     if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
+      console.warn(`[WARN] ${errors.length} tag(s) of document ${doc.id} could not be used.`);
     }
     updateData.tags = tagIds;
     console.log('[DEBUG] Tagging is deactivated');
@@ -137,7 +137,7 @@ async function buildUpdateData(analysis: Analysis, doc: SourceDocument, content 
       });
       if (ownerMatch) {
         updateData.owner = ownerMatch.id;
-        console.log(`[DEBUG] Assigned owner ${ownerMatch.username} to document ${doc.id} via profile match`, ownerMatch.matched);
+        console.log(`[DEBUG] Assigned an owner to document ${doc.id} through its profile`);
       }
     } catch (error) {
       console.error('[ERROR] Error assigning owner profile:', errorMessage(error));

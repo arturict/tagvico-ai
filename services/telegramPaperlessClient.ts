@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
+import { errorText as errorMessage } from './safeError';
 
 type AxiosClient = ReturnType<typeof axios.create>;
 
@@ -37,7 +38,6 @@ export interface ConsumptionResult {
   task: PaperlessTask;
 }
 
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const TELEGRAM_DOCUMENT_MAX_BYTES = 50 * 1024 * 1024;
 
 function normalizeApiUrl(value: string): string {

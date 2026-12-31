@@ -4,6 +4,7 @@ import { PAPERLESS_ACCEPT } from './paperlessApi';
 import * as actionCenter from '../models/actionCenter';
 import { decryptSecret } from './secretBox';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
+import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
 
@@ -118,7 +119,7 @@ export async function pushCase(householdId: string, caseId: string, memberId: st
     actionCenter.addEvent(caseId, memberId, 'paperless.synced', { fingerprint: currentFingerprint });
     return { ok: true, documentId: action.paperlessDocumentId, fingerprint: currentFingerprint };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     actionCenter.markSynced(householdId, caseId, null, message);
     actionCenter.addEvent(caseId, memberId, 'paperless.sync_failed', { error: message });
     throw error;

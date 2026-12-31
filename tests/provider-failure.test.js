@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { classifyProviderFailure, requestedWaitMs, analysisFailure } = require('../dist/services/providerFailure');
+const { classifyProviderFailure, requestedWaitMs, analysisFailure, ProviderError } = require('../dist/services/providerFailure');
 
 const withStatus = (key, status) => Object.assign(new Error('Provider error'), { [key]: status });
 
@@ -15,11 +15,17 @@ test('provider problems are told apart from document problems', () => {
 });
 
 test('the reason survives the way through a provider service', () => {
-  const original = Object.assign(new Error('Too many requests'), { status: 429, headers: { 'retry-after': '7' } });
+  const original = Object.assign(new Error('Too many requests for sk-abcdefghijkl'), { status: 429, headers: { 'retry-after': '7' } });
   const failure = analysisFailure(original, 'ChatGPT plan');
-  assert.equal(failure.error, 'ChatGPT plan: Too many requests');
-  const wrapped = new Error('Document analysis failed', { cause: failure.cause });
-  assert.equal(classifyProviderFailure(wrapped), 'unavailable');
-  assert.equal(requestedWaitMs(wrapped), 7000);
+  assert.deepEqual(failure, {
+    document: { tags: [], correspondent: null },
+    metrics: null,
+    error: 'ChatGPT plan: The AI provider is limiting requests right now (HTTP 429).',
+    failure: 'unavailable',
+    retryAfterMs: 7000
+  }, 'only Tagvico\'s own words leave the service');
+  const passedOn = new ProviderError(failure.error, failure.failure, failure.retryAfterMs);
+  assert.equal(classifyProviderFailure(passedOn), 'unavailable');
+  assert.equal(requestedWaitMs(passedOn), 7000);
   assert.equal(requestedWaitMs(new Error('none')), null);
 });

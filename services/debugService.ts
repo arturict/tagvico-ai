@@ -1,11 +1,11 @@
 // service to debug the paperless-ngx api routes
 require('dotenv').config({ quiet: true });
 const axios = require('axios');
+const { errorText: errorMessage } = require('./safeError');
 const { PAPERLESS_ACCEPT } = require('./paperlessApi');
 const paperless_api = process.env.PAPERLESS_API_URL;
 const paperless_token = process.env.PAPERLESS_API_TOKEN;
 
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const getDocuments = async () => {
     try {

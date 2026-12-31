@@ -3,6 +3,7 @@ import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } fr
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
 import { executeApproval } from '@root/services/approvalExecutor';
+import { errorText } from '@root/services/safeError';
 
 /**
  * Decides one pending approval. Only owners and adults may; the model repeats the role check.
@@ -28,7 +29,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         revalidatePath('/inbox');
         revalidatePath('/companion');
         return Response.json({
-          error: error instanceof Error ? error.message : 'The change could not be applied',
+          error: errorText(error) || 'The change could not be applied',
           approval: actionCenter.getApproval(workspace.householdId, id)
         }, { status: 502 });
       }

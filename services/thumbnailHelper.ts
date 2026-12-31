@@ -6,6 +6,7 @@
  */
 
 const fsModule = require('fs');
+const { errorText: errorMessage } = require('./safeError');
 const fs = fsModule.promises;
 const path = require('path');
 const { createHash, randomUUID } = require('crypto');
@@ -213,7 +214,7 @@ async function loadThumbnail(id: number | string): Promise<thumbnailHelper.Thumb
       // A cache failure must not make document analysis fail. The fetched bytes
       // can still be used in-memory without putting private data in a fallback
       // public location.
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       console.warn(`[WARN] Could not persist private thumbnail cache: ${message}`);
     }
     return { thumbnailData: data, thumbnailAvailable: true, thumbnailMediaType };

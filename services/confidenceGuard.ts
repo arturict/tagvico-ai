@@ -41,16 +41,24 @@ const CONFIDENCE_FIELDS: confidenceGuard.ConfidenceField[] = [
   'owner'
 ];
 
+/** The confidence block of an answer, for providers that can enforce a JSON schema. */
+const CONFIDENCE_SCHEMA = {
+  type: 'object',
+  properties: Object.fromEntries(CONFIDENCE_FIELDS.map((field) => [field, { type: 'number' }])),
+  required: [...CONFIDENCE_FIELDS],
+  additionalProperties: false
+};
+
 function normaliseScore(score: unknown): number {
   const n = Number(score);
   if (!Number.isFinite(n)) return 0;
-  if (n < 0) return 0;
-  if (n > 1) return 1;
-  return n;
+  // Outside 0..1 the scale is unknown, for example 20 for 20 percent.
+  return n >= 0 && n <= 1 ? n : 0;
 }
 
 function getThreshold(): number {
-  return Number(process.env.REVIEW_THRESHOLD || CONFIG.reviewThreshold);
+  const configured = Number(process.env.REVIEW_THRESHOLD || CONFIG.reviewThreshold);
+  return configured >= 0 && configured <= 1 ? configured : CONFIG.reviewThreshold;
 }
 
 /**
@@ -166,6 +174,7 @@ Confidence scoring:
 export = {
   CONFIG,
   CONFIDENCE_FIELDS,
+  CONFIDENCE_SCHEMA,
   appendConfidencePrompt,
   annotateHeldFields,
   extractConfidence,

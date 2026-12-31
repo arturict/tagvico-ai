@@ -1,3 +1,4 @@
+const { errorText: errorMessage } = require('./safeError');
 /**
  * Transport-neutral companion bot internals.
  *
@@ -72,8 +73,7 @@ export const normalizedUrl = (value: unknown): string =>
 /**
  * Return the error message string from any thrown value.
  */
-export const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+export { errorMessage };
 
 /**
  * Parse a raw LLM response into a plain object, tolerating markdown fences.

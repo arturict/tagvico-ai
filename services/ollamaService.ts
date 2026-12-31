@@ -5,12 +5,14 @@ const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
 const { answerContract, existingNames, knownCustomFields } = require('./filingPrompt');
 const { normalizeProvider } = require('./providerCatalogService');
-const { analysisFailure } = require('./providerFailure');
+const { analysisFailure, providerError, UNREADABLE_ANSWER } = require('./providerFailure');
+const { PublicError, errorText: errorMessage } = require('./safeError');
+const confidenceGuard = require('./confidenceGuard');
 type ArchiveNames = import('./filingPrompt').ArchiveNames;
 type AnalysisOptions = { externalApiData?: unknown };
 type JsonSchema = Record<string, unknown>;
 type OllamaResponseData = {
-    response?: string | { tags?: unknown; correspondent?: unknown; title?: unknown; document_date?: unknown; document_type?: unknown; language?: unknown; custom_fields?: unknown };
+    response?: string | { tags?: unknown; correspondent?: unknown; title?: unknown; document_date?: unknown; document_type?: unknown; language?: unknown; custom_fields?: unknown; confidence?: unknown };
     prompt_eval_count?: number;
     eval_count?: number;
 };
@@ -20,7 +22,6 @@ const MINIMUM_CONTEXT = 4096;
 const CONTEXT_STEP = 8192;
 // Ollama unloads an idle model after five minutes by default.
 const MODEL_LOADED_MS = 5 * 60 * 1000;
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 /**
  * Service for document analysis using Ollama
@@ -31,7 +32,6 @@ class OllamaService {
     apiKey: string;
     client: ReturnType<typeof axios.create>;
     documentAnalysisSchema: JsonSchema;
-    playgroundSchema: JsonSchema;
     loadedContext = { size: 0, usedAt: 0 };
     /**
      * Initialize the Ollama service
@@ -59,26 +59,10 @@ class OllamaService {
                 custom_fields: {
                     type: "object",
                     additionalProperties: true
-                }
-            },
-            required: ["title", "correspondent", "tags", "document_type", "document_date", "language"]
-        };
-
-        // Schema for playground analysis (simpler version)
-        this.playgroundSchema = {
-            type: "object",
-            properties: {
-                title: { type: "string" },
-                correspondent: { type: "string" },
-                tags: {
-                    type: "array",
-                    items: { type: "string" }
                 },
-                document_type: { type: "string" },
-                document_date: { type: "string" },
-                language: { type: "string" }
+                confidence: confidenceGuard.CONFIDENCE_SCHEMA
             },
-            required: ["title", "correspondent", "tags", "document_type", "document_date", "language"]
+            required: ["title", "correspondent", "tags", "document_type", "document_date", "language", "confidence"]
         };
     }
 
@@ -134,7 +118,9 @@ class OllamaService {
 
             const names = { tags: existingTags, correspondents: existingCorrespondentList, documentTypes: existingDocumentTypesList };
             const prompt = await this._buildPrompt(content, names, validatedExternalApiData, customPrompt);
-            const systemPrompt = RestrictionPromptService.replacePlaceholders(this._generateSystemPrompt(), names.tags, names.correspondents);
+            const systemPrompt = confidenceGuard.appendConfidencePrompt(
+                RestrictionPromptService.replacePlaceholders(this._generateSystemPrompt(), names.tags, names.correspondents)
+            );
 
             const numCtx = this._calculateNumCtx(this._calculatePromptTokenCount(prompt + systemPrompt), RESPONSE_TOKENS);
 
@@ -154,47 +140,7 @@ class OllamaService {
 
             // Return results in consistent format
             return {
-                document: parsedResponse,
-                metrics: this._metricsFromOllamaResponse(response),
-                truncated: false
-            };
-        } catch (error) {
-            return analysisFailure(error);
-        }
-    }
-
-    /**
-     * Analyze a document in playground mode
-     * @param {string} content - Document content
-     * @param {string} prompt - User-provided prompt
-     * @returns {Object} Analysis results
-     */
-    async analyzePlayground(content: string, prompt: string) {
-        try {
-            this.refreshConfig();
-            // Generate playground system prompt (simpler than full analysis)
-            const systemPrompt = this._generatePlaygroundSystemPrompt();
-            const numCtx = this._calculateNumCtx(this._calculatePromptTokenCount(prompt + content + systemPrompt), RESPONSE_TOKENS);
-
-            // Call Ollama API
-            const response = await this._callOllamaAPI(
-                prompt + "\n\n" + JSON.stringify(content),
-                systemPrompt,
-                numCtx,
-                this.playgroundSchema
-            );
-
-            // Process response
-            const parsedResponse = this._processOllamaResponse(response);
-
-            // Check for missing data
-            if (parsedResponse.tags.length === 0 && parsedResponse.correspondent === null) {
-                console.warn('No tags or correspondent found in response from Ollama for Document. Please review your prompt or switch to OpenAI for better results.');
-            }
-
-            // Return results in consistent format
-            return {
-                document: parsedResponse,
+                document: confidenceGuard.annotateHeldFields(parsedResponse),
                 metrics: this._metricsFromOllamaResponse(response),
                 truncated: false
             };
@@ -215,7 +161,7 @@ class OllamaService {
                 return content.substring(0, Number(process.env.CONTENT_MAX_LENGTH));
             }
         } catch (error) {
-            console.error('Error truncating content:', error);
+            console.error('Error truncating content:', errorMessage(error));
         }
         return content;
     }
@@ -280,27 +226,6 @@ class OllamaService {
     }
 
     /**
-     * Generate system prompt for playground analysis
-     * @returns {string} System prompt
-     */
-    _generatePlaygroundSystemPrompt() {
-        return `
-            You are a document analyzer. Your task is to analyze documents and extract relevant information. You do not ask back questions. 
-            YOU MUSTNOT: Ask for additional information or clarification, or ask questions about the document, or ask for additional context.
-            YOU MUSTNOT: Return a response without the desired JSON format.
-            YOU MUST: Analyze the document content and extract the following information into this structured JSON format and only this format!:         {
-            "title": "xxxxx",
-            "correspondent": "xxxxxxxx",
-            "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
-            "document_type": "Invoice/Contract/...",
-            "document_date": "YYYY-MM-DD",
-            "language": "en/de/es/..."
-            }
-            ALWAYS USE THE INFORMATION TO FILL OUT THE JSON OBJECT. DO NOT ASK BACK QUESTIONS.
-        `;
-    }
-
-    /**
      * Estimate the tokens of a prompt. English averages about four characters
      * per token, German and OCR text about three. Too small an estimate makes
      * Ollama cut the start of the prompt without telling.
@@ -356,7 +281,7 @@ class OllamaService {
         });
 
         if (!response.data) {
-            throw new Error('Invalid response from Ollama API');
+            throw new PublicError('Invalid response from Ollama API');
         }
 
         return response.data;
@@ -368,26 +293,23 @@ class OllamaService {
      * @returns {Object} Parsed response
      */
     _processOllamaResponse(responseData: OllamaResponseData) {
-        // Check if we got a structured response or need to parse from text
-        if (responseData.response && typeof responseData.response === 'object') {
-            // We got a structured response directly
-            console.log('Using structured output response');
-            return {
-                tags: Array.isArray(responseData.response.tags) ? responseData.response.tags : [],
-                correspondent: responseData.response.correspondent || null,
-                title: responseData.response.title || null,
-                document_date: responseData.response.document_date || null,
-                document_type: responseData.response.document_type || null,
-                language: responseData.response.language || null,
-                custom_fields: responseData.response.custom_fields || null
-            };
-        } else if (responseData.response) {
-            // Fall back to parsing from text response
-            console.log('Falling back to text response parsing');
-            return this._parseResponse(responseData.response);
-        } else {
-            throw new Error('No response data from Ollama API');
-        }
+        const { response } = responseData;
+        if (!response) throw new PublicError('No response data from Ollama API');
+        return this._filingAnswer(typeof response === 'object' ? response : this._parseResponse(response));
+    }
+
+    /** The fields Tagvico reads from an answer. */
+    _filingAnswer(answer: Record<string, unknown>) {
+        return {
+            tags: Array.isArray(answer.tags) ? answer.tags : [],
+            correspondent: answer.correspondent || null,
+            title: answer.title || null,
+            document_date: answer.document_date || null,
+            document_type: answer.document_type || null,
+            language: answer.language || null,
+            custom_fields: answer.custom_fields || null,
+            confidence: answer.confidence ?? null
+        };
     }
 
     _metricsFromOllamaResponse(responseData: OllamaResponseData) {
@@ -407,26 +329,13 @@ class OllamaService {
      */
     _parseResponse(response: string) {
         const json = response.match(/\{[\s\S]*\}/)?.[0];
-        if (!json) throw new Error('The model did not answer with JSON');
-        let result;
-        try {
-            result = JSON.parse(json);
-        } catch {
+        // The parser's own message quotes the answer, so it is not passed on.
+        for (const candidate of json ? [json, this._sanitizeJsonString(json)] : []) {
             try {
-                result = JSON.parse(this._sanitizeJsonString(json));
-            } catch (error) {
-                throw new Error('The model answered with JSON that cannot be read', { cause: error });
-            }
+                return JSON.parse(candidate) as Record<string, unknown>;
+            } catch { /* try the repaired text */ }
         }
-        return {
-            tags: Array.isArray(result.tags) ? result.tags : [],
-            correspondent: result.correspondent || null,
-            title: result.title || null,
-            document_date: result.document_date || null,
-            document_type: result.document_type || null,
-            language: result.language || null,
-            custom_fields: result.custom_fields || null
-        };
+        throw new PublicError(UNREADABLE_ANSWER);
     }
 
     /**
@@ -471,13 +380,12 @@ class OllamaService {
             });
 
             if (!response.data || !response.data.response) {
-                throw new Error('Invalid response from Ollama API');
+                throw new PublicError('Invalid response from Ollama API');
             }
 
             return response.data.response;
         } catch (error) {
-            console.error('Error generating text with Ollama:', errorMessage(error));
-            throw error;
+            throw providerError(error);
         }
     }
 
@@ -501,7 +409,7 @@ class OllamaService {
                 return { status: 'ok', model: modelName };
             }
         } catch (error) {
-            console.error('Error checking Ollama service status:', errorMessage(error));
+            console.error('Error checking Ollama service status:', providerError(error).message);
         }
         return { status: 'error' };
     }

@@ -12,6 +12,7 @@ import {
 import paperlessService from './paperlessService';
 import tagUnificationInference from './tagUnificationInference';
 import tagUnificationStore from './tagUnificationStore';
+import { errorText as errorMessage } from './safeError';
 
 type PaperlessDocument = { id: number; tags?: number[]; title?: string };
 type PaperlessTag = { id: number; name: string; document_count?: number };
@@ -75,10 +76,6 @@ interface StoreDependency {
     error?: string;
   }): void;
   auditTrail(suggestionId: string): unknown[];
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function snapshotTags(tags: PaperlessTag[]): PaperlessTagSnapshot[] {

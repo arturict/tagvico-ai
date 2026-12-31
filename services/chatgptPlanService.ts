@@ -10,7 +10,8 @@ import chatgptPlanAuthService, { ChatGPTPlanError, RESOURCE } from './chatgptPla
 import { resolveDataDirectory } from './dataDirectory';
 import { externalDataText, filingPrompt, filingSchema } from './filingPrompt';
 import { openAIReasoningEffort } from './openaiModelParameters';
-import { analysisFailure } from './providerFailure';
+import { analysisFailure, parseModelAnswer, providerError, UNKNOWN_MODEL } from './providerFailure';
+import { errorText } from './safeError';
 
 const config = require('../config/config');
 const confidenceGuard = require('./confidenceGuard');
@@ -52,10 +53,12 @@ export function planError(body: unknown, status: number): ChatGPTPlanError {
   }
   const detail = typeof source.detail === 'string' ? source.detail
     : typeof error.message === 'string' ? error.message : '';
+  // The provider's own text stays out of the message: it can repeat the request.
+  if (UNKNOWN_MODEL.test(detail)) return new ChatGPTPlanError(code || `http_${status}`, `The chosen model is not available for this ChatGPT account (HTTP ${status}).`, status);
   const hint = status === 401 ? ' Sign in with ChatGPT again in Settings.'
     : status === 403 ? ' ChatGPT refused the request for this account, workspace or region.'
       : '';
-  return new ChatGPTPlanError(code || `http_${status}`, `ChatGPT plan request failed (HTTP ${status})${detail ? `: ${detail.slice(0, 200)}` : ''}.${hint}`, status);
+  return new ChatGPTPlanError(code || `http_${status}`, `ChatGPT plan request failed (HTTP ${status}).${hint}`, status);
 }
 
 /**
@@ -223,8 +226,6 @@ function cachedProbe(entry: ProbeCache[string] | undefined, slug: string): Probe
   return result && typeof result.ok === 'boolean' && Date.now() - Number(result.checkedAt) < PROBE_TTL_MS ? result : undefined;
 }
 
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
-
 class ChatGPTPlanService {
   model() {
     return String(process.env.CHATGPT_MODEL || config.chatgpt.model || '');
@@ -322,7 +323,7 @@ class ChatGPTPlanService {
       const models = await this.listModels();
       return { ok: true, latencyMs: Date.now() - started, models: models.map((model) => model.id) };
     } catch (error) {
-      return { ok: false, latencyMs: Date.now() - started, models: [] as string[], error: errorMessage(error) };
+      return { ok: false, latencyMs: Date.now() - started, models: [] as string[], error: errorText(providerError(error)) };
     }
   }
 
@@ -369,7 +370,7 @@ class ChatGPTPlanService {
         schema: { name: 'tagvico_document', schema: filingSchema(fieldNames), strict: true },
         reasoningEffort: process.env.AI_REASONING_EFFORT
       });
-      const document = confidenceGuard.annotateHeldFields(JSON.parse(result.text));
+      const document = confidenceGuard.annotateHeldFields(parseModelAnswer(result.text));
       return { document, metrics: result.usage, truncated: false };
     } catch (error) {
       return analysisFailure(error, 'ChatGPT plan');

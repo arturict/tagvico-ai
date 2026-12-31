@@ -491,8 +491,9 @@ async function fetchJson(
     cache: 'no-store'
   });
   if (!response.ok) {
-    const hint = await readBoundedResponse(response, 4096).catch(() => '');
-    throw new Error(`Model discovery returned HTTP ${response.status}${hint ? `: ${hint.slice(0, 180)}` : ''}`);
+    // The body can repeat the request with its key, so only the status is passed on.
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Model discovery returned HTTP ${response.status}`);
   }
   const body = await readBoundedResponse(response);
   try {

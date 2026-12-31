@@ -3,11 +3,11 @@
 const http = require('node:http');
 
 /**
- * An OpenAI-compatible chat endpoint that needs no key and costs nothing.
+ * An OpenAI-compatible chat endpoint, and Ollama's /api/generate, that needs no key and costs nothing.
  *
  * @param {object} [options]
  * @param {number} [options.latencyMs] Delay before every answer.
- * @param {(request: object) => unknown} [options.reply] Assistant content for a request; objects are sent as JSON.
+ * @param {(request: object) => unknown} [options.reply] Assistant content for a request, also as a promise; objects are sent as JSON.
  */
 async function startFakeAi(options = {}) {
   const requests = [];
@@ -32,17 +32,20 @@ async function startFakeAi(options = {}) {
       response.end(JSON.stringify(value));
     };
     if (request.url.endsWith('/models')) return send(200, { object: 'list', data: [{ id: 'fake-model', object: 'model' }] });
-    if (!request.url.endsWith('/chat/completions')) return send(404, { error: { message: 'Not found' } });
+    const ollama = request.url.endsWith('/api/generate');
+    if (!ollama && !request.url.endsWith('/chat/completions')) return send(404, { error: { message: 'Not found' } });
     requests.push(body);
     if (options.latencyMs) await new Promise((resolve) => setTimeout(resolve, options.latencyMs));
     const fault = faults.find((entry) => entry.times > 0);
     if (fault) {
       fault.times -= 1;
-      return send(fault.status, { error: { message: fault.message, type: 'injected' } }, fault.headers);
+      const message = typeof fault.message === 'function' ? fault.message(body, request.headers) : fault.message;
+      return send(fault.status, { error: { message, type: 'injected' } }, fault.headers);
     }
     const base = { id: 'chatcmpl-fake', created: 0, model: body.model };
     const forcedTool = body.tool_choice?.function?.name;
-    const content = reply(body);
+    const content = await reply(body);
+    if (ollama) return send(200, { response: typeof content === 'string' ? content : JSON.stringify(content), prompt_eval_count: 1200, eval_count: 80 });
     const message = forcedTool
       ? { role: 'assistant', content: null, tool_calls: [{ id: 'call_fake', type: 'function', function: { name: forcedTool, arguments: '{"supported":true}' } }] }
       : { role: 'assistant', content: typeof content === 'string' ? content : JSON.stringify(content) };
@@ -64,7 +67,7 @@ async function startFakeAi(options = {}) {
   return {
     url: `http://127.0.0.1:${server.address().port}/v1`,
     requests,
-    /** Lets the next `times` completions fail with this HTTP status. */
+    /** Lets the next `times` completions fail; the message may be made from the request, as some gateways do. */
     fail: (status, message = 'Injected failure', times = 1, headers = {}) => faults.push({ status, message, times, headers }),
     clearFaults: () => { faults.length = 0; },
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); })

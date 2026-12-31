@@ -107,7 +107,7 @@ test('a refused API key stops the scan and marks no document as failed', async (
   const result = await runtime.pipeline.runScan('scheduler');
   assert.equal(result.stopped, true);
   assert.equal(result.failed, 1);
-  assert.match(result.error, /Incorrect API key/);
+  assert.match(result.error, /refused the sign-in \(HTTP 401\)/);
   assert.equal(runtime.ai.requests.length, 1, 'no retry can fix a wrong key');
   for (const id of ids) assert.equal(await runtime.documents.isDocumentFailed(id), false);
   assert.equal(runtime.pipeline.scanControl.last.error, result.error);

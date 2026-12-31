@@ -1,3 +1,5 @@
+import { PublicError } from './safeError';
+
 /**
  * Tells a problem with one document from a problem with the AI provider.
  *
@@ -24,7 +26,7 @@ const UNREACHABLE = new Set([
   'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET'
 ]);
 
-const UNKNOWN_MODEL = /\b(?:unknown|no such|invalid|unsupported) model\b|\bmodel\b.{0,60}\b(?:not supported|not found|not available|no longer available|does not exist|was retired|deprecated)\b/i;
+export const UNKNOWN_MODEL = /\b(?:unknown|no such|invalid|unsupported) model\b|\bmodel\b.{0,60}\b(?:not supported|not found|not available|no longer available|does not exist|was retired|deprecated)\b/i;
 
 function fromStatus(status: number): ProviderFailure | null {
   if (REJECTED_STATUS.has(status)) return 'rejected';
@@ -35,6 +37,7 @@ function fromStatus(status: number): ProviderFailure | null {
 }
 
 export function classifyProviderFailure(error: unknown): ProviderFailure {
+  if (error instanceof ProviderError) return error.failure;
   let current: unknown = error;
   const messages: string[] = [];
   for (let depth = 0; current && depth < 6; depth += 1) {
@@ -59,6 +62,7 @@ export function classifyProviderFailure(error: unknown): ProviderFailure {
 
 /** How long the provider asked to wait, in milliseconds, or null. */
 export function requestedWaitMs(error: unknown): number | null {
+  if (error instanceof ProviderError) return error.retryAfterMs;
   let current: unknown = error;
   for (let depth = 0; current && depth < 6; depth += 1) {
     const { headers, responseHeaders, response, cause, lastError } = current as {
@@ -73,17 +77,80 @@ export function requestedWaitMs(error: unknown): number | null {
   return null;
 }
 
+/** The HTTP status, the error code and Tagvico's own message somewhere in the chain of causes. */
+function details(error: unknown) {
+  let own = '';
+  let status = 0;
+  let code = '';
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth += 1) {
+    const source = current as ErrorLike;
+    if (current instanceof PublicError) own ||= current.message;
+    status ||= Number(source.status ?? source.statusCode) || 0;
+    if (UNREACHABLE.has(String(source.code))) code ||= String(source.code);
+    current = source.lastError || source.cause;
+  }
+  if (!status) status = Number(/\b(?:HTTP|status(?: code)?)[ :]+(\d{3})\b/i.exec(error instanceof Error ? error.message : String(error))?.[1]) || 0;
+  return { own, status, code };
+}
+
 /**
- * The answer of a provider service when it could not analyze a document. The
- * original error goes along as `cause` for classifyProviderFailure. It is never
- * logged: SDK errors contain the request with the document text.
+ * Why the provider failed, in Tagvico's words. The provider's own words stay
+ * out: they can repeat the key or the document.
  */
+function describe(error: unknown, failure: ProviderFailure): string {
+  const { own, status, code } = details(error);
+  if (own) return own;
+  const http = status ? ` (HTTP ${status})` : code ? ` (${code})` : '';
+  if (status === 401) return `The AI provider refused the sign-in${http}. Check the key in Settings.`;
+  if (status === 402) return `The AI provider asks for payment${http}. Check the credit of your account.`;
+  if (status === 429) return `The AI provider is limiting requests right now${http}.`;
+  if (failure === 'rejected') return `The AI provider does not offer the chosen model or address${http}. Check both in Settings.`;
+  if (failure === 'unavailable') return status === 403
+    ? `The AI provider refused this request${http}.`
+    : `The AI provider could not be reached or did not answer in time${http}.`;
+  if (error instanceof SyntaxError) return UNREADABLE_ANSWER;
+  return status ? `The AI provider did not accept this request${http}.` : 'The AI provider could not handle this request.';
+}
+
+export const UNREADABLE_ANSWER = 'The AI provider gave an answer Tagvico cannot read.';
+
+/** A failed AI request. It carries what Tagvico needs to go on and nothing of the request. */
+export class ProviderError extends PublicError {
+  constructor(message: string, readonly failure: ProviderFailure, readonly retryAfterMs: number | null = null) {
+    super(message);
+    this.name = 'ProviderError';
+  }
+}
+
+export function providerError(error: unknown, provider = ''): ProviderError {
+  if (error instanceof ProviderError) return error;
+  const failure = classifyProviderFailure(error);
+  const message = describe(error, failure);
+  return new ProviderError(provider ? `${provider}: ${message}` : message, failure, requestedWaitMs(error));
+}
+
+/** The model's JSON answer. The parser's message would quote the document, so it is left out. */
+export function parseModelAnswer(text: unknown): Record<string, unknown> {
+  const raw = String(text ?? '').replace(/```(?:json)?\n?/gi, '').trim();
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  let answer: unknown = null;
+  if (start >= 0 && end > start) {
+    try { answer = JSON.parse(raw.slice(start, end + 1)); } catch { /* reported below */ }
+  }
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) throw new ProviderError(UNREADABLE_ANSWER, 'document');
+  return answer as Record<string, unknown>;
+}
+
+/** The answer of a provider service when it could not analyze a document. */
 export function analysisFailure(error: unknown, provider = '') {
-  const message = error instanceof Error ? error.message : String(error);
+  const { message, failure, retryAfterMs } = providerError(error, provider);
   return {
     document: { tags: [] as string[], correspondent: null },
     metrics: null,
-    error: provider ? `${provider}: ${message}` : message,
-    cause: error
+    error: message,
+    failure,
+    retryAfterMs
   };
 }

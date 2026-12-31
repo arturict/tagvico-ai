@@ -104,11 +104,8 @@ export async function filingPrompt(names: ArchiveNames, options: FilingPromptOpt
   return { system, fieldNames: fields.names };
 }
 
-const score = { type: 'number' };
-
 /** The answer as a strict JSON schema, for providers that can enforce one. */
 export function filingSchema(fieldNames: string[]) {
-  const confidence = { title: score, correspondent: score, tags: score, document_type: score, custom_fields: score, owner: score };
   const properties = {
     title: { type: 'string' },
     correspondent: { type: 'string' },
@@ -129,7 +126,7 @@ export function filingSchema(fieldNames: string[]) {
         additionalProperties: false
       }
     },
-    confidence: { type: 'object', properties: confidence, required: Object.keys(confidence), additionalProperties: false }
+    confidence: confidenceGuard.CONFIDENCE_SCHEMA
   };
   return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }

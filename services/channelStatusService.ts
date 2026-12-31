@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDataDirectory } from './dataDirectory';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
+import { errorText as errorMessage } from './safeError';
 
 /**
  * Truthful state of the Telegram and Discord bots.
@@ -184,7 +185,7 @@ export function reportChannel(
     fs.writeFileSync(temporary, JSON.stringify(reports), { mode: 0o600 });
     fs.renameSync(temporary, reportPath());
   } catch (error) {
-    console.warn('[Channels] Could not record channel status:', error instanceof Error ? error.message : String(error));
+    console.warn('[Channels] Could not record channel status:', errorMessage(error));
   }
 }
 

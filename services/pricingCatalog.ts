@@ -20,6 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import https from 'https';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
 
 interface CatalogEntry {
   input: number;
@@ -189,7 +190,7 @@ async function refresh(): Promise<void> {
       console.log(`[INFO] Model pricing catalog refreshed from models.dev (${Object.keys(models).length} models)`);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     console.warn(`[WARNING] Could not refresh model pricing from models.dev; using cached/static prices: ${message}`);
   } finally {
     refreshing = false;

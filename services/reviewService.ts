@@ -6,6 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
  
 const documentModel = require('../models/document');
  
@@ -84,7 +85,6 @@ interface StageSuggestionOptions {
   originalData?: JsonRecord;
   content?: string;
 }
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 /**
  * The write mode a legacy DRY_RUN value asks for, or null when it says nothing.

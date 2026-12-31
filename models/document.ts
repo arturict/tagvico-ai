@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { resolveDataDirectory } from '../services/dataDirectory';
+import { errorText as errorMessage } from '../services/safeError';
 
 // Ensure data directory exists
 const dataDir = resolveDataDirectory();
@@ -44,8 +45,6 @@ interface ReviewSuggestionRow {
   title: string | null;
 }
 
-const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
 
 const columnExists = (table: string, column: string): boolean =>
   db.prepare(`PRAGMA table_info(${table})`).all()
@@ -549,7 +548,7 @@ const documentModel = {
       // Bei UNIQUE constraint failure wird der existierende Eintrag aktualisiert
       const result = insertDocument.run(documentId, title, documentId);
       if (result.changes > 0) {
-        console.log(`[DEBUG] Document ${title} ${result.lastInsertRowid ? 'added to' : 'updated in'} processed_documents`);
+        console.log(`[DEBUG] Document ${documentId} ${result.lastInsertRowid ? 'added to' : 'updated in'} processed_documents`);
         return true;
       }
       return false;
@@ -794,7 +793,7 @@ const documentModel = {
         VALUES (?, ?, ?, ?)
       `).run(documentId, title, tagsString, correspondent);
       if (result.changes > 0) {
-        console.log(`[DEBUG] Original data for document ${title} saved`);
+        console.log(`[DEBUG] Original data for document ${documentId} saved`);
         return true;
       }
       return false;
@@ -836,7 +835,7 @@ const documentModel = {
         VALUES (?, ?, ?, ?)
       `).run(documentId, tagIdsString, title, correspondent);
       if (result.changes > 0) {
-        console.log(`[DEBUG] Document ${title} added to history`);
+        console.log(`[DEBUG] Document ${documentId} added to history`);
         return true;
       }
       return false;

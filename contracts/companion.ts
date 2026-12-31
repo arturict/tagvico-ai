@@ -378,6 +378,8 @@ export function describeCompanionModelError(error: unknown): CompanionErrorView 
   // The AI SDK wraps an error raised inside a response stream and keeps the original as its cause.
   const planError = [source, cause].find((candidate) => candidate.name === 'ChatGPTPlanError' && candidate.message);
   if (planError) return { code: 'chatgpt', message: String(planError.message) };
+  // Tagvico's own text about a failed request, see services/providerFailure.ts.
+  if (source.name === 'ProviderError') return { code: 'generic', message: String(source.message) };
   const status = Number(source.statusCode ?? source.status);
   const code = String(cause.code || source.code || '');
   const text = error instanceof Error ? error.message : '';

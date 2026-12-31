@@ -4,6 +4,7 @@ import path from 'node:path';
 import axios from 'axios';
 import { periodId, providerCategory } from './telemetryPrivacy';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
 
 const documentModel = require('../models/document');
 const reviewService = require('./reviewService');
@@ -101,7 +102,7 @@ function schedule(delayMs: number, generation: number, retriesRemaining = MAX_SH
       await sendNow();
       schedule(jitteredDelay(DAY_MS, 60 * MINUTE_MS), generation, MAX_SHORT_RETRIES);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       console.warn('[TELEMETRY] Heartbeat was not sent:', message);
       const status = axios.isAxiosError(error) ? error.response?.status : undefined;
       if (retriesRemaining > 0 && retryableStatus(status)) {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
 
 /**
  * Settings are saved by the web process into the shared data directory's .env.
@@ -56,7 +57,7 @@ export async function reconcile(): Promise<void> {
       try {
         await listener();
       } catch (error) {
-        console.warn('[Settings] Could not apply saved settings:', error instanceof Error ? error.message : String(error));
+        console.warn('[Settings] Could not apply saved settings:', errorMessage(error));
       }
     }
   } finally {

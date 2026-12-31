@@ -1,4 +1,7 @@
+// Before anything can log: no credential or document text reaches the log.
+require('./services/safeError').guardConsole();
 const express = require('express');
+const { errorText: errorMessage } = require('./services/safeError');
 const cron = require('node-cron');
 const path = require('path');
 const { readFileSync } = require('fs');
@@ -27,7 +30,6 @@ interface HttpResponse {
   json(body: unknown): HttpResponse;
 }
 const swaggerSpec = JSON.parse(readFileSync(path.join(__dirname, 'openapi.json'), 'utf8'));
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const { isAuthenticated } = require('./routes/auth');
 const { createRateLimiter } = require('./services/rateLimiter');
 const { blockLegacyPublicImages, removeLegacyPublicThumbnailCache } = require('./services/staticPathSecurity');
@@ -320,7 +322,7 @@ app.get('/health', async (_req: HttpRequest, res: HttpResponse) => {
 
 // Error handler
 app.use((err: Error, _req: HttpRequest, res: HttpResponse, _next: NextFunction) => {
-  console.error(err.stack);
+  console.error('[ERROR] in a request:', err);
   res.status(500).send('Something broke!');
 });
 
@@ -436,7 +438,7 @@ async function startServer() {
     try {
       require('./services/pricingCatalog').warmUp();
     } catch (error) {
-      console.warn('[WARNING] Could not warm model pricing catalog:', error instanceof Error ? error.message : String(error));
+      console.warn('[WARNING] Could not warm model pricing catalog:', errorMessage(error));
     }
     app.listen(port, (error?: Error) => {
       // Express 5 reports listen errors such as a used port here.

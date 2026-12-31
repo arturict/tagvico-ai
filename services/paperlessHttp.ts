@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { describeRefusedHost } from './connectionHint';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
+import { errorText as errorMessage } from './safeError';
 
 type AxiosClient = ReturnType<typeof axios.create>;
 interface RequestFailure {
@@ -78,7 +79,7 @@ export function createPaperlessClient(baseURL: string, token: string, timeout: n
 
 /** What Paperless said about a failed request, short enough for a log line. */
 export function paperlessErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   const data = (error as { response?: { data?: unknown } } | null)?.response?.data;
   if (!data || Buffer.isBuffer(data) || data instanceof ArrayBuffer) return message;
   const detail = typeof data === 'string' ? data : JSON.stringify(data);

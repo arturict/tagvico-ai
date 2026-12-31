@@ -62,7 +62,7 @@ class OpenAIBatchService {
       for (const item of items) {
         const line = byId.get(item.customId);
         if (!line || line.error || !line.response || line.response.status_code >= 400) {
-          item.reject(new Error(line?.error?.message || `No successful result for ${item.customId}`));
+          item.reject(Object.assign(new Error(line?.error?.message || `No successful result for ${item.customId}`), { status: line?.response?.status_code }));
         } else {
           item.resolve(line.response.body);
         }

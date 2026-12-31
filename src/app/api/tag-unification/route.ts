@@ -40,10 +40,7 @@ export async function POST(request: Request) {
         headers: { 'Cache-Control': 'no-store' }
       });
     } catch (error) {
-      // The AI SDK's wording for "the model answered, but not in the requested shape".
-      if (error instanceof Error && /no object generated/i.test(error.message)) {
-        throw new ApiError(502, 'The model did not return usable tag suggestions. Choose another model and try again.');
-      }
+      if (error instanceof Error && error.name === 'ProviderError') throw new ApiError(502, error.message);
       throw error;
     }
   } catch (error) {

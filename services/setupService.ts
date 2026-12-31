@@ -12,6 +12,7 @@ import {
   toolsNeedResponsesApi
 } from './openaiModelParameters';
 import { gatewayHeaders } from './gatewayHeaders';
+import { errorText as errorMessage } from './safeError';
 const runtimeConfig = require('../config/config');
 const { getDefaultModel, normalizeProvider, OPENCODE_BASE_URL } = require('./providerCatalogService');
 
@@ -35,10 +36,6 @@ const SETUP_TOOL_STANDARD_TOKEN_BUDGET = 64;
 
 // Only setup talks to OpenAI from here; loading the SDK for every start is not worth it.
 const openAiClient = (options: ClientOptions): OpenAI => new (require('openai').OpenAI)(options);
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function tokenLimitParam(model: string) {
   return isReasoningModel(model)
