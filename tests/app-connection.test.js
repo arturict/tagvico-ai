@@ -120,7 +120,7 @@ test('after a new address nothing happens until a person says which Paperless it
   await noticed();
 
   const { json: question } = await app.call('/api/paperless-connection');
-  assert.deepEqual([question.status, question.configured, question.stored], ['changed', other.url, app.paperless.url]);
+  assert.deepEqual(question, { status: 'changed', configured: other.url, stored: app.paperless.url });
   const refused = {
     scan: await app.api('/api/scan/now', {}),
     webhook: await app.api('/api/webhook/document', { document_id: 1 }),

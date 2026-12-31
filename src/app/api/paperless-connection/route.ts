@@ -11,7 +11,8 @@ const noStore = { headers: { 'Cache-Control': 'no-store' } };
 export async function GET() {
   try {
     await requireApiUser();
-    return Response.json(connectionState(), noStore);
+    // The generation is for running work only.
+    return Response.json({ ...connectionState(), generation: undefined }, noStore);
   } catch (error) { return apiError(error); }
 }
 
