@@ -37,7 +37,9 @@ function markFolder(folder) {
   try {
     fs.writeFileSync(path.join(folder, UNLOCKED), 'Tagvico started here without a lock. The Blood version refuses this folder until this file is deleted.\n', { flag: 'a' });
   } catch {
-    // Without the mark Blood would not notice. Where it never ran, everything stays as it was.
+    // A folder that takes neither a lock nor a file from us. Where Blood never ran, Tagvico starts
+    // as it always did. Blood then still notices it by the open database (setup.blood), except in
+    // the moment before that is open, and only at its very first start here.
     if (!there(UNLOCKED) && there(USED)) throw new Error(`The Blood version of Tagvico used this data folder, and Tagvico can neither lock it nor write to it. Check the permissions of ${folder}.`);
   }
   if (there(RUNNING)) refuse('The Blood version of Tagvico started at the same moment.');
