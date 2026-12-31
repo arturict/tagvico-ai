@@ -13,19 +13,22 @@ const ROOT = path.resolve(import.meta.dirname, '../..');
 const SCRIPT = path.join(ROOT, 'scripts/switch-version.sh');
 const IMAGE = process.env.SWITCH_NODE_IMAGE || 'tagvico-switch-node';
 const DOCKER = execFileSync('sh', ['-c', 'command -v docker']).toString().trim();
+// Released before the current version asked whether a new address is the same Paperless.
+const OLD_IMAGE = process.env.SWITCH_OLD_IMAGE || 'ghcr.io/arturict/tagvico-ai:3.5.1';
 const docker = (...args) => execFileSync(DOCKER, args, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'tagvico-switch-script-'));
 const homes = [];
 
 /** An installation in its own folder, with a volume name nobody could guess. */
-function install(name, { volume = `${name}-somewhere-else` } = {}) {
+function install(name, { volume = `${name}-somewhere-else`, image = IMAGE } = {}) {
   const dir = path.join(work, name);
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, 'compose.yml'), `name: ${name}
 services:
   tagvico-ai:
-    image: ${IMAGE}
+    image: \${TEST_IMAGE:-${image}}
+    pull_policy: missing
     environment:
       TAGVICO_AI_PORT: 3456
       TAGVICO_TELEMETRY_ENDPOINT: http://127.0.0.1:9/
@@ -60,18 +63,25 @@ function remembered(tar) {
   const db = new DatabaseSync(path.join(out, 'data/documents.db'));
   try { return db.prepare('SELECT reason FROM ignored_documents WHERE document_id = 77').get()?.reason; } finally { db.close(); }
 }
+/** The address that the records belong to, as both versions keep it. */
+function stored(home) {
+  const out = fs.mkdtempSync(path.join(work, 'look-'));
+  execFileSync('tar', ['-x', '-C', out, '-f', '-'], { input: docker('cp', `${id(home)}:/app/data`, '-') });
+  const db = new DatabaseSync(path.join(out, 'data/documents.db'));
+  try { return db.prepare('SELECT address FROM paperless_identity').get()?.address; } finally { db.close(); }
+}
 const inVolume = (home) => remembered(docker('cp', `${id(home)}:/app/data`, '-'));
 const copies = (home) => fs.readdirSync(home.dir).filter((name) => name.startsWith('tagvico-backup-'));
 
-/** Runs the script. `broken` is shell code that sees every call of docker first. */
-function change(home, target, { broken, patience = 90, started } = {}) {
-  let PATH = process.env.PATH;
-  if (broken) {
-    const bin = fs.mkdtempSync(path.join(work, 'bin-'));
-    fs.writeFileSync(path.join(bin, 'docker'), `#!/bin/sh\n${broken}\nexec ${DOCKER} "$@"\n`, { mode: 0o755 });
-    PATH = `${bin}:${PATH}`;
-  }
-  const child = spawn(SCRIPT, [target], { cwd: home.dir, env: { ...process.env, PATH, TAGVICO_SWITCH_TIMEOUT: String(patience) } });
+const real = (tool) => execFileSync('sh', ['-c', `command -v ${tool}`]).toString().trim();
+/**
+ * Runs the script. `broken` is shell code that sees every call of docker first, and `tools` the
+ * same for other programs, by name.
+ */
+function change(home, target, { broken, tools = {}, patience = 90, started, env = {} } = {}) {
+  const bin = fs.mkdtempSync(path.join(work, 'bin-'));
+  for (const [tool, code] of Object.entries({ ...(broken ? { docker: broken } : {}), ...tools })) fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\n${code}\nexec ${real(tool)} "$@"\n`, { mode: 0o755 });
+  const child = spawn(SCRIPT, [target], { cwd: home.dir, env: { ...process.env, ...env, PATH: `${bin}:${process.env.PATH}`, TAGVICO_SWITCH_TIMEOUT: String(patience) } });
   const result = { child, text: '' };
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (part) => { result.text += part; started?.(result); });
   return new Promise((resolve) => child.once('close', (code) => resolve({ ...result, code })));
@@ -83,6 +93,8 @@ async function asBefore(home, before_, result, message) {
   assert.match(result.text, message);
   assert.doesNotMatch(result.text, /now runs/);
   assert.equal(home.env(), before_.env, '.env is as before, to the byte');
+  assert.equal(fs.statSync(path.join(home.dir, '.env')).mode & 0o777, 0o600);
+  assert.ok(!fs.existsSync(path.join(home.dir, '.env.switch')), 'no half-written file stays');
   if (before_.speaks) assert.equal(speaks(home), before_.speaks, result.text);
   assert.equal(running(home), Boolean(before_.speaks));
 }
@@ -211,6 +223,94 @@ test('goes back to Blood when the current version does not start', async () => {
   await asBefore(home, state, await change(home, 'node', { broken: 'case "$COMPOSE_FILE:$*" in *blood*) ;; *"compose up -d"*) echo "no space left" >&2; exit 1 ;; esac' }), /did not start\. Going back to the Blood version[\s\S]*runs again/);
   assert.equal(inVolume(home), 'still here');
   assert.equal((await change(home, 'node')).code, 0);
+});
+
+/**
+ * Every program that takes part in saving the two settings fails at every one of its calls, those
+ * that write also after half of their work. `count` numbers the calls.
+ */
+const count = (file) => `n=$(($(cat ${file} 2>/dev/null || echo 0) + 1)); echo $n > ${file}`;
+test('.env is either the old or the new one, wherever saving it fails', async () => {
+  // Not the last line, and without an end of line: the easiest things to lose.
+  const mine = `COMPOSE_FILE=compose.yml\n${home.env()}LAST=x`;
+  const plain = home.env();
+  fs.writeFileSync(path.join(home.dir, '.env'), mine);
+  try {
+    for (const target of ['blood', 'node']) {
+      if (target === 'node') assert.equal((await change(home, 'blood')).code, 0);
+      const state = { env: home.env(), speaks: target === 'blood' ? 'node' : 'blood' };
+      const calls = {};
+      // First only count, with a failure at the very end that brings everything back.
+      const marks = Object.fromEntries(['cp', 'awk', 'sed', 'ls', 'mv'].map((tool) => [tool, path.join(work, `${target}-${tool}`)]));
+      const mine_ = (tool) => ({ cp: '*.env*', awk: '*COMPOSE_FILE*', sed: '*COMPOSE_FILE*', ls: '*.env*', mv: '*.env*' })[tool];
+      const only = (tool, code) => `case "$*" in ${mine_(tool)}) ${count(marks[tool])}; ${code} ;; esac`;
+      await asBefore(home, state, await change(home, target, { tools: { ...Object.fromEntries(['cp', 'awk', 'sed', 'ls'].map((tool) => [tool, only(tool, ':')])), mv: only('mv', 'exit 1') } }), /could not be saved\. Going back/);
+      for (const [tool, mark] of Object.entries(marks)) { calls[tool] = Number(fs.readFileSync(mark, 'utf8')); assert.ok(calls[tool] > 0, tool); }
+      for (const tool of ['cp', 'awk', 'sed', 'ls']) {
+        for (let at = 1; at <= calls[tool]; at += 1) {
+          for (const half of ['cp', 'awk'].includes(tool) ? [false, true] : [false]) {
+            fs.rmSync(marks[tool]);
+            const code = !half ? 'exit 1' : tool === 'cp' ? 'head -c 20 "$2" > "$3"; exit 1' : `${real(tool)} "$@" | head -c 20; exit 1`;
+            const result = await change(home, target, { tools: { [tool]: only(tool, `[ $n != ${at} ] || { ${code}; }`) } });
+            await asBefore(home, state, result, /Nothing was changed|Going back/);
+          }
+        }
+      }
+      // It cannot be written completely.
+      await asBefore(home, state, await change(home, target, { tools: { awk: `case "$*" in *COMPOSE_FILE*) ${real('awk')} "$@" | head -c 12; exit 0 ;; esac` } }), /Nothing was changed/);
+      // Done, but reported as failed: then it is the new one, and nothing goes back.
+      const odd = await change(home, target, { tools: { mv: only('mv', `${real('mv')} "$@"; exit 1`) } });
+      assert.equal(odd.code, 0, odd.text);
+      assert.equal(speaks(home), target);
+      assert.match(await change(home, 'status').then(({ text }) => text), new RegExp(`set to: ${target}`));
+      assert.ok(home.env().includes('LAST=x\n') && home.env().startsWith('# mine'), home.env());
+    }
+  } finally { fs.writeFileSync(path.join(home.dir, '.env'), plain); }
+});
+
+test('does not start when .env belongs to somebody else', { skip: process.getuid?.() === 0 }, async () => {
+  const state = { env: home.env(), speaks: 'node' };
+  const container = id(home);
+  // What "cp -p" does with the file of another user: the copy is one's own.
+  await asBefore(home, state, await change(home, 'blood', { tools: { ls: 'case "$*" in *.env.switch*) echo "-rw------- 1 4242 4242 1 x"; exit 0 ;; esac' } }), /need to be its owner.*Nothing was changed/);
+  assert.equal(id(home), container);
+});
+
+/** Sets another Paperless address in the data folder, as Settings would. */
+const address = (home, to) => docker('exec', '-u', '0', id(home), 'sh', '-c', `f=/app/data/.env; grep -v ^PAPERLESS_API_URL= $f > /tmp/env; echo PAPERLESS_API_URL=${to} >> /tmp/env; cat /tmp/env > $f`);
+test('goes back only to a version that waits for the answer about the Paperless', async () => {
+  const old = install(`tagvico-switch-old-${process.pid}`, { image: OLD_IMAGE });
+  old.compose('up', '-d');
+  await until('version 3.5.1', () => speaks(old) === 'node');
+  docker('exec', id(old), 'sh', '-c', 'echo PAPERLESS_API_URL=http://old.example/api >> /app/data/.env');
+  docker('exec', id(old), 'node', '-e', "new (require('node:sqlite').DatabaseSync)('/app/data/documents.db').exec(\"INSERT INTO ignored_documents (document_id, title, reason) VALUES (77, 'x', 'still here')\")");
+  assert.equal((await change(old, 'blood')).code, 0);
+  // Without a question the old version is fine.
+  const fine = await change(old, 'node');
+  assert.equal(fine.code, 0, fine.text);
+  assert.equal((await change(old, 'blood')).code, 0);
+
+  address(old, 'http://new.example/api');
+  const state = { env: old.env(), speaks: 'blood' };
+  const container = id(old);
+  await asBefore(old, state, await change(old, 'node'), /answer the question there[\s\S]*Nothing was changed/);
+  assert.equal(id(old), container, 'Blood was not even stopped');
+
+  // Changed in the last moment, while Blood was being stopped.
+  address(old, 'http://old.example/api');
+  const flag = path.join(work, 'address-once');
+  const broken = `case "$*" in "compose stop"*) if [ ! -f ${flag} ]; then : > ${flag}; ${DOCKER} exec -u 0 $(${DOCKER} ps -q --filter label=com.docker.compose.project=${old.name}) sh -c 'echo PAPERLESS_API_URL=http://new.example/api >> /app/data/.env'; fi ;; esac`;
+  await asBefore(old, state, await change(old, 'node', { broken }), /answer the question there[\s\S]*Going back to the Blood version[\s\S]*runs again/);
+  // When Blood cannot say, the careful side.
+  address(old, 'http://old.example/api');
+  await asBefore(old, state, await change(old, 'node', { broken: 'case "$*" in *paperless-connection*) exit 1 ;; esac' }), /Nothing was changed/);
+
+  // A version that asks as well may go on, and the question stays.
+  address(old, 'http://new.example/api');
+  const updated = await change(old, 'node', { env: { TEST_IMAGE: IMAGE } });
+  assert.equal(updated.code, 0, updated.text);
+  assert.equal(speaks(old), 'node');
+  assert.equal(stored(old), 'http://old.example');
 });
 
 test('refuses where there is no data', async () => {

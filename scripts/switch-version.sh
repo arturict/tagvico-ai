@@ -17,19 +17,34 @@ overlay=docker-compose.blood.yml
 [ "$source" = "$PWD" ] || overlay=$source/$overlay
 
 refuse() { echo "$1 Nothing was changed." >&2; exit 1; }
-saved() { [ -f .env ] && sed -n "s/^$1=//p" .env | tail -n 1 | tr -d "\"'" || true; }
 
-# Replaces one setting of .env and keeps every other line, the owner and the permissions. The
-# new file is complete before it takes the place of the old one.
-save() {
-  file=$(readlink -f .env 2>/dev/null || echo .env)
-  if [ -f "$file" ]; then cp -p "$file" "$file.switch"; else [ -n "$2" ] || return 0; (umask 077 && : > "$file.switch"); fi &&
-  { if [ -f "$file" ]; then sed "/^$1=/d" "$file"; fi && { [ -z "$2" ] || printf '%s=%s\n' "$1" "$2"; }; } > "$file.switch" &&
-  mv "$file.switch" "$file"
+# .env gets both settings in one step: the whole new file is written and checked next to it, and
+# then takes its place at once. So .env is always either the old or the new one.
+settings=$(readlink -f .env 2>/dev/null) || settings=$PWD/.env
+draft=$settings.switch
+others() { sed -e '/^COMPOSE_FILE=/d' -e '/^TAGVICO_SOURCE=/d' "$1"; }
+holds() {
+  one=$(sed -n 's/^COMPOSE_FILE=//p' "$1") && two=$(sed -n 's/^TAGVICO_SOURCE=//p' "$1") && [ "$one" = "$2" ] && [ "$two" = "$3" ]
 }
+access() { ls -ldn "$1" | awk '{ print $1, $3, $4 }'; }
 
+# Writes the draft with these values of COMPOSE_FILE and TAGVICO_SOURCE; an empty one is left out.
+# Every other line stays, and so do the owner and the permissions.
+draft_settings() {
+  [ ! -L "$settings" ] && { [ -f "$settings" ] || [ ! -e "$settings" ]; } || return 1
+  rm -f "$draft" || return 1
+  if [ -f "$settings" ]; then from=$settings; cp -p "$settings" "$draft"; else from=/dev/null; (umask 077 && : > "$draft"); fi || return 1
+  files_=$1 source_=$2 awk '!/^(COMPOSE_FILE|TAGVICO_SOURCE)=/ { print }
+    END { if (ENVIRON["files_"] != "") print "COMPOSE_FILE=" ENVIRON["files_"]; if (ENVIRON["source_"] != "") print "TAGVICO_SOURCE=" ENVIRON["source_"] }' "$from" > "$draft" || return 1
+  old_lines=$(others "$from") && new_lines=$(others "$draft") && [ "$old_lines" = "$new_lines" ] && holds "$draft" "$1" "$2" || return 1
+  [ "$from" = /dev/null ] || { old_access=$(access "$settings") && new_access=$(access "$draft") && [ -n "$old_access" ] && [ "$old_access" = "$new_access" ]; }
+}
 [ -z "${COMPOSE_FILE:-}" ] || refuse "COMPOSE_FILE is set in this shell and would win over .env. Unset it first."
-files=$(saved COMPOSE_FILE)
+files=
+if [ -e .env ]; then
+  files=$(sed -n 's/^COMPOSE_FILE=//p' .env) || refuse "$PWD/.env could not be read."
+  files=$(printf '%s\n' "$files" | tail -n 1 | tr -d "\"'")
+fi
 own=$(printf '%s' "$files" | tr ':' '\n' | grep -v 'docker-compose\.blood\.yml$' | paste -sd: -)
 if [ "$own" = "$files" ]; then now=node; else now=blood; fi
 if [ -z "$own" ]; then
@@ -80,6 +95,7 @@ undo() {
   set +e
   echo "$1 Going back to $(name_of "$now")." >&2
   [ -z "${copying:-}" ] || rm -rf "$copying"
+  rm -f "$draft"
   case "$before" in
     running)
       if for_version "$now" up -d "$service" >&2 && healthy "$now"; then
@@ -95,12 +111,37 @@ undo() {
   exit 1
 }
 
+# Whether Blood waits for somebody to say if a new address is the same Paperless as before, or
+# nobody can tell.
+question() {
+  says=$(for_version blood run --rm --no-deps -T --entrypoint ./tagvico "$service" paperless-connection 2>/dev/null) || says=
+  case "$says" in *"paperless-connection: ok"* | *"paperless-connection: none"*) return 1 ;; *) return 0 ;; esac
+}
+# Current versions after 3.5.1 wait for that answer too. An older one would go on at once and write
+# to the documents of the new Paperless what belongs to those of the old one.
+waits_too() { for_version node run --rm --no-deps -T --entrypoint sh "$service" -c 'grep -q assertSameConnection dist/services/paperlessConnection.js' >/dev/null 2>&1; }
+unanswered="The Paperless address was changed, and nobody has said yet whether it is still the same Paperless. The current version you would go back to is too old to wait for that answer, so it would write to the wrong documents. Do one of these first: open Tagvico and answer the question there; or set the old Paperless address again; or update the current version to one newer than 3.5.1, for example with: COMPOSE_FILE='$own' docker compose pull $service."
+
 change_to() {
   target=$1
+  # A list Compose would find by itself needs no setting.
+  if [ "$target" = blood ]; then
+    keep=$own:$overlay
+    if [ "$source" = "$PWD" ]; then from_source=; else from_source=$source; fi
+  else
+    from_source=
+    case "$own" in *:*) keep=$own ;; compose.y*ml | docker-compose.y*ml) keep= ;; *) keep=$own ;; esac
+  fi
   for_version node config -q && for_version blood config -q || refuse "Docker Compose cannot use these files."
   id=$(container "$now") || refuse "Docker could not say whether Tagvico runs."
   case "$id" in *"
 "*) refuse "There is more than one $service container." ;; esac
+  # Better now than after Tagvico was stopped.
+  trap 'rm -f "$draft"; exit 1' INT TERM HUP
+  draft_settings "$keep" "$from_source" || { rm -f "$draft"; refuse "The setting in $settings could not be prepared. You need to be its owner and to have some free disk space."; }
+  rm -f "$draft"
+  trap - INT TERM HUP
+  if [ "$target" = node ] && question && ! waits_too; then refuse "$unanswered"; fi
   # This takes minutes the first time, and Tagvico goes on running meanwhile.
   [ "$target" = node ] || for_version blood build "$service" || refuse "The Blood version could not be built."
 
@@ -121,6 +162,8 @@ change_to() {
   place=$(storage "$id") || place=
   [ -n "$place" ] || undo "The data folder $folder is not on a volume of its own, so it could get lost."
   [ "$before" != running ] || for_version "$now" stop "$service" || undo "Tagvico could not be stopped."
+  # Somebody may have changed the address until it stopped.
+  if [ "$target" = node ] && question && ! waits_too; then undo "$unanswered"; fi
 
   if [ "$target" = blood ]; then
     copying=tagvico-backup-$(date +%Y%m%d-%H%M%S)
@@ -144,13 +187,9 @@ change_to() {
     undo "$(name_of "$target") did not answer."
   fi
 
-  if [ "$target" = blood ]; then
-    { [ "$source" = "$PWD" ] || save TAGVICO_SOURCE "$source"; } && save COMPOSE_FILE "$own:$overlay" || undo "The setting in .env could not be saved."
-  else
-    # A list Compose would find by itself needs no setting.
-    case "$own" in *:*) keep=$own ;; compose.y*ml | docker-compose.y*ml) keep= ;; *) keep=$own ;; esac
-    save COMPOSE_FILE "$keep" && save TAGVICO_SOURCE "" || undo "The setting in .env could not be saved."
-  fi
+  draft_settings "$keep" "$from_source" || undo "The setting in .env could not be prepared."
+  trap '' INT TERM HUP
+  mv -f "$draft" "$settings" || holds "$settings" "$keep" "$from_source" || undo "The setting in .env could not be saved."
   trap - INT TERM HUP
 }
 
