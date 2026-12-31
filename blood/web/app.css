@@ -40,8 +40,8 @@ small, .muted { color: var(--muted); font-size: 13px; }
 .side .foot { margin-top: auto; display: grid; gap: 6px; padding: 0 8px; }
 main { padding: 28px 24px 60px; display: grid; gap: 20px; align-content: start; width: 100%; max-width: 900px; margin: 0 auto; }
 .lock { grid-column: 1 / -1; padding: 10px 16px; border-bottom: 1px solid var(--line); color: var(--warn); }
-.ask { color: inherit; background: color-mix(in srgb, var(--warn) 12%, transparent); }
-.ask .row { margin-top: 8px; }
+.sole { display: grid; gap: 8px; color: inherit; background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.sole p { max-width: 80ch; overflow-wrap: anywhere; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; } .row > .grow, .grow { flex: 1; min-width: 0; }
 .stack { display: grid; gap: 12px; }
 .card { border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: grid; gap: 12px; }

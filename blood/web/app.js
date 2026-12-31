@@ -153,9 +153,9 @@ function onlyWriter({ address, previous }) {
     say('Thank you. Tagvico checks for about a minute, then it can write.');
     await frame();
   };
-  return h('div', { className: 'lock ask', role: 'status' },
-    h('strong', {}, 'Tagvico only reads for now. '),
-    `Does another Tagvico work on the Paperless at ${address}? This version cannot see a current version that uses another data folder. Two at once could undo each other's changes, so stop the other one first.`,
+  return h('div', { className: 'lock sole', role: 'status' },
+    h('strong', {}, 'Tagvico only reads for now.'),
+    h('p', {}, `Does another Tagvico work on the Paperless at ${address}? This version cannot see a current version that uses another data folder. Two at once could undo each other's changes, so stop the other one first.`),
     previous && h('p', {}, `Before, this Tagvico worked with ${previous}. If ${address} is another archive, actions, suggestions and approvals from before stay away from it.`),
     h('div', { className: 'row' }, previous
       ? [button('No other Tagvico, same archive', confirm(true)), button('No other Tagvico, different archive', confirm(false))]

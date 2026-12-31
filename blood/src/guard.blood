@@ -77,10 +77,14 @@ pub fn confirm(url: str, other: bool) needs { tagvico.conf.Boot, std.sys.Fs, std
 /// Refuses to use something stored at `made` when it belongs to a Paperless connected earlier:
 /// the same document number is another document there.
 pub fn belongs(made: str) needs { tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
-    let since = tagvico.js.s(note(), "since")
-    if !since.is_empty() && !made.is_empty() && std.text.cmp(moment(made), moment(since)) is .Less {
+    if from_before(made, tagvico.js.s(note(), "since")) {
         fail tagvico.Fault.new(409, "This belongs to the Paperless that was connected before, so nothing was changed.")
     }
+}
+
+/// The clock counts whole seconds, so the same second counts as before.
+fn from_before(made: str, since: str) -> bool {
+    !since.is_empty() && !made.is_empty() && !(std.text.cmp(moment(made), moment(since)) is .Greater)
 }
 
 /// SQLite and ISO spellings of a time, made comparable.
@@ -160,7 +164,7 @@ fn judge(claims: Vec<Claim>, now: i64, mine: str, settled: bool) -> Step {
 /// What the guard knows between two looks.
 pub struct Watch { url: str = "", token: str = "", id: str = "", tag: i64 = 0, since: i64 = 0, settled: bool = false, next: i64 = 0, said: str = "" }
 
-const CHECKING: str = "Tagvico is checking that no other Blood version writes to this Paperless. This takes a little over a minute after a start."
+pub const CHECKING: str = "Tagvico is checking that no other Blood version writes to this Paperless. This takes a little over a minute after a start."
 const TAKEN: str = "Another Blood version of Tagvico uses this Paperless. Tagvico only reads until that one stops. If it crashed, or if this one did, the claim ends by itself within 5 minutes."
 const USED: str = "Tagvico's own tag in Paperless was put on a document, so Tagvico does not touch it any more. It makes a new one within 5 minutes."
 pub const ASK: str = "Confirm first that no other Tagvico works on this Paperless. Until then Tagvico only reads."
@@ -321,5 +325,8 @@ test "only one claim counts" {
 
 test "times are comparable in both spellings" {
     assert moment("2026-12-31T10:00:00Z") == "2026-12-31 10:00:00"
-    assert std.text.cmp(moment("2026-12-31 09:59:59"), moment("2026-12-31T10:00:00.000Z")) is .Less
+    assert from_before("2026-12-31 09:59:59", "2026-12-31T10:00:00.000Z")
+    assert from_before("2026-12-31 10:00:00", "2026-12-31T10:00:00Z")
+    assert !from_before("2026-12-31 10:00:01", "2026-12-31T10:00:00Z")
+    assert !from_before("2026-12-31 10:00:01", "")
 }

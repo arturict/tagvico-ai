@@ -427,6 +427,8 @@ fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household
         let same = tagvico.js.get(body, "sameArchive")
         if !known.is_empty() && !(known == url) && !same.is_bool() { fail tagvico.Fault.on_field(400, "sameArchive", "Say whether this is the same archive at a new address.") }
         tagvico.guard.confirm(url, !known.is_empty() && !(known == url) && same == std.json.Value.Bool { value: false })?
+        // The next look would say so too, up to a second later.
+        tagvico.state.State.shut_gate(tagvico.guard.CHECKING)
         return .Some(json(tagvico.js.obj([("ok", tagvico.js.yes(true))])))
     }
     if a.is("GET", "/api/providers/*/models") {
