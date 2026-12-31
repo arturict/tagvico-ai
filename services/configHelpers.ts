@@ -66,7 +66,7 @@ function parseBooleanFlag(value: Scalar, fallback = 'no'): string {
     return value ? 'yes' : 'no';
   }
 
-  const normalized = String(value).toLowerCase();
+  const normalized = String(value).trim().toLowerCase();
   return ['yes', 'true', '1', 'on'].includes(normalized) ? 'yes' : 'no';
 }
 

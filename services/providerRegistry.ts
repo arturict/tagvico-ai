@@ -371,8 +371,11 @@ function getProviderDefinitions(): ProviderDefinition[] {
   return [...definitions];
 }
 
+/** The model saved for a provider. An empty value counts as not saved, so an older key still applies. */
 function getConfiguredModel(definition: ProviderDefinition, env: Environment): string {
-  return environmentValue(env, definition.modelEnvironmentKey, definition.legacyModelEnvironmentKeys);
+  return [definition.modelEnvironmentKey, ...(definition.legacyModelEnvironmentKeys || [])]
+    .map((key) => String(env[key] || '').trim())
+    .find(Boolean) || '';
 }
 
 function normalizeReasoningOptions(

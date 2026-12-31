@@ -1,3 +1,5 @@
+const { parseBooleanFlag } = require('./configHelpers');
+
 type TagGroup = { id: string; name: string; preset?: boolean; permanent?: boolean; enabled: boolean; tags: string[] };
 type Environment = Record<string, unknown>;
 
@@ -69,7 +71,7 @@ function flattenVocabulary(groups: TagGroup[]): string[] {
 function getConfig(env: Environment = process.env) {
   const groups = parseGroups(env.TAG_GROUPS_JSON);
   const maximum = Math.min(10, Math.max(1, Number.parseInt(String(env.TAG_MAX_PER_DOCUMENT || '4'), 10) || 4));
-  return { enabled: String(env.CONTROLLED_TAGGING_ENABLED || 'no') === 'yes', maximum, groups, vocabulary: flattenVocabulary(groups) };
+  return { enabled: parseBooleanFlag(env.CONTROLLED_TAGGING_ENABLED) === 'yes', maximum, groups, vocabulary: flattenVocabulary(groups) };
 }
 
 function enforceSuggestions(suggestions: unknown, env: Environment = process.env) {

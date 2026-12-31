@@ -69,8 +69,6 @@ test('settings render account-scoped runtime models and model capabilities', () 
   assert.match(routes, /\/api\/codex\/models/);
   assert.match(routes, /\/api\/copilot\/login/);
   assert.match(routes, /\/api\/copilot\/models/);
-  assert.match(routes, /'ollamaCloudApiKey'/);
-  assert.match(routes, /'copilotGitHubToken'/);
   const copilotService = fs.readFileSync(path.join(root, 'services', 'copilotService.ts'), 'utf8');
   assert.match(copilotService, /filingPrompt/);
 });

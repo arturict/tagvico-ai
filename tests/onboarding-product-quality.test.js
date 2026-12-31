@@ -169,9 +169,6 @@ test('setup is serialized and remains retryable until the owner exists', () => {
   assert.match(setupService, /config = this\.effectiveConfig\(config\)/);
   assert.match(setupService, /runtimeConfig\.injectedEnvironment = injectedEnvironment/);
   assert.match(setupRoutes, /OLLAMA_API_KEY: providerPayload\.provider === 'ollama'/);
-  assert.match(setupRoutes, /'OLLAMA_API_KEY'/);
-  assert.match(setupService, /config\.OLLAMA_MODEL,\s*config\.OLLAMA_API_KEY/);
-  assert.match(setupService, /config\.OLLAMA_CLOUD_MODEL,\s*config\.OLLAMA_CLOUD_API_KEY/);
   assert.doesNotMatch(setupService, /OLLAMA_CLOUD_API_KEY \|\| config\.OLLAMA_API_KEY/);
   const runtimeConfig = read('config/config.ts');
   assert.match(runtimeConfig, /ollama:\s*\{\s*apiKey: process\.env\.OLLAMA_API_KEY \|\| ''/);

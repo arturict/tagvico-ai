@@ -2,12 +2,13 @@ const path = require('path');
 const fs = require('fs');
 const {
   OPENCODE_BASE_URL,
+  getConfiguredModel,
   getDefaultModel,
   getEffectiveModel,
   normalizeOpenAIModel,
   normalizeProvider
 } = require('../services/providerCatalogService');
-const { resolveEnv } = require('../services/configHelpers');
+const { parseBooleanFlag, resolveEnv } = require('../services/configHelpers');
 const { resolveDataDirectory } = require('../services/dataDirectory');
 const { applyPersistedAiSelection } = require('../services/managedAiSelection');
 const dataDir = resolveDataDirectory();
@@ -43,11 +44,9 @@ for (const [key, value] of Object.entries(persistedEnvironment)) {
 }
 applyPersistedAiSelection(process.env, persistedEnvironment);
 
-// Helper function to parse boolean-like env vars
-const parseEnvBoolean = (value: string | undefined, defaultValue = 'yes') => {
-  if (!value) return defaultValue;
-  return value.toLowerCase() === 'true' || value === '1' || value.toLowerCase() === 'yes' ? 'yes' : 'no';
-};
+// Settings files write a switch as yes, true, 1 or on. Here all become 'yes' or
+// 'no', so the rest of the code never compares the raw value.
+const parseEnvBoolean = (value: string | undefined, defaultValue = 'yes'): string => parseBooleanFlag(value, defaultValue);
 const { normalizeProcessingMode } = require('../services/processingMode');
 const tagvicoAiVersion = resolveEnv('TAGVICO_AI_VERSION', 'ARCHIVISTA_AI_VERSION') || packageVersion;
 
@@ -83,10 +82,10 @@ const externalApiConfig = {
   selector: process.env.EXTERNAL_API_TRANSFORM || ''
 };
 
-module.exports = {
+const settings = {
   TAGVICO_AI_VERSION: tagvicoAiVersion,
   CONFIGURED: false,
-  disableAutomaticProcessing: process.env.DISABLE_AUTOMATIC_PROCESSING || 'no',
+  disableAutomaticProcessing: parseEnvBoolean(process.env.DISABLE_AUTOMATIC_PROCESSING, 'no'),
   predefinedMode: process.env.PROCESS_PREDEFINED_DOCUMENTS,
   tokenLimit: process.env.TOKEN_LIMIT || 128000,
   responseTokens: process.env.RESPONSE_TOKENS || 1000,
@@ -100,7 +99,7 @@ module.exports = {
   reconciliationEnabled: parseEnvBoolean(process.env.RECONCILIATION_ENABLED, 'yes'),
   reconciliationInterval: process.env.RECONCILIATION_INTERVAL || '0 * * * *',
   processingMode: normalizeProcessingMode(process.env.AI_PROCESSING_MODE, process.env.AI_PROVIDER),
-  addAIProcessedTag: process.env.ADD_AI_PROCESSED_TAG || 'no',
+  addAIProcessedTag: parseEnvBoolean(process.env.ADD_AI_PROCESSED_TAG, 'no'),
   addAIProcessedTags: process.env.AI_PROCESSED_TAG_NAME || 'ai-processed',
   activateOwnerAssignment: parseEnvBoolean(process.env.ACTIVATE_OWNER_ASSIGNMENT, 'yes'),
   ownerProfiles: process.env.OWNER_PROFILES || '',
@@ -211,7 +210,8 @@ module.exports = {
   aiProvider: normalizeProvider(process.env.AI_PROVIDER || 'openrouter'),
   aiModel: getEffectiveModel(process.env),
   scanInterval: process.env.SCAN_INTERVAL || '*/30 * * * *',
-  useExistingData: process.env.USE_EXISTING_DATA || 'no',
+  useExistingData: parseEnvBoolean(process.env.USE_EXISTING_DATA, 'no'),
+  usePromptTags: parseEnvBoolean(process.env.USE_PROMPT_TAGS, 'no'),
   // Add limit functions to config
   limitFunctions: {
     activateTagging: limitFunctions.activateTagging,
@@ -248,3 +248,17 @@ module.exports = {
     %CUSTOMFIELDS%
   }`,
 };
+
+// Settings shows the model through this same lookup, so the model that is shown
+// is the model that runs, also when only the older AI_MODEL is saved.
+const activeModel = getConfiguredModel(process.env);
+if (activeModel) {
+  const sections: Record<string, Array<{ model: string }>> = {
+    'ollama-cloud': [settings.ollamaCloud],
+    compatible: [settings.compatible, settings.custom]
+  };
+  const active = sections[settings.aiProvider] || [(settings as unknown as Record<string, { model: string }>)[settings.aiProvider]];
+  for (const section of active) if (section) section.model = activeModel;
+}
+
+module.exports = settings;

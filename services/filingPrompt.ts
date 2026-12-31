@@ -88,7 +88,7 @@ export interface FilingPromptOptions {
 export async function filingPrompt(names: ArchiveNames, options: FilingPromptOptions = {}) {
   const fields = await knownCustomFields();
   const instructions = promptPolicyService.configuredPrompt(options.customPrompt);
-  const predefinedTags = process.env.USE_PROMPT_TAGS === 'yes';
+  const predefinedTags = config.usePromptTags === 'yes';
   let system = predefinedTags
     ? `Take these tags and try to match one or more to the document content.\n\n${instructions}\n\n${config.specialPromptPreDefinedTags}`
     : [existingNames(names, options.listAll), instructions, answerContract()].filter(Boolean).join('\n\n');

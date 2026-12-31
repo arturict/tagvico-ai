@@ -169,7 +169,7 @@ class OllamaService {
     /** What the model has to know about the archive, followed by the document. */
     async _buildPrompt(content: string, names: ArchiveNames, externalApiData: string | null = null, customPrompt: string | null = null) {
         const contract = tagGroupService.promptContract();
-        const parts = process.env.USE_PROMPT_TAGS === 'yes'
+        const parts = config.usePromptTags === 'yes'
             ? [`Take these tags and try to match one or more to the document content.\n\n${config.specialPromptPreDefinedTags}`]
             : [
                 existingNames(names),

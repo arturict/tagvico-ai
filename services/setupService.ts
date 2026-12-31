@@ -12,9 +12,10 @@ import {
   toolsNeedResponsesApi
 } from './openaiModelParameters';
 import { gatewayHeaders } from './gatewayHeaders';
+import { noteConnection } from './paperlessConnection';
 import { errorText as errorMessage } from './safeError';
 const runtimeConfig = require('../config/config');
-const { getDefaultModel, normalizeProvider, OPENCODE_BASE_URL } = require('./providerCatalogService');
+const { getDefaultModel, getEffectiveModel, normalizeProvider, OPENCODE_BASE_URL } = require('./providerCatalogService');
 
 type SetupConfig = Record<string, string>;
 const SETUP_VALIDATION_TIMEOUT_MS = 15_000;
@@ -362,24 +363,25 @@ class SetupService {
 
     console.log('AI provider:', aiProvider);
     
+    const model = getEffectiveModel(config);
     if (aiProvider === 'openrouter') {
       const openRouterValid = await this.validateOpenRouterConfig(
         config.OPENROUTER_API_KEY || config.OPENAI_API_KEY,
-        config.OPENROUTER_MODEL || config.AI_MODEL || getDefaultModel('openrouter'),
+        model,
         config.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1'
       );
       if (!openRouterValid) {
         throw new Error('Invalid OpenRouter configuration');
       }
     } else if (aiProvider === 'openai') {
-      const openaiValid = await this.validateOpenAIConfig(config.OPENAI_API_KEY, config.OPENAI_MODEL);
+      const openaiValid = await this.validateOpenAIConfig(config.OPENAI_API_KEY, model);
       if (!openaiValid) {
         throw new Error('Invalid OpenAI configuration');
       }
     } else if (aiProvider === 'ollama') {
       const ollamaValid = await this.validateOllamaConfig(
         config.OLLAMA_API_URL || 'http://localhost:11434',
-        config.OLLAMA_MODEL,
+        model,
         config.OLLAMA_API_KEY
       );
       if (!ollamaValid) {
@@ -388,7 +390,7 @@ class SetupService {
     } else if (aiProvider === 'ollama-cloud') {
       const ollamaCloudValid = await this.validateOllamaConfig(
         config.OLLAMA_CLOUD_API_URL || 'https://ollama.com',
-        config.OLLAMA_CLOUD_MODEL,
+        model,
         config.OLLAMA_CLOUD_API_KEY
       );
       if (!ollamaCloudValid) {
@@ -398,7 +400,7 @@ class SetupService {
       const opencodeValid = await this.validateCustomConfig(
         config.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
         config.OPENCODE_API_KEY,
-        config.OPENCODE_MODEL
+        model
       );
       if (!opencodeValid) {
         throw new Error('Invalid OpenCode Go configuration');
@@ -407,7 +409,7 @@ class SetupService {
       const customValid = await this.validateCustomConfig(
         config.COMPATIBLE_BASE_URL || config.CUSTOM_BASE_URL,
         config.COMPATIBLE_API_KEY || config.CUSTOM_API_KEY,
-        config.COMPATIBLE_MODEL || config.CUSTOM_MODEL
+        model
       );
       if (!customValid) {
         throw new Error('Invalid OpenAI-compatible AI configuration');
@@ -476,6 +478,8 @@ class SetupService {
   private async persistConfig(config: SetupConfig): Promise<void> {
     const dataDir = path.dirname(this.envPath);
     await fs.mkdir(dataDir, { recursive: true });
+    // Before and after, so that the old connection is known too.
+    noteConnection();
     const temporaryPath = path.join(dataDir, `.env.${process.pid}.${Date.now()}.tmp`);
     try {
       await fs.writeFile(temporaryPath, this.serializeEnvironment(config), {
@@ -487,6 +491,7 @@ class SetupService {
       await fs.rm(temporaryPath, { force: true }).catch(() => {});
     }
     this.reloadRuntimeConfig();
+    noteConnection();
     const setupMarker = config?.TAGVICO_AI_INITIAL_SETUP || config?.ARCHIVISTA_AI_INITIAL_SETUP;
     this.configured = Boolean(config.PAPERLESS_API_URL && setupMarker === 'yes');
   }

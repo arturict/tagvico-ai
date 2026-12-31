@@ -80,11 +80,14 @@ function getPresetBySlug(slug?: string) {
   return getOpenRouterPresets().find((preset) => preset.slug === slug) || null;
 }
 
+/** The model saved for the active provider, or '' when none is. */
+function getConfiguredModel(env: EnvLike = process.env): string {
+  const definition = providerRegistry.getProviderDefinition(normalizeProvider(env.AI_PROVIDER));
+  return definition ? providerRegistry.getConfiguredModel(definition, env) : '';
+}
+
 function getEffectiveModel(env: EnvLike = process.env) {
-  const provider = normalizeProvider(env.AI_PROVIDER);
-  const definition = providerRegistry.getProviderDefinition(provider);
-  const configured = definition ? providerRegistry.getConfiguredModel(definition, env) : '';
-  return configured || getDefaultModel(provider);
+  return getConfiguredModel(env) || getDefaultModel(env.AI_PROVIDER);
 }
 
 function buildCatalog(currentConfig: EnvLike = {}) {
@@ -111,6 +114,7 @@ const OPENCODE_BASE_URL: string = providerRegistry.OPENCODE_BASE_URL;
 export = {
   OPENCODE_BASE_URL,
   buildCatalog,
+  getConfiguredModel,
   getDefaultModel,
   getEffectiveModel,
   normalizeOpenAIModel,

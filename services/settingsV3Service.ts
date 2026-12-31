@@ -4,7 +4,6 @@ import { ZodError } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
 import { settingsV3PatchSchema, type SettingsV3Patch } from '../contracts/provider';
-import { resolveDataDirectory } from './dataDirectory';
 import {
   applyPersistedAiSelection,
   UI_MANAGED_AI_SELECTION_KEY
@@ -12,6 +11,7 @@ import {
 import channelSettingsService from './channelSettingsService';
 import providerDiscoveryService from './providerDiscoveryService';
 import setupService from './setupService';
+import { getWriteMode } from './writeMode';
 
 const providerRegistryModule = require('./providerRegistry');
 const providerRegistry = providerRegistryModule.default || providerRegistryModule;
@@ -127,20 +127,6 @@ function normalizedTimeout(value: string | undefined): number {
   return Math.min(10_000, Math.max(1_000, parsed));
 }
 
-function writeMode(env: Environment): 'review' | 'automatic' {
-  const configured = String(env.TAGVICO_WRITE_MODE || '').trim().toLowerCase();
-  if (['automatic', 'auto', 'direct', 'full-access', 'full_access'].includes(configured)) return 'automatic';
-  if (configured) return 'review';
-  try {
-    const reviewPath = path.join(resolveDataDirectory(), '.review');
-    const persisted = fs.readFileSync(reviewPath, 'utf8');
-    const match = persisted.match(/^\s*WRITE_MODE\s*=\s*(.+?)\s*$/m);
-    return match && ['automatic', 'auto', 'direct'].includes(match[1].toLowerCase()) ? 'automatic' : 'review';
-  } catch {
-    return 'review';
-  }
-}
-
 function trackedEnvironment(env: Environment): Record<string, string> {
   const providerKeys = providerRegistry.getProviderDefinitions().flatMap((definition: {
     modelEnvironmentKey: string;
@@ -227,7 +213,8 @@ async function getSettings() {
     manualModelInput: boolean;
   }>;
   const requestedProvider = String(effective.AI_PROVIDER || effective.COMPANION_PROVIDER || 'openrouter').trim();
-  const configuredProvider = retiredProviderIds.has(requestedProvider) ? 'openrouter' : requestedProvider;
+  // Before version 3 the compatible provider was called "custom".
+  const configuredProvider = retiredProviderIds.has(requestedProvider) ? 'openrouter' : requestedProvider === 'custom' ? 'compatible' : requestedProvider;
   const activeDefinition = providerRegistry.getProviderDefinition(configuredProvider);
   const providers = knownDefinitions.map((definition) => ({
     instanceId: definition.id,
@@ -301,7 +288,7 @@ async function getSettings() {
       processingMode: ['flex', 'batch'].includes(String(effective.AI_PROCESSING_MODE))
         ? effective.AI_PROCESSING_MODE
         : 'standard',
-      writeMode: writeMode(effective),
+      writeMode: getWriteMode(),
       useExistingData: yes(effective.USE_EXISTING_DATA),
       assignCustomFields: yes(effective.ACTIVATE_CUSTOM_FIELDS, true),
       assignOwner: yes(effective.ACTIVATE_OWNER_ASSIGNMENT, true),
