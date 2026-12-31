@@ -20,6 +20,20 @@ pub fn Fault.not_ported(what: str) -> Fault {
     Fault.new(501, "$what is not available in the Blood version yet. Switch back to the current version to use it.")
 }
 
-pub fn Fault.of_db(code: i32, message: str) -> Fault { Fault { status: 500, message: "Database error: $message", code, field: "" } }
+/// The code of a refusal because this work belongs to another Paperless connection than the
+/// present one. Nothing about it gets better by trying again.
+pub const MOVED: i32 = -9
+/// What a guarded database answers then; see `guard.blood`.
+pub const FOREIGN: str = "tagvico: these records belong to another Paperless"
+
+/// The code of a refusal in words that hold nothing private, so the chat may repeat them.
+pub const PLAIN: i32 = -10
+pub fn Fault.plain(status: u16, message: str) -> Fault { Fault { status, message: message.clone(), code: PLAIN, field: "" } }
+
+pub fn Fault.moved() -> Fault {
+    Fault { status: 409, message: "Tagvico was connected to another Paperless in the meantime. Nothing more was sent or saved.", code: MOVED, field: "" }
+}
+
+pub fn Fault.of_db(code: i32, message: str) -> Fault { if message.contains(FOREIGN) { Fault.moved() } else { Fault { status: 500, message: "Database error: $message", code, field: "" } } }
 pub fn Fault.is_unique(f: Fault) -> bool { f.code == 2067 || f.code == 1555 }
 pub fn Fault.on_field(status: u16, field: str, message: str) -> Fault { Fault { status, message: message.clone(), code: 0, field: field.clone() } }

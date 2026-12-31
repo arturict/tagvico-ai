@@ -91,7 +91,7 @@ pub fn to_env(id: str, values: std.json.Value) -> Vec<(str, str)> fails { tagvic
 }
 
 /// The models the provider lists for this account.
-pub fn models(m: tagvico.ai.Model) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
+pub fn models(m: tagvico.ai.Model) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
     let r = tagvico.net.send(tagvico.net.Call { method: .Get, url: "${m.base}/models", auth: if m.key.is_empty() { "" } else { "Bearer ${m.key}" }, timeout_ms: 10000, max_bytes: 4194304 })
     if !r.ok() { fail tagvico.Fault { status: 502, message: "Model discovery failed. ${tagvico.ai.refusal(r)}", code: r.status.to_i32(), field: "" } }
     let found = tagvico.js.arr(r.body, "data")
@@ -110,7 +110,7 @@ pub fn models(m: tagvico.ai.Model) -> std.json.Value needs { http.Client } fails
 }
 
 /// Proves that the model answers and can call tools, which filing and chat rely on.
-pub fn probe(m: tagvico.ai.Model) -> bool needs { http.Client } {
+pub fn probe(m: tagvico.ai.Model) -> bool needs { tagvico.net.Http } {
     let tool = "confirm_tagvico_tool_support"
     let spec = tagvico.js.parse("{\"type\":\"function\",\"function\":{\"name\":\"$tool\",\"description\":\"Confirm that this model supports tool calling.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}}") ?? .Null
     let choice = tagvico.js.parse("{\"type\":\"function\",\"function\":{\"name\":\"$tool\"}}") ?? .Null

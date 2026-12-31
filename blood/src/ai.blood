@@ -71,7 +71,7 @@ pub fn is_rejected(e: tagvico.Fault) -> bool { e.status == 502 && (e.code == 401
 pub fn is_away(e: tagvico.Fault) -> bool { e.status == 502 && (e.code == UNREACHABLE || e.code == 403 || e.code == 408 || e.code == 429 || (e.code >= 500 && e.code < 600)) }
 
 /// One chat completion. `extra` adds members such as `tools`. Answers the whole reply object.
-pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.json.Value)> = [], timeout_ms: u64 = 120000) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
+pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.json.Value)> = [], timeout_ms: u64 = 120000) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
     let body = std.json.object()
     body.push("model", tagvico.js.text(m.name))
     body.push("messages", tagvico.js.list(messages))
@@ -81,6 +81,7 @@ pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.js
         method: .Post, url: "${m.base}/chat/completions", auth: "Bearer ${if m.key.is_empty() { "tagvico" } else { m.key }}",
         body: .Some(body.finish()), timeout_ms
     })
+    if r.stopped is .Some(why) { fail why.clone() }
     if !r.ok() { fail tagvico.Fault { status: 502, message: refusal(r), code: if r.status == 0 { UNREACHABLE } else { r.status.to_i32() }, field: "" } }
     if tagvico.js.arr(r.body, "choices").is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
     r.body
@@ -207,7 +208,7 @@ pub fn unfence(raw: str) -> Option<std.json.Value> {
     if v.is_object() { .Some(v.clone()) } else { .None }
 }
 
-fn picture(c: tagvico.conf.Conf, doc: i64) -> str needs { http.Client, tagvico.conf.Boot } {
+fn picture(c: tagvico.conf.Conf, doc: i64) -> str needs { tagvico.net.Http, tagvico.conf.Boot } {
     let r = tagvico.net.send(tagvico.net.Call {
         method: .Get, url: "${c.paperless_url()}/documents/$doc/thumb/", auth: "Token ${c.get("PAPERLESS_API_TOKEN")}",
         accept: "image/*", max_bytes: 5242880, binary: true
@@ -224,7 +225,7 @@ fn picture(c: tagvico.conf.Conf, doc: i64) -> str needs { http.Client, tagvico.c
 pub struct Found { pub document: std.json.Value, pub metrics: std.json.Value }
 
 /// Asks the model for a document's metadata.
-pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Found needs { http.Client, tagvico.conf.Boot } fails { tagvico.Fault } {
+pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Found needs { tagvico.net.Http, tagvico.conf.Boot } fails { tagvico.Fault } {
     let m = of_conf(c)?
     let system = prompt(c, names)
     // Blood has no tokenizer, so the limit is checked with a cautious three bytes per token.

@@ -72,8 +72,14 @@ fn retag(before: Vec<i64>, wanted: Vec<i64>, live: Vec<i64>) -> Vec<i64> {
     out
 }
 
-fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str, kind: str, p: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str, kind: str, p: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.net.Http, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     if kind == "action.create" || kind == "action.update" {
+        // An ignore tag also stops what the assistant proposed. Without one, an action stays
+        // possible while Paperless is away.
+        if !c.list("IGNORE_TAGS").is_empty() {
+            let doc = if kind == "action.create" { tagvico.js.n(p, "paperlessDocumentId") } else { tagvico.js.n(tagvico.actions.need(db, household, tagvico.js.s(p, "caseId"))?, "paperlessDocumentId") }
+            if doc > 0 { let _ = tagvico.tags.read(c, tagvico.sync.api_for(db, c, household, member)?, doc, [("fields", "id,tags")])? }
+        }
         let item = if kind == "action.create" { tagvico.actions.create(db, household, member, tagvico.js.with(p, "status", tagvico.js.text("open")), "ai")? }
             else { tagvico.actions.update(db, household, tagvico.js.s(p, "caseId"), member, tagvico.js.get(p, "patch"))? }
         // The case is saved; a failed sync is part of the result, not a failure of the approval.
@@ -87,10 +93,9 @@ fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member:
     match kind {
         "paperless.patch" => {
             let patch = tagvico.js.get(p, "patch")
-            tagvico.tags.refuse_ignored(tagvico.tags.ignored(c, api)?, api.document(tagvico.js.n(p, "documentId"), "id,tags")?)?
+            let live = tagvico.tags.read(c, api, tagvico.js.n(p, "documentId"), [("fields", "id,tags")])?
             // The assistant named all tags as it saw them. Tags somebody added since then stay.
             if tagvico.js.has(patch, "tags") && tagvico.js.has(p, "tagsBefore") {
-                let live = api.document(tagvico.js.n(p, "documentId"), "id,tags")?
                 if !tagvico.js.has(live, "tags") { fail tagvico.Fault.bad("Paperless did not return the document's tags") }
                 patch = tagvico.js.with(patch, "tags", tagvico.js.numbers(retag(ids(p, "tagsBefore"), ids(patch, "tags"), ids(live, "tags"))))
             }
@@ -109,7 +114,7 @@ fn run_change(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member:
 }
 
 /// Runs an approved change once and stores what happened.
-pub fn execute(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+pub fn execute(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, id: str, member: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.net.Http, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let a = find(db, household, id)? ?? .Null
     if !(tagvico.js.s(a, "status") == "approved") { fail tagvico.Fault.bad("Approval must be approved before execution") }
     match (try run_change(db, c, household, member, tagvico.js.s(a, "action_type"), tagvico.js.get(a, "payload"))) {

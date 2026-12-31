@@ -17,7 +17,7 @@ fn tag_ids(tags: Vec<std.json.Value>, wanted: Vec<str>) -> Vec<i64> {
 }
 
 /// The documents a scan looks at, after the trigger and ignore tags from Settings.
-fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.json.Value>, skip: Vec<i64>) -> Vec<std.json.Value> needs { http.Client, tagvico.conf.Boot } fails { tagvico.Fault } {
+fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.json.Value>) -> Vec<std.json.Value> needs { tagvico.net.Http, tagvico.conf.Boot, std.sys.Stdio } fails { tagvico.Fault } {
     let q: Vec<(str, str)> = [("fields", "id,title,created,added,tags,correspondent")]
     let wanted = c.list("TAGS")
     if c.on("PROCESS_PREDEFINED_DOCUMENTS", false) && wanted.len() > 0 {
@@ -28,11 +28,13 @@ fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.js
         q.push(("tags__id__in", text))
     }
     let out: Vec<std.json.Value> = []
-    for d in api.all("/documents/", q)? {
-        let hidden = false
-        for t in tagvico.js.ints(tagvico.js.arr(d, "tags")) { if skip.contains(t) { hidden = true } }
-        if !hidden { out.push(d.clone()) }
+    let all = api.all("/documents/", q)?
+    let reasons = tagvico.tags.excluded(c, all)?
+    let unseen: i64 = 0
+    for i in 0..all.len() {
+        if reasons[i].is_empty() { out.push(all[i].clone()) } else if reasons[i].contains("cannot see every tag") { unseen += 1 }
     }
+    if unseen > 0 { log("Left $unseen documents alone, because the Paperless account of Tagvico cannot see all of their tags. One of them could be an ignore tag.") }
     out
 }
 
@@ -41,7 +43,7 @@ fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.js
 pub enum End { Skipped, Staged, Filed, Failed }
 
 /// Files one document. Ignore tags hold for every way a document gets here.
-fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names, id: i64, title: str, source: str) -> End needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs, std.sys.Stdio } fails { tagvico.Fault } {
+fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names, id: i64, title: str, source: str) -> End needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs, std.sys.Stdio } fails { tagvico.Fault } {
     if !tagvico.history.is_open(db, id)? { return .Skipped }
     // Read again for each document, so a change to Review first stops automatic writes at once.
     let c = same_connection(api)?
@@ -50,17 +52,17 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
     if review { held = tagvico.review.reserve(db, id, title, source)?; if held == 0 { return .Skipped } }
     errdefer { if held > 0 { let _ = try tagvico.review.failed(db, held, "The analysis did not finish") } }
     tagvico.history.status(db, id, title, "processing")?
-    let skip = tagvico.tags.ignored(c, api)?
     let doc = api.get("/documents/$id/")?
     if !tagvico.js.b(doc, "user_can_change") {
         if held > 0 { tagvico.review.failed(db, held, "document is not editable")? }
         tagvico.history.status(db, id, title, "complete")?
         return .Skipped
     }
-    if (try tagvico.tags.refuse_ignored(skip, doc)).is_err() {
+    if (try tagvico.tags.allow(c, doc)) is .Err(e) {
+        if e.code != tagvico.PLAIN { fail e.clone() }
         if held > 0 { tagvico.review.failed(db, held, "document has an ignore tag")? }
         tagvico.history.status(db, id, title, "complete")?
-        log("Document $id has an ignore tag, so it is left alone")
+        log("Document $id is left alone. ${e.message}")
         return .Skipped
     }
     let content = tagvico.js.s(doc, "content")
@@ -125,7 +127,7 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
 /// known about a document must never end up in another archive.
 fn same_connection(api: tagvico.paperless.Api) -> tagvico.conf.Conf needs { tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
     let c = tagvico.conf.load()
-    if !(c.paperless_url() == api.url && c.get("PAPERLESS_API_TOKEN") == api.token) { fail tagvico.Fault.new(503, "The Paperless connection changed during the scan, so the scan stopped") }
+    if !(c.paperless_url() == api.url && c.get("PAPERLESS_API_TOKEN") == api.token) { fail tagvico.Fault.moved() }
     c
 }
 
@@ -142,7 +144,7 @@ pub fn Tally.json(t: Tally) -> std.json.Value {
 }
 
 /// One scan at a time.
-pub fn run(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+pub fn run(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     if !tagvico.state.State.begin("scan") { fail tagvico.Fault.new(409, "A document scan is already running.") }
     defer { tagvico.state.State.drop("scan") }
     tagvico.state.State.drop("scan:stop")
@@ -151,12 +153,18 @@ pub fn run(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, h
     t
 }
 
-fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+/// One whole scan, for the Paperless it starts with and no other.
+fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     let c = tagvico.conf.load()
     if !c.configured() { fail tagvico.Fault.new(409, "Setup is not complete") }
     let db = tagvico.db.open(tagvico.conf.db_path())?
     defer db.close()
-    tagvico.guard.at_home(db, c.paperless_url())?
+    let bond = tagvico.guard.at_home(db, c.paperless_url())?
+    tagvico.guard.tie(db, bond)?
+    provide { tagvico.net.Http.Bound(bond) } { go(db, c, source)? }
+}
+
+fn go(db: tagvico.db.Conn, c: tagvico.conf.Conf, source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     // Ask before the paid requests, not after them.
     let locked = tagvico.state.State.gate(c.paperless_url())
     if !locked.is_empty() { fail tagvico.Fault.new(503, locked) }
@@ -164,10 +172,9 @@ fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http
     let api = tagvico.paperless.of_conf(c)?
     let tags = api.all("/tags/")?
     let names = tagvico.ai.Names { tags: names_of(tags), senders: names_of(api.all("/correspondents/")?), kinds: names_of(api.all("/document_types/")?) }
-    let skip = tag_ids(tags, c.list("IGNORE_TAGS"))
     let queue: Vec<(i64, str)> = []
     let seen: Vec<i64> = []
-    for d in candidates(c, api, tags, skip)? { seen.push(tagvico.js.n(d, "id")); queue.push((tagvico.js.n(d, "id"), tagvico.js.s(d, "title"))) }
+    for d in candidates(c, api, tags)? { seen.push(tagvico.js.n(d, "id")); queue.push((tagvico.js.n(d, "id"), tagvico.js.s(d, "title"))) }
     for r in db.rows("SELECT document_id FROM rescan_requests ORDER BY requested_at ASC LIMIT 500")? {
         let id = tagvico.js.n(r, "document_id")
         if seen.contains(id) { continue }
@@ -199,7 +206,7 @@ fn pass(source: str) -> Tally needs { tagvico.db.Sqlite, tagvico.conf.Boot, http
                     log("Document $id, attempt $attempt of $tries: ${e.message}")
                     // The write gate, the connection or the provider is the problem, not this
                     // document: it stays open for the next scan.
-                    if e.status == 503 || e.status == 501 || tagvico.ai.is_rejected(e) {
+                    if e.status == 503 || e.status == 501 || e.code == tagvico.MOVED || tagvico.ai.is_rejected(e) {
                         tagvico.history.status(db, id, title, "complete")?
                         if tagvico.ai.is_rejected(e) { t.failed += 1 } else { t.eligible -= 1 }
                         t.stopped = true

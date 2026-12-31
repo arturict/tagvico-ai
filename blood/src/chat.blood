@@ -50,7 +50,7 @@ pub fn question(body: std.json.Value) -> str fails { tagvico.Fault } {
 
 /// Answers `question` in the member's conversation and stores both sides. The reply is the whole
 /// event stream: this version sends an answer when it is complete, not word by word.
-pub fn answer(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Workspace, session: str, question: str) -> str needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+pub fn answer(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Workspace, session: str, question: str) -> str needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     let m = tagvico.ai.of_conf(c)?
     let today = tagvico.text.iso_now()[0..10].clone()
     let talk: Vec<std.json.Value> = []
@@ -82,7 +82,7 @@ pub fn answer(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Wo
         let extra: Vec<(str, std.json.Value)> = if step < 5 { [("tools", tagvico.tools.specs())] } else { [] }
         let reply: std.json.Value = match (try tagvico.ai.complete(m, messages, extra)) {
             .Ok(r) => r.clone()
-            .Err(e) => { trouble = .Some(describe(e)); break }
+            .Err(e) => { if e.code == tagvico.MOVED { fail e.clone() }; trouble = .Some(describe(e)); break }
         }
         let msg = tagvico.ai.message(reply)
         let words = tagvico.js.s(msg, "content")
@@ -109,6 +109,7 @@ pub fn answer(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Wo
                         out.encode()
                     }
                     .Err(e) => {
+                        if e.code == tagvico.MOVED { fail e.clone() }
                         let safe = tagvico.tools.safe_error(e)
                         feed.send("tool-output-error", [("toolCallId", id.clone()), ("errorText", tagvico.js.text(safe))])
                         activities.push(tagvico.js.obj([("toolName", tagvico.js.text(tool)), ("label", tagvico.js.text(tagvico.tools.label(tool))), ("detail", tagvico.js.text(safe)), ("status", tagvico.js.text("failed"))]))
@@ -140,7 +141,7 @@ pub fn answer(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Wo
     "${feed.text}data: [DONE]\n\n"
 }
 
-fn use_tool(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Workspace, session: str, tool: str, input: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+fn use_tool(db: tagvico.db.Conn, c: tagvico.conf.Conf, w: tagvico.household.Workspace, session: str, tool: str, input: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let api = tagvico.sync.api_for(db, c, w.household, w.member)?
     tagvico.tools.run(db, c, api, w, session, tool, input)?
 }

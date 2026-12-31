@@ -95,7 +95,7 @@ pub fn contract(p: Policy) -> str {
     "$base CONTROLLED TAGGING: Use only exact, case-sensitive names from this JSON vocabulary: ${tagvico.js.strings(p.vocabulary).encode()}. Never translate, alter, or invent a tag."
 }
 
-fn tables(db: tagvico.db.Conn) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+pub fn tables(db: tagvico.db.Conn) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
     db.script("CREATE TABLE IF NOT EXISTS tag_exceptions (
       id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, suggested_name TEXT NOT NULL,
       normalized_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
@@ -111,7 +111,7 @@ fn tables(db: tagvico.db.Conn) needs { tagvico.db.Sqlite } fails { tagvico.Fault
 }
 
 /// The Paperless id of a tag; `0` when it does not exist and may not be made.
-fn resolve(api: tagvico.paperless.Api, name: str, create: bool) -> i64 needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+fn resolve(api: tagvico.paperless.Api, name: str, create: bool) -> i64 needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
     if api.named("/tags/", name)? is .Some(t) { return tagvico.js.n(t, "id") }
     if !create { return 0 }
     tagvico.js.n(api.post("/tags/", tagvico.js.obj([("name", tagvico.js.text(name))]))?, "id")
@@ -119,15 +119,14 @@ fn resolve(api: tagvico.paperless.Api, name: str, create: bool) -> i64 needs { h
 
 /// The tag ids for a document's suggestions, creating tags only where Settings allow it. Unknown
 /// names of a controlled vocabulary wait for a person instead.
-pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, suggestions: Vec<str>) -> Vec<i64> needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State } fails { tagvico.Fault } {
+pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, suggestions: Vec<str>) -> Vec<i64> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
     let p = policy(c)
     let checked = enforce(p, suggestions)
     let create = !p.enabled && !c.limited("RESTRICT_TO_EXISTING_TAGS")
     let ids: Vec<i64> = []
     if p.enabled {
-        tables(db)?
         for name in checked.unknown {
-            let _ = db.run("INSERT OR IGNORE INTO tag_exceptions (document_id, suggested_name, normalized_name) VALUES (?, ?, ?)", [.I(doc), tagvico.db.t(name), tagvico.db.t(key(name))])?
+            let _ = db.run("INSERT OR IGNORE INTO tag_exceptions (id, document_id, suggested_name, normalized_name) VALUES (${tagvico.db.NEW_ID}, ?, ?, ?)", [.I(doc), tagvico.db.t(name), tagvico.db.t(key(name))])?
         }
     }
     for name in checked.valid {
@@ -145,19 +144,70 @@ pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless
     ids
 }
 
-/// The ids of the ignore tags from Settings, always fresh: a tag can be renamed and made anew.
-pub fn ignored(c: tagvico.conf.Conf, api: tagvico.paperless.Api) -> Vec<i64> needs { tagvico.conf.Boot, http.Client } fails { tagvico.Fault } {
+const EXCLUDED: str = "This document has an ignore tag, so Tagvico leaves it alone. Remove the tag in Paperless or change the ignore tags in Settings."
+const HIDDEN: str = "Tagvico cannot see every tag of this document, so it cannot rule out an ignore tag and leaves the document alone. Let the Paperless account of Tagvico view all tags."
+
+/// The ids in `tags` of a document, or `.None` when it does not say them all.
+fn ids_of(document: std.json.Value) -> Option<Vec<i64>> {
+    let v = tagvico.js.get(document, "tags")
+    let ids = tagvico.js.ints(tagvico.js.items(v))
+    if tagvico.js.is_list(v) && ids.len() == tagvico.js.items(v).len() { .Some(ids) } else { .None }
+}
+
+/// Why each of these documents stays out, or `""`. Asked by the ids of their own tags and
+/// compared by name: every owner can have a tag called "Private", and a remembered id would miss
+/// a renamed one. The saved account asks, because a member may see fewer tags. A tag it cannot see
+/// is not in the answer.
+pub fn excluded(c: tagvico.conf.Conf, documents: Vec<std.json.Value>) -> Vec<str> needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
     let names = c.list("IGNORE_TAGS")
-    let out: Vec<i64> = []
-    if names.is_empty() { return out }
-    for t in api.all("/tags/")? { for name in names { if tagvico.text.same(tagvico.js.s(t, "name"), name) { out.push(tagvico.js.n(t, "id")) } } }
+    let out: Vec<str> = []
+    if names.is_empty() { for _d in documents { out.push("") }; return out }
+    let wanted: Vec<i64> = []
+    let asked = std.Set.new<i64>()
+    for d in documents { for id in ids_of(d) ?? [] { if !asked.contains(id) { asked.insert(id); wanted.push(id) } } }
+    let known = std.Set.new<i64>()
+    let bad = std.Set.new<i64>()
+    let api = tagvico.paperless.of_conf(c)?
+    let from: u64 = 0
+    while from < wanted.len() {
+        let part = ""
+        for id in wanted[from..std.num.min(from + 100, wanted.len())] { if !part.is_empty() { part.push(",") }; part.push("$id") }
+        for t in api.all("/tags/", [("id__in", part)])? {
+            let id = tagvico.js.n(t, "id")
+            known.insert(id)
+            for name in names { if tagvico.text.same(tagvico.js.s(t, "name"), name) { bad.insert(id) } }
+        }
+        from += 100
+    }
+    for d in documents {
+        let why = if ids_of(d).is_none() { HIDDEN } else { "" }
+        for id in ids_of(d) ?? [] { if bad.contains(id) { why = EXCLUDED; break }; if !known.contains(id) { why = HIDDEN } }
+        out.push(why.clone())
+    }
     out
 }
 
-pub fn refuse_ignored(skip: Vec<i64>, document: std.json.Value) fails { tagvico.Fault } {
-    for t in tagvico.js.ints(tagvico.js.arr(document, "tags")) {
-        if skip.contains(t) { fail tagvico.Fault.new(409, "This document has an ignore tag, so nothing was changed. Remove the tag in Paperless first.") }
+/// Refuses a document with an ignore tag, or with a tag nobody can name.
+pub fn allow(c: tagvico.conf.Conf, document: std.json.Value) needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
+    for why in excluded(c, [document.clone()])? { if !why.is_empty() { fail tagvico.Fault.plain(409, why) } }
+}
+
+/// The document as it is right now, and that Tagvico may work on it. Looking up its tags takes a
+/// moment, so it is read again after that until it has no new one.
+pub fn read(c: tagvico.conf.Conf, api: tagvico.paperless.Api, id: i64, params: Vec<(str, str)> = []) -> std.json.Value needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
+    let d = api.get("/documents/$id/", params)?
+    if c.list("IGNORE_TAGS").is_empty() { return d }
+    let checked: Vec<i64> = []
+    for _round in 0..10u64 {
+        let now = ids_of(d)
+        let fresh = now.is_none()
+        for t in now ?? [] { if !checked.contains(t) { fresh = true } }
+        if !fresh { return d }
+        allow(c, d)?
+        checked = now ?? []
+        d = api.get("/documents/$id/", params)?
     }
+    fail tagvico.Fault.plain(409, "The tags of this document keep changing. Try again later.")
 }
 
 test "keeps to the vocabulary and the limit" {

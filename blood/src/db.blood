@@ -45,6 +45,10 @@ const TRANSIENT: i64 = -1
 /// migrations: any other number is refused rather than converted.
 pub const SCHEMA_VERSION: i64 = 7
 
+/// A number for a record that people act on later, as SQL. SQLite would give the number of a
+/// deleted record to a new one, and then an old page approves something else.
+pub const NEW_ID: str = "((random() & 140737488355327) + 1)"
+
 /// One bound parameter.
 pub enum P {
     Null

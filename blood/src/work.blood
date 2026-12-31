@@ -6,7 +6,7 @@ fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 fn nap() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(1)) }
 fn stopping() -> bool needs { tagvico.state.State } { !tagvico.state.State.get("stop").is_empty() }
 /// Runs until the server stops: keeps the claim on Paperless and the write gate; see `guard.blood`.
-pub fn guard() needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn guard() needs { tagvico.db.Sqlite, tagvico.net.Http, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let w = tagvico.guard.Watch {}
     while !stopping() {
         w.look()
@@ -21,7 +21,7 @@ pub fn guard() needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagv
 }
 
 /// Scheduled scans and the action sync, each at most once a minute.
-pub fn schedule() needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn schedule() needs { tagvico.db.Sqlite, tagvico.net.Http, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let minute = tagvico.text.now() / 60
     let synced = tagvico.text.now()
     while !stopping() {
@@ -42,9 +42,11 @@ pub fn schedule() needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, t
     }
 }
 
-fn sync_actions(c: tagvico.conf.Conf) needs { tagvico.db.Sqlite, http.Client, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { tagvico.Fault } {
+fn sync_actions(c: tagvico.conf.Conf) needs { tagvico.db.Sqlite, tagvico.net.Http, tagvico.state.State, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { tagvico.Fault } {
     let db = tagvico.db.open(tagvico.conf.db_path())?
     defer db.close()
-    let (checked, changed, failed) = tagvico.sync.reconcile(db, c)?
+    let bond = tagvico.guard.at_home(db, c.paperless_url())?
+    tagvico.guard.tie(db, bond)?
+    let (checked, changed, failed) = provide { tagvico.net.Http.Bound(bond) } { tagvico.sync.reconcile(db, c)? }
     if changed + failed > 0 { log("Action sync: $checked checked, $changed changed, $failed failed") }
 }

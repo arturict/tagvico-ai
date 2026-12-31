@@ -25,7 +25,7 @@ pub fn reserve(db: tagvico.db.Conn, doc: i64, title: str, source: str) -> i64 ne
     let _ = db.run("UPDATE review_suggestions SET status = 'failed',
       last_error = COALESCE(last_error, 'staging interrupted before a suggestion was saved'), updated_at = CURRENT_TIMESTAMP
       WHERE document_id = ? AND status = 'staging' AND datetime(updated_at) < datetime('now', '-30 minutes')", [.I(doc)])?
-    match (try db.run("INSERT INTO review_suggestions (document_id, source, status, title) VALUES (?, ?, 'staging', ?)", [.I(doc), tagvico.db.t(source), tagvico.db.t(title)])) {
+    match (try db.run("INSERT INTO review_suggestions (id, document_id, source, status, title) VALUES (${tagvico.db.NEW_ID}, ?, ?, 'staging', ?)", [.I(doc), tagvico.db.t(source), tagvico.db.t(title)])) {
         .Ok(_) => db.last_id()
         .Err(e) => if e.is_unique() { 0 } else { fail e.clone() }
     }
@@ -130,7 +130,7 @@ pub fn pending(db: tagvico.db.Conn, limit: i64) -> Vec<std.json.Value> needs { t
 
 /// Turns the names of a proposal into Paperless ids, creating what is missing and allowed. `live` is
 /// only used to leave out what the document has already.
-fn resolve(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, p: std.json.Value, live: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State } fails { tagvico.Fault } {
+fn resolve(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, p: std.json.Value, live: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
     let out = std.json.object()
     if tagvico.js.has(p, "tags") { out.push("tags", tagvico.js.numbers(tagvico.tags.process(db, c, api, doc, tagvico.js.texts(tagvico.js.arr(p, "tags")))?)) }
     let title = trimmed(p, "title")
@@ -174,14 +174,14 @@ fn onto(wanted: std.json.Value, seen: std.json.Value, live: std.json.Value) -> s
     out.finish()
 }
 
-fn named_id(api: tagvico.paperless.Api, path: str, name: str, body: std.json.Value, create: bool) -> i64 needs { http.Client, tagvico.state.State } fails { tagvico.Fault } {
+fn named_id(api: tagvico.paperless.Api, path: str, name: str, body: std.json.Value, create: bool) -> i64 needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
     if api.named(path, name)? is .Some(x) { return tagvico.js.n(x, "id") }
     if create { tagvico.js.n(api.post(path, body)?, "id") } else { 0 }
 }
 
 /// The document with everything a change is compared with.
-fn whole(api: tagvico.paperless.Api, doc: i64, original: std.json.Value) -> std.json.Value needs { http.Client } fails { tagvico.Fault } {
-    let d = api.get("/documents/$doc/")?
+fn whole(c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, original: std.json.Value) -> std.json.Value needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
+    let d = tagvico.tags.read(c, api, doc)?
     if !tagvico.js.has(d, "tags") || !tagvico.js.has(d, "custom_fields") { fail tagvico.Fault.bad("Paperless did not return the document") }
     tagvico.sync.same_document(original, d)?
     if tagvico.js.has(d, "user_can_change") && !tagvico.js.b(d, "user_can_change") { fail tagvico.Fault.new(409, "This Paperless user may not change the document, so nothing was changed.") }
@@ -190,18 +190,15 @@ fn whole(api: tagvico.paperless.Api, doc: i64, original: std.json.Value) -> std.
 
 /// Writes a proposal to its document and the history. Shared by Apply and automatic mode. Sends
 /// only what the document does not have yet, so that doing it twice changes nothing.
-pub fn write(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, p: std.json.Value, original: std.json.Value, source: str, metrics: std.json.Value, automatic: bool = false) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
-    let first = whole(api, doc, original)?
-    tagvico.tags.refuse_ignored(tagvico.tags.ignored(c, api)?, first)?
+pub fn write(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, p: std.json.Value, original: std.json.Value, source: str, metrics: std.json.Value, automatic: bool = false) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
+    let first = whole(c, api, doc, original)?
     // The suggestion was made for the document as it was then. Older ones did not keep all of it.
     let seen = if tagvico.js.has(original, "custom_fields") { original.clone() } else { first.clone() }
     tagvico.history.keep_original(db, doc, original)?
     let wanted = resolve(db, c, api, doc, p, first)?
     // Making names takes a while, and a person may work on the same document. So it is read again
     // now, and nothing but the change itself follows.
-    let skip = tagvico.tags.ignored(c, api)?
-    let before = whole(api, doc, original)?
-    tagvico.tags.refuse_ignored(skip, before)?
+    let before = whole(c, api, doc, original)?
     if automatic && tagvico.conf.write_mode(tagvico.conf.load()) == "review" { fail tagvico.Fault.bad("Review first was chosen in the meantime, so nothing was changed") }
     let patch = onto(wanted, seen, before)
     let change = tagvico.sync.different(patch, before)
@@ -224,7 +221,7 @@ fn done(db: tagvico.db.Conn, id: i64) needs { tagvico.db.Sqlite } fails { tagvic
     tagvico.history.processed(db, tagvico.js.n(row, "document_id"), tagvico.js.s(row, "title"))?
 }
 
-fn write_for(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, row: std.json.Value, source: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
+fn write_for(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, row: std.json.Value, source: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
     let p = tagvico.js.get(row, "proposed_metadata")
     let original = tagvico.js.get(row, "original_metadata")
     // Older suggestions repeat the title and date the document had. Those are no changes and must
@@ -237,7 +234,7 @@ fn write_for(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.A
 const GONE: str = "Suggestion is no longer pending"
 
 /// Applies one suggestion because a person said so.
-pub fn apply(db: tagvico.db.Conn, c: tagvico.conf.Conf, id: i64, by: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
+pub fn apply(db: tagvico.db.Conn, c: tagvico.conf.Conf, id: i64, by: str) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs } fails { tagvico.Fault } {
     let api = tagvico.paperless.of_conf(c)?
     let n = db.run("UPDATE review_suggestions SET status = 'applying', reviewed_by = COALESCE(?, reviewed_by), updated_at = CURRENT_TIMESTAMP
       WHERE id = ? AND status = 'pending'", [tagvico.db.t(by), .I(id)])?

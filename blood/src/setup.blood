@@ -8,7 +8,7 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     let db = tagvico.db.open(path, true)?
     defer db.close()
     let version = db.count("PRAGMA user_version")?
-    if version == tagvico.db.SCHEMA_VERSION { alone(db)?; late_column(db)?; return }
+    if version == tagvico.db.SCHEMA_VERSION { alone(db)?; additions(db)?; return }
     let tables = db.count("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")?
     if there && (tables > 0 || version > 0) {
         fail tagvico.Fault.new(409, "This database has version $version, and the Blood version only works with version ${tagvico.db.SCHEMA_VERSION}. Nothing was changed. Start the current Tagvico version once so it can upgrade the database, then switch again.")
@@ -19,7 +19,15 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     db.script(tagvico.db.SCHEMA_SQL)?
     db.script("PRAGMA user_version = ${tagvico.db.SCHEMA_VERSION}")?
     db.script("COMMIT")?
+    additions(db)?
+}
+
+/// What both versions add to the layout of schema 7: the tables for tags, and the entry that says
+/// which Paperless the records belong to.
+fn additions(db: tagvico.db.Conn) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
     late_column(db)?
+    tagvico.tags.tables(db)?
+    tagvico.guard.make_home(db, tagvico.conf.load().paperless_url())?
 }
 
 /// Refuses while another program has the database open. Releases up to 3.5.1 do not know the lock
@@ -51,7 +59,7 @@ pub fn allowed() -> bool needs { tagvico.conf.Boot, std.sys.Fs } {
 pub struct Check { pub ok: bool, pub status: u16, pub message: str, pub user: i64, pub version: str }
 
 /// Whether Paperless accepts a token, and whose it is.
-pub fn token(url: str, token: str) -> Check needs { http.Client } {
+pub fn token(url: str, token: str) -> Check needs { tagvico.net.Http } {
     if url.is_empty() { return Check { ok: false, status: 0, message: "Set the Paperless address under Settings, Paperless first.", user: 0, version: "" } }
     let api = tagvico.paperless.Api { url: url.clone(), token: token.clone() }
     let r = api.raw(.Get, "/documents/?page_size=1", .None, 8000)
@@ -64,7 +72,7 @@ pub fn token(url: str, token: str) -> Check needs { http.Client } {
 }
 
 /// Users of this Paperless, or `.None` when the token may not list them.
-pub fn users(url: str, token: str) -> Option<Vec<std.json.Value>> needs { http.Client } {
+pub fn users(url: str, token: str) -> Option<Vec<std.json.Value>> needs { tagvico.net.Http } {
     if url.is_empty() || token.is_empty() { return .None }
     let r = (tagvico.paperless.Api { url: url.clone(), token: token.clone() }).raw(.Get, "/users/?page_size=200", .None, 8000)
     if !r.ok() { return .None }
@@ -83,7 +91,7 @@ fn name_ok(name: str) -> bool {
 }
 
 /// The first setup: checks Paperless and the provider, saves both, creates the owner.
-pub fn run(body: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+pub fn run(body: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     if !allowed() { fail tagvico.Fault.new(403, "Setup through the web application is disabled. Use a loopback-only bind or set ALLOW_REMOTE_SETUP=yes temporarily to opt in.") }
     if tagvico.conf.load().configured() { fail tagvico.Fault.new(409, "Initial setup is complete. Continue from Settings.") }
     let paperless = tagvico.js.get(body, "paperless")

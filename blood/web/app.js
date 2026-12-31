@@ -30,11 +30,27 @@ function say(text) {
   toastTimer = setTimeout(() => { toast.textContent = ''; }, 6000);
 }
 
+/**
+ * The Paperless connection this page was loaded with. Every change says so, because document 12 is
+ * another one in another Paperless, and what is on screen may be older than the last change.
+ */
+let connection = '';
+const about = (method, body) => ({ ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...(connection && method !== 'GET' ? { 'x-tagvico-connection': connection } : {}) });
+function belongs(response) {
+  const now = response.headers.get('x-tagvico-connection') || '';
+  if (!now || now === connection) return;
+  if (!connection) { connection = now; return; }
+  if (!document.getElementById('old')) app.prepend(h('div', { id: 'old', className: 'lock sole', role: 'alert' }, h('strong', {}, 'This page is out of date'),
+    h('p', {}, 'The Paperless connection changed after it was loaded. Reload it before you go on.'), h('div', { className: 'row' }, h('button', { type: 'button', className: 'main', onclick: () => location.reload() }, 'Reload'))));
+  throw new Error('This page is out of date. Reload it.');
+}
+
 async function api(method, path, body) {
   let response;
   try {
-    response = await fetch(path, { method, headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    response = await fetch(path, { method, headers: about(method, body), body: body === undefined ? undefined : JSON.stringify(body) });
   } catch { throw new Error('Tagvico does not answer. Is it still running?'); }
+  belongs(response);
   const data = await response.json().catch(() => ({}));
   if (response.status === 401 && !path.startsWith('/api/auth/')) { location.href = '/login'; throw new Error('Sign in again'); }
   if (!response.ok) throw Object.assign(new Error(data.error || data.message || `Request failed (${response.status})`), { status: response.status });
@@ -159,17 +175,42 @@ function onlyWriter({ address }) {
     h('div', { className: 'row' }, button('No other Tagvico works on it', confirm)));
 }
 
+/** Asked after the Paperless address changed. Only a person knows, and there is no default. */
+function samePaperless(question, owner) {
+  const box = h('div', { className: 'lock sole', role: 'alert' });
+  const send = (answer) => async () => {
+    const { copy } = await api('POST', '/api/paperless-connection', { answer, stored: question.stored, address: question.configured, connection: question.connection });
+    if (!copy) { location.reload(); return; }
+    put(box, h('strong', {}, 'Tagvico starts fresh with this Paperless'),
+      h('p', {}, 'The records so far are in ', h('code', {}, copy), ' in the data folder. To go back: stop Tagvico, delete documents.db, documents.db-wal and documents.db-shm, rename the copy to documents.db, set the old Paperless address and start Tagvico again.'),
+      h('div', { className: 'row' }, button('Continue', async () => location.reload(), 'main')));
+  };
+  const intro = [h('strong', {}, 'Is this the same Paperless as before?'),
+    h('p', {}, 'Tagvico is set to ', h('code', {}, question.configured), ' now. ', question.stored ? ['Its records belong to ', h('code', {}, question.stored), '. '] : 'Which address its records belong to is unknown, because that entry is missing in its database. ',
+      'Until this is answered, nothing is processed or written.')];
+  const ask = () => put(box, intro, owner ? h('div', { className: 'row' }, button('Same Paperless, new address', send('same')), button('A different Paperless', async () => sure())) : h('p', {}, 'Ask the owner of this Tagvico to answer.'));
+  const sure = () => put(box, intro, h('p', {}, 'Tagvico first saves a copy of its whole database. Then it clears everything about the documents of the old Paperless:'),
+    h('ul', {}, ['the history, and the original values that “Restore original” needs', 'suggestions waiting for review, proposed tag merges and tag exceptions', 'which tags the AI set, and the list of ignored documents', 'the queues for OCR, failed documents and new scans',
+      'actions, approvals and all chats', 'usage metrics (tokens per document)', 'the Paperless token and user of every household member, who then enter them again'].map((text) => h('li', {}, text))),
+    h('p', {}, 'Users, settings and prompts stay.'),
+    h('div', { className: 'row' }, button('Save a copy and start fresh', send('different'), 'main'), button('Back', async () => ask())));
+  ask();
+  return box;
+}
+const unreadable = () => h('div', { className: 'lock sole', role: 'alert' }, h('strong', {}, 'Tagvico cannot read which Paperless its records belong to'), h('p', {}, 'Nothing is processed or written. Restore documents.db from a backup and restart Tagvico.'));
+
 const PAGES = { companion: ['Chat', chat], inbox: ['Inbox', inbox], actions: ['Actions', actions], history: ['History', past], household: ['Household', household], settings: ['Settings', settings] };
 
 async function frame() {
   const at = location.pathname.split('/')[1];
   const here = at === 'documents' ? 'history' : at;
+  const home = await api('GET', '/api/paperless-connection');
   nav = await api('GET', '/api/navigation/household');
   const [title, view] = PAGES[here] || PAGES.companion;
   document.title = `${title} · Tagvico (Blood pre-alpha)`;
   const main = h('main', {}, empty('Loading…'));
   put(app, h('div', { className: 'shell' },
-    nav.onlyWriter ? onlyWriter(nav.onlyWriter)
+    home.status === 'changed' ? samePaperless(home, nav.role === 'owner') : home.status === 'unreadable' ? unreadable() : nav.onlyWriter ? onlyWriter(nav.onlyWriter)
       : nav.writeLock && h('div', { className: 'lock', role: 'status' }, `Changes to Paperless are paused: ${nav.writeLock}`),
     h('nav', { className: 'side', 'aria-label': 'Main' },
       h('div', { className: 'brand' }, h('img', { src: '/tagvico-icon.png', alt: '' }), h('span', {}, 'Tagvico', stamp())),
@@ -232,10 +273,12 @@ async function chat(main) {
     talk.append(h('div', { className: 'me' }, text), wait);
     box.value = '';
     try {
-      const response = await fetch('/api/companion', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: session, messages: [{ id: 'web', role: 'user', parts: [{ type: 'text', text }] }] }) });
-      const body = await response.text();
-      if (!response.ok) throw new Error(JSON.parse(body).error);
-      const problem = body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6))).find((event) => event.type === 'error');
+      const body = { sessionId: session, messages: [{ id: 'web', role: 'user', parts: [{ type: 'text', text }] }] };
+      const response = await fetch('/api/companion', { method: 'POST', headers: about('POST', body), body: JSON.stringify(body) });
+      belongs(response);
+      const answer = await response.text();
+      if (!response.ok) throw new Error(JSON.parse(answer).error);
+      const problem = answer.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6))).find((event) => event.type === 'error');
       await open(session);
       if (problem) talk.append(h('p', { className: 'bad', role: 'alert' }, JSON.parse(problem.errorText).error));
       talk.lastElementChild?.scrollIntoView({ block: 'end' });
@@ -427,7 +470,11 @@ async function settings(main, again) {
     h('div', { className: 'two' }, field('Tags per document', { name: 'maximumPerDocument', type: 'number', min: 1, max: 10, value: t.maximumPerDocument, required: true }), field('Name of that tag', { name: 'processedTagName', value: t.processedTagName, required: true })),
     field('Only process documents with these tags', { name: 'triggerTags', value: t.triggerTags.join(', ') }, 'Separate names with commas. Empty means every document.')),
     empty(t.controlled ? `Tag groups are on with ${t.vocabularySize} allowed tags. Edit the groups in the current version.` : 'Tag groups are off. They can be edited in the current version and are respected here.')),
-    part('Paperless-ngx', null, form('Save', (data) => save({ paperless: { baseUrl: data.baseUrl, publicUrl: data.publicUrl, username: data.username, token: data.token } }),
+    part('Paperless-ngx', null, form('Save', async (data) => {
+      await save({ paperless: { baseUrl: data.baseUrl, publicUrl: data.publicUrl, username: data.username, token: data.token } });
+      // Another address may open the question whether it is the same Paperless.
+      await frame();
+    },
       field('Address', { name: 'baseUrl', type: 'url', value: now.paperless.baseUrl, required: true }), field('Address for links in your browser', { name: 'publicUrl', type: 'url', value: now.paperless.publicUrl }), field('Username', { name: 'username', value: now.paperless.username }),
       field('API token', { name: 'token', type: 'password', autocomplete: 'off', placeholder: now.paperless.token.configured ? 'Saved. Leave empty to keep it.' : '' })),
     h('div', {}, button('Test connection', async () => say((await api('POST', '/api/paperless/test', {})).message)))),

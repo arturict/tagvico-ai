@@ -29,18 +29,18 @@ layer Exchange.Site: http.Exchange needs { tagvico.conf.Boot, tagvico.state.Stat
     }
 }
 
-layer WorkerHandler.Site: http.WorkerHandler needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+layer WorkerHandler.Site: http.WorkerHandler needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { tagvico.web.respond(req) }
 }
 
 fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 /// Prepares the data folder, serves until told to stop, and answers the exit code.
-fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State } fails { tagvico.Fault } {
+fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, tagvico.net.Http, tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State } fails { tagvico.Fault } {
     std.sys.Fs.make_dir_all(tagvico.conf.Boot.data_dir()) catch { e => fail tagvico.Fault.new(500, "Cannot use ${tagvico.conf.Boot.data_dir()}: ${e.kind}") }
     // Before anything is read or written: the folder must be ours alone.
     let folder = tagvico.guard.take_folder()?
-    defer { std.sys.Fs.close(move folder) catch { _e => {} } }
+    defer { tagvico.guard.leave_folder(); std.sys.Fs.close(move folder) catch { _e => {} } }
     tagvico.setup.database()?
     let _ = tagvico.conf.session_secret()?
     // One connection stays open, so SQLite does not fold the journal away after every request.
@@ -76,6 +76,7 @@ fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
             // An AI request can take two minutes. Nothing is written any more, so do not wait for it.
             if !why.is_empty() { log(why) }
             log("Tagvico stopped")
+            tagvico.guard.leave_folder()
             std.sys.Process.exit(if why.is_empty() { 0 } else { 1 })
             pool.close()
             workers.join_ok()
@@ -87,6 +88,19 @@ fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
     if ended.is_empty() { 0 } else { 1 }
 }
 
+/// `tagvico paperless-connection`: prints whether the question about the Paperless is open, for
+/// `scripts/switch-version.sh`. It reads only, and works while Tagvico runs.
+fn connection() -> u8 needs { std.sys.Fs, std.sys.Stdio, tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    let status = "none"
+    if std.sys.Fs.exists(tagvico.conf.db_path()) catch { _e => true } {
+        let db = tagvico.db.open(tagvico.conf.db_path())?
+        defer db.close()
+        status = tagvico.guard.peek(db, tagvico.conf.load().paperless_url())
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("paperless-connection: $status\n")) catch { _e => fail tagvico.Fault.new(500, "Cannot print the answer") }
+    0
+}
+
 fn pick(vars: Vec<(str, str)>, name: str, fallback: str) -> str {
     for (k, v) in vars { if k == name && !v.trim().is_empty() { return v.trim().clone() } }
     fallback.clone()
@@ -95,15 +109,19 @@ fn pick(vars: Vec<(str, str)>, name: str, fallback: str) -> str {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots } {
     let vars = tagvico.conf.process_env()
     let port = (try std.text.parse_i64(pick(vars, "TAGVICO_AI_PORT", pick(vars, "PORT", "3000")))).ok() ?? 0
+    let data = pick(vars, "TAGVICO_DATA_DIR", "data")
+    let web = pick(vars, "TAGVICO_WEB_DIR", "web")
+    if std.sys.Env.arg(1) is .Some(what) {
+        if !(what == "paperless-connection") { log("Unknown command $what"); return 2 }
+        return provide { tagvico.db.Sqlite, tagvico.conf.Boot.With(vars, data, web) } { connection() catch { e => { log(e.message); 1 } } }
+    }
     log("Tagvico $VERSION. This is the Blood version: a pre-alpha for testing, not for your only copy of anything.")
     log("Go back any time with scripts/switch-version.sh node; see blood/README.md.")
     if port < 1 || port > 65535 { log("TAGVICO_AI_PORT or PORT must be 1 to 65535"); return 2 }
-    let data = pick(vars, "TAGVICO_DATA_DIR", "data")
-    let web = pick(vars, "TAGVICO_WEB_DIR", "web")
     provide { http.DnsLookup, std.tasks.PoolTasks, tagvico.db.Sqlite, tagvico.crypt.Bcrypt } {
         let cells = tagvico.state.cells() catch { e => { log(e.message); return 1 } }
         provide { tls.awslc.Sys, tls.awslc.Live, tagvico.conf.Boot.With(vars, data, web), tagvico.state.State.Live(move cells) } {
-            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tagvico.net.Http.Live } {
                 serve(port.to_u16()) catch { e => { log("Tagvico cannot start: ${e.message}"); 1 } }
             }
         }

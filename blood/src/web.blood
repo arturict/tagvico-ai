@@ -13,6 +13,8 @@ pub struct Ask {
     bearer: str
     api_key: str
     secure: bool
+    /// For which Paperless connection the request was made; see `guard.same`.
+    connection: str
     body: str
 }
 
@@ -169,7 +171,7 @@ fn page(a: Ask) -> Answer needs { tagvico.conf.Boot, std.sys.Fs, std.sys.Random,
 // Routes
 
 /// Everything that is not `/health`. Answers a failure as a fault; `respond` turns it into a reply.
-fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     if a.is("POST", "/api/auth/login") { return login(a)? }
     if a.is("POST", "/api/auth/logout") { a.same_origin()?; return logout(a) }
     if a.is("GET", "/logout") { return logout(a) }
@@ -199,8 +201,26 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
     }
     let db = tagvico.db.open(tagvico.conf.db_path())?
     defer db.close()
-    // With an open question about the Paperless, only what helps to settle it goes on.
-    if (a.at(0) == "api" || a.at(0) == "thumb") && !stays_open(a) { tagvico.guard.at_home(db, c.paperless_url())? }
+    let home = tagvico.guard.home(db, c.paperless_url())
+    let out = if stays_open(a) {
+        // Editing people must not touch a record while nobody knows whose documents they name.
+        if writes && a.at(1) == "household" { tagvico.guard.tie(db, home.bond())? }
+        answer(a, c, db, user, keyed, writes)?
+    } else {
+        if home.trouble() is .Some(e) { fail e.clone() }
+        if writes {
+            let inside = tagvico.js.get(tagvico.js.parse(a.body) ?? .Null, "connection")
+            tagvico.guard.same(home.bond(), [a.connection.clone(), if inside.is_null() { "" } else if inside.is_str() { tagvico.js.to_text(inside) } else { "?" }], !names_no_record(a))?
+            tagvico.guard.tie(db, home.bond())?
+        }
+        provide { tagvico.net.Http.Bound(home.bond()) } { answer(a, c, db, user, keyed, writes)? }
+    }
+    // Read before the records were, so it is never newer than they are.
+    if !home.connection.is_empty() { out.headers.push(("X-Tagvico-Connection", home.connection.clone())) }
+    out
+}
+
+fn answer(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, user: tagvico.crypt.Session, keyed: bool, writes: bool) -> Answer needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     if keyed { return operations(a, c, db)? ?? fail absent(a) }
     let w = tagvico.household.of_user(db, user)?
     if household(a, c, db, w, user)? is .Some(out) { return out.clone() }
@@ -209,8 +229,26 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
     operations(a, c, db)? ?? fail absent(a)
 }
 
+/// What names no document and helps to settle an open question about the Paperless. Everything
+/// else waits for the answer, and a change has to say for which connection it was made.
 fn stays_open(a: Ask) -> bool {
-    match a.at(1) { "settings" | "paperless" | "providers" | "paperless-connection" => true, _ => a.path == "/api/navigation/household" }
+    if a.at(0) != "api" { return false }
+    match a.at(1) {
+        "settings" => a.path != "/api/settings/clear-tag-cache"
+        "paperless" | "providers" | "paperless-connection" | "telemetry" => true
+        "blood" => a.path == "/api/blood/only-writer"
+        "scan" => a.path == "/api/scan/stop"
+        "navigation" => a.at(2) == "household"
+        "household" => a.at(2) == "members" && a.at(4) != "paperless"
+        _ => false
+    }
+}
+
+/// Changes that mean the same for every Paperless. Programs that know nothing of connections may
+/// go on sending them.
+fn names_no_record(a: Ask) -> bool {
+    for p in ["/api/webhook/document", "/api/scan/now", "/api/reconciliation/run", "/api/reset-all-documents", "/api/settings/clear-tag-cache", "/api/tag-groups"] { if a.path == p { return true } }
+    false
 }
 
 fn may_write(w: tagvico.household.Workspace) fails { tagvico.Fault } {
@@ -230,7 +268,7 @@ fn absent(a: Ask) -> tagvico.Fault {
 }
 
 /// Actions, approvals, review, conversations and navigation: for every member, by role.
-fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace, user: tagvico.crypt.Session) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace, user: tagvico.crypt.Session) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     let h = w.household.clone()
     let me = w.member.clone()
     if a.is("GET", "/api/actions") { return .Some(json(tagvico.js.obj([("cases", tagvico.js.list(tagvico.actions.all(db, h)?)), ("stats", tagvico.actions.stats(db, h)?)]))) }
@@ -268,7 +306,7 @@ fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.house
         if decision == "rejected" { return .Some(json(decided)) }
         return .Some(match (try tagvico.approvals.execute(db, c, h, a.at(2), me)) {
             .Ok(done) => json(done)
-            .Err(e) => json(tagvico.js.obj([("error", tagvico.js.text(e.message)), ("approval", tagvico.approvals.find(db, h, a.at(2))? ?? .Null)]), 502)
+            .Err(e) => if e.code == tagvico.MOVED { fail e.clone() } else { json(tagvico.js.obj([("error", tagvico.js.text(e.message)), ("approval", tagvico.approvals.find(db, h, a.at(2))? ?? .Null)]), 502) }
         })
     }
     if a.is("GET", "/api/review-queue") {
@@ -296,7 +334,7 @@ fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.house
         let q = tagvico.chat.question(body)?
         return .Some(match (try tagvico.chat.answer(db, c, w, id, q)) {
             .Ok(text) => Answer { status: 200, kind: "text/event-stream", text, headers: [("x-vercel-ai-ui-message-stream", "v1")] }
-            .Err(e) => json(tagvico.chat.describe(e), if e.status == 400 { 409 } else if e.status == 501 { 501 } else { 502 })
+            .Err(e) => if e.code == tagvico.MOVED { fail e.clone() } else { json(tagvico.chat.describe(e), if e.status == 400 { 409 } else if e.status == 501 { 501 } else { 502 }) }
         })
     }
     if a.is("GET", "/api/companion/sessions") { return .Some(json(tagvico.js.obj([("sessions", tagvico.sessions.all(db, w)?)]))) }
@@ -374,7 +412,7 @@ fn navigation(c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Wo
 fn address(api: str) -> str { tagvico.providers.public_url(if api.ends_with("/api") { api[0..api.len() - 4].clone() } else { api.clone() }) }
 
 /// A profile's own Paperless token. A new one must be accepted by Paperless before it is stored.
-fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let id = a.at(3)
     if !(id == w.member) && !(w.role == "owner") { fail tagvico.Fault.new(403, "You cannot change this profile's Paperless access.") }
     if tagvico.actions.member(db, w.household, id)?.is_none() { fail tagvico.Fault.missing("This profile no longer exists.") }
@@ -415,17 +453,15 @@ fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.h
 }
 
 /// Installation settings: for the owner only.
-fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     let is_owner = w.role == "owner"
     if a.is("GET", "/api/settings/v3") || a.is("PATCH", "/api/settings/v3") {
         if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can manage installation settings.") }
         return .Some(json(if a.method == "GET" { tagvico.settings.show(c) } else { tagvico.settings.change(a.json(262144)?)? }))
     }
     if a.is("GET", "/api/paperless-connection") || a.is("POST", "/api/paperless-connection") {
-        if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can manage the Paperless connection.") }
-        if a.method == "POST" { fail tagvico.Fault.not_ported("Answering whether a new address is the same Paperless") }
-        let home = tagvico.guard.home(db, c.paperless_url())
-        return .Some(json(tagvico.js.obj([("status", tagvico.js.text(home.status)), ("stored", if home.stored.is_empty() { .Null } else { tagvico.js.text(home.stored) }), ("configured", if home.configured.is_empty() { .Null } else { tagvico.js.text(home.configured) })])))
+        if a.method == "POST" && !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can answer this.") }
+        return .Some(json(if a.method == "POST" { tagvico.answer.give(db, a.json(16384)?)? } else { tagvico.guard.home(db, c.paperless_url()).json() }))
     }
     if a.is("POST", "/api/blood/only-writer") {
         if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can confirm this.") }
@@ -434,7 +470,7 @@ fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household
         // The answer is about the address the person saw, and it has to be a clear yes.
         if !(tagvico.js.get(body, "noOtherTagvico") == std.json.Value.Bool { value: true }) { fail tagvico.Fault.on_field(400, "noOtherTagvico", "Confirm that no other Tagvico works on this Paperless.") }
         if url.is_empty() || !(tagvico.js.s(body, "address") == address(url)) { fail tagvico.Fault.new(409, "The Paperless address changed in the meantime. Reload the page and look again.") }
-        tagvico.guard.at_home(db, url)?
+        let _ = tagvico.guard.at_home(db, url)?
         tagvico.guard.confirm(url)?
         // The next look would say so too, up to a second later.
         tagvico.state.State.shut_gate(tagvico.guard.CHECKING)
@@ -481,7 +517,7 @@ fn doc_id(a: Ask, i: u64) -> i64 fails { tagvico.Fault } {
 }
 
 /// Scanning, history and failed documents: for members, and for scripts with the API key.
-fn operations(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+fn operations(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     let done = tagvico.js.obj([("success", tagvico.js.yes(true))])
     if a.is("POST", "/api/scan/now") { return .Some(json(tagvico.scan.run("manual")?.json())) }
     if a.is("POST", "/api/scan/stop") {
@@ -504,6 +540,7 @@ fn operations(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> Option<Answe
         return .Some(json(tagvico.js.obj([
             ("failed", tagvico.js.num(db.count("SELECT COUNT(*) FROM failed_documents")?)), ("ignored", tagvico.js.num(db.count("SELECT COUNT(*) FROM ignored_documents")?)),
             ("ocr", tagvico.js.num(db.count("SELECT COUNT(*) FROM ocr_queue WHERE status NOT IN ('done')")?)),
+            ("waiting", tagvico.js.num(db.count("SELECT COUNT(*) FROM review_suggestions WHERE status = 'pending'")?)),
         ])))
     }
     if a.is("GET", "/api/history") { return .Some(json(history(a, c, db)?)) }
@@ -559,7 +596,7 @@ fn operations(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> Option<Answe
     .None
 }
 
-fn history(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client } fails { tagvico.Fault } {
+fn history(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
     let column = a.param("order[0][column]")
     let p = tagvico.history.page(db, a.param("search[value]"), a.param("tag"), a.param("correspondent"), a.param("columns[$column][data]"), std.text.lower(a.param("order[0][dir]")) == "asc", a.number("length", 10), a.number("start", 0))?
     let tags = if p.rows.is_empty() { [] } else { tagvico.paperless.of_conf(c)?.all("/tags/")? }
@@ -612,7 +649,7 @@ fn details(db: tagvico.db.Conn, id: i64) -> std.json.Value needs { tagvico.db.Sq
 }
 
 /// Puts back exactly what was there before; values Tagvico added must not stay.
-fn restore(c: tagvico.conf.Conf, db: tagvico.db.Conn, id: i64) needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs } fails { tagvico.Fault } {
+fn restore(c: tagvico.conf.Conf, db: tagvico.db.Conn, id: i64) needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs } fails { tagvico.Fault } {
     let want = original(db, id)? ?? fail tagvico.Fault.missing("No original snapshot is available")
     let api = tagvico.paperless.of_conf(c)?
     let snap = db.row("SELECT snapshot_json FROM original_documents WHERE document_id = ?", [.I(id)])? ?? .Null
@@ -640,12 +677,13 @@ pub fn ask(req: http.Request) -> Option<Ask> {
         cookie: http.Cookie.get(header(req, "cookie"), "jwt") ?? ""
         bearer: if auth.starts_with("Bearer ") { auth[7..].clone() } else { "" }
         api_key: header(req, "x-api-key")
+        connection: header(req, "x-tagvico-connection").trim().clone()
         secure: header(req, "x-forwarded-proto").trim() == "https"
     })
 }
 
 /// Handles one request, whatever happens in it.
-pub fn respond(req: http.Request) -> http.Outcome needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+pub fn respond(req: http.Request) -> http.Outcome needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let .Some(a) = ask(req) else { return finish(error(400, "The request is not valid UTF-8")) }
     finish(match (try route(a)) {
         .Ok(out) => out.clone()

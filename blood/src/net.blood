@@ -11,6 +11,8 @@ pub struct Reply {
     pub error: str
     /// The body as it came, only when the call asked for it.
     pub raw: Vec<u8>
+    /// Why the request was not even sent; see `guard.blood`.
+    pub stopped: Option<tagvico.Fault> = .None
 }
 
 pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
@@ -55,7 +57,19 @@ priv fn failed(error: str) -> Reply {
     Reply { status: 0, body: .Null, text: "", date: 0, location: "", error: error.clone(), raw: [] }
 }
 
-pub fn send(call: Call) -> Reply needs { http.Client } {
+/// The way out. A layer around `Live` can refuse a request; `guard.blood` has one.
+pub shareable service Http { fn send(call: Call) -> Reply; }
+
+pub layer Http.Live: Http needs { http.Client } { fn send(call: Call) -> Reply { request(call) } }
+
+pub fn send(call: Call) -> Reply needs { Http } { Http.send(call) }
+
+/// The answer to a request that was not sent.
+pub fn stopped(why: tagvico.Fault) -> Reply {
+    Reply { status: 0, body: .Null, text: "", date: 0, location: "", error: why.message.clone(), raw: [], stopped: .Some(why.clone()) }
+}
+
+fn request(call: Call) -> Reply needs { http.Client } {
     let req = prepare(call) catch { _bad => return failed("A setting holds characters that cannot be sent in a header") }
     let resp = http.Client.execute(req) catch { e => return failed(e.describe()) }
     let text = if call.binary { "" } else { resp.text() ?? "" }
