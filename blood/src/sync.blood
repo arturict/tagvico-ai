@@ -38,18 +38,19 @@ pub fn commit(api: tagvico.paperless.Api, doc: i64, change: std.json.Value, befo
         }
         .Err(e) => {
             if e.status != tagvico.paperless.UNSURE { fail e.clone() }
-            if (try api.get("/documents/$doc/")).ok() is .Some(live) { if tagvico.js.keys(different(change, live)).is_empty() { return live.clone() } }
+            if (try api.get("/documents/$doc/")).ok() is .Some(live) { if tagvico.js.n(live, "id") == doc && tagvico.js.has(live, "tags") && tagvico.js.keys(different(change, live)).is_empty() { return live.clone() } }
             fail tagvico.Fault { status: tagvico.paperless.UNSURE, message: "${e.message}. Look at document $doc in Paperless before you try again.", code: e.code, field: "" }
         }
     }
 }
 
-/// The members of `change` that `live` does not have yet.
+/// The members of `change` in which `live` still differs. What a Paperless document does not have
+/// at all, such as the language, is left out: sending it changes nothing and it never arrives.
 pub fn different(change: std.json.Value, live: std.json.Value) -> std.json.Value {
     let out = std.json.object()
     for k in tagvico.js.keys(change) {
         let a = plain(tagvico.js.get(change, k), k)
-        if !tagvico.js.has(live, k) || !(a == plain(tagvico.js.get(live, k), k)) { out.push(k, tagvico.js.get(change, k)) }
+        if tagvico.js.has(live, k) && !(a == plain(tagvico.js.get(live, k), k)) { out.push(k, tagvico.js.get(change, k)) }
     }
     out.finish()
 }
@@ -282,7 +283,7 @@ test "sees which changes a document already has" {
     let live = tagvico.js.parse(r#"{"id":4,"added":"2026-01-01T10:00:00Z","title":"A","tags":[2,1],"created":"2026-02-03","custom_fields":[{"value":"x","field":1},{"field":2,"value":null}]}"#) ?? .Null
     let same = tagvico.js.parse(r#"{"title":"A","tags":[1,2],"created":"2026-02-03T00:00:00+01:00","custom_fields":[{"field":2,"value":null},{"field":1,"value":"x"}]}"#) ?? .Null
     assert tagvico.js.keys(different(same, live)).is_empty()
-    assert different(tagvico.js.parse(r#"{"title":"B","tags":[1]}"#) ?? .Null, live).encode() == r#"{"title":"B","tags":[1]}"#
+    assert different(tagvico.js.parse(r#"{"title":"B","tags":[1],"language":"en"}"#) ?? .Null, live).encode() == r#"{"title":"B","tags":[1]}"#
     assert (try same_document(live, live)).is_ok()
     assert (try same_document(tagvico.js.obj([]), live)).is_ok()
     assert (try same_document(tagvico.js.obj([("added", tagvico.js.text("2025-01-01T10:00:00Z"))]), live)).is_err()

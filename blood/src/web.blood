@@ -356,7 +356,7 @@ fn navigation(c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Wo
     // The question only the owner can answer; see `guard.blood`.
     let known = tagvico.guard.confirmed()
     let question: std.json.Value = if known == api || !(w.role == "owner") { .Null } else {
-        tagvico.js.obj([("address", tagvico.js.text(tagvico.providers.public_url(api))), ("previous", if known.is_empty() { .Null } else { tagvico.js.text(tagvico.providers.public_url(known)) })])
+        tagvico.js.obj([("address", tagvico.js.text(address(api))), ("previous", if known.is_empty() { .Null } else { tagvico.js.text(address(known)) })])
     }
     tagvico.js.obj([
         ("household", tagvico.js.obj([("name", tagvico.js.text(w.name)), ("kind", tagvico.js.text(w.kind))])), ("currentMemberId", tagvico.js.text(w.member)), ("role", tagvico.js.text(w.role)),
@@ -364,6 +364,9 @@ fn navigation(c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Wo
         ("paperlessUrl", tagvico.js.text(tagvico.providers.public_url(tagvico.text.slashless(link)))), ("writeLock", if gate.is_empty() { .Null } else { tagvico.js.text(gate) }), ("onlyWriter", question),
     ])
 }
+
+/// The address of a Paperless as people know it, without `/api`.
+fn address(api: str) -> str { tagvico.providers.public_url(if api.ends_with("/api") { api[0..api.len() - 4].clone() } else { api.clone() }) }
 
 /// A profile's own Paperless token. A new one must be accepted by Paperless before it is stored.
 fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, http.Client, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
@@ -419,7 +422,7 @@ fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household
         let url = c.paperless_url()
         // The answer is about the address the person saw, and it has to be a clear yes.
         if !(tagvico.js.get(body, "noOtherTagvico") == std.json.Value.Bool { value: true }) { fail tagvico.Fault.on_field(400, "noOtherTagvico", "Confirm that no other Tagvico works on this Paperless.") }
-        if url.is_empty() || !(tagvico.js.s(body, "address") == tagvico.providers.public_url(url)) { fail tagvico.Fault.new(409, "The Paperless address changed in the meantime. Reload the page and look again.") }
+        if url.is_empty() || !(tagvico.js.s(body, "address") == address(url)) { fail tagvico.Fault.new(409, "The Paperless address changed in the meantime. Reload the page and look again.") }
         let known = tagvico.guard.confirmed()
         let same = tagvico.js.get(body, "sameArchive")
         if !known.is_empty() && !(known == url) && !same.is_bool() { fail tagvico.Fault.on_field(400, "sameArchive", "Say whether this is the same archive at a new address.") }
