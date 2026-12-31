@@ -44,11 +44,12 @@ function resolve(id: number, status: 'approved' | 'rejected', groupId: string | 
   return db.prepare(`UPDATE tag_exceptions SET status = ?, resolution_group = ?, resolved_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'`).run(status, groupId, id);
 }
 
-function recordAssignments(documentId: number, names: unknown, tagIds: number[] = []) {
+/** Remembers which tags the AI set, each name with the id Paperless has for it. */
+function recordAssignments(documentId: number, assigned: Array<{ name: string; id: number }>) {
   migrate();
-  const values = tagGroups.cleanTags(names);
-  const insert = db.prepare(`INSERT OR IGNORE INTO tag_ai_assignments (document_id, normalized_name, tag_id) VALUES (?, ?, ?)`);
-  db.transaction(() => values.forEach((name: string, index: number) => insert.run(documentId, tagGroups.normalizeTag(name), tagIds[index] || null)))();
+  const insert = db.prepare(`INSERT INTO tag_ai_assignments (document_id, normalized_name, tag_id) VALUES (?, ?, ?)
+    ON CONFLICT(document_id, normalized_name) DO UPDATE SET tag_id = excluded.tag_id`);
+  db.transaction(() => assigned.forEach(({ name, id }) => insert.run(documentId, tagGroups.normalizeTag(name), id)))();
 }
 
 function assignmentCount(documentId: number) {

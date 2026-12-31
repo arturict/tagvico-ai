@@ -7,7 +7,7 @@ async function processSuggestions(documentId: number, suggestions: unknown) {
   if (!result.policy.enabled) return paperlessService.processTags(result.valid);
   exceptions.enqueue(documentId, result.unknown);
   const processed = await paperlessService.processTags(result.valid, { restrictToExistingTags: true });
-  exceptions.recordAssignments(documentId, result.valid, processed.tagIds);
+  exceptions.recordAssignments(documentId, processed.assigned);
   return { ...processed, unknown: result.unknown };
 }
 

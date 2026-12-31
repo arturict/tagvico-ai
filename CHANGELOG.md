@@ -85,6 +85,20 @@ Checked against the providers' own documentation and model lists on
   that Paperless refused was reported as done.
 - **Custom fields and existing tags survive.** Filing a document keeps the
   custom fields and tags it does not change.
+- **An approval never empties custom fields.** When Paperless failed while they
+  were being read, they counted as empty and applying a suggestion could drop
+  them. The approval now stops and can be repeated.
+- **Dates are never made up.** "31 August 2026" was stored as 1 January 1990. It
+  is now read correctly, also in German and French, and text that is not a
+  date leaves the current one alone.
+- **An empty or misspelt `DRY_RUN` no longer writes without approval.** Only a
+  clear `false`, `no`, `off` or `0` switches on automatic writing. A changed
+  write mode also applies to a scan started right after saving.
+- `%RESTRICTED_TAGS%` in a prompt is replaced with your tags; it was always
+  empty. Select fields show their options instead of `[object Object]`.
+- Signing in takes the same time for a wrong password and an unknown username.
+- Tags recorded for "maximum tags per document" keep their own id when another
+  suggested tag was skipped.
 - "Existing document types only" is respected.
 - An interrupted tag clean-up can be started again instead of running forever.
 - "Processed today" counts from local midnight.

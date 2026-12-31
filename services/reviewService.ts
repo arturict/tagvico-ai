@@ -86,8 +86,15 @@ interface StageSuggestionOptions {
 }
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-function isEnabled(value: unknown) {
-  return ['true', '1', 'yes'].includes(String(value || '').trim().toLowerCase());
+/**
+ * The write mode a legacy DRY_RUN value asks for, or null when it says nothing.
+ * Only a clear "no" switches on automatic writing: an empty or misspelt value
+ * must never do that.
+ */
+function legacyWriteMode(value: unknown): WriteMode | null {
+  const text = String(value || '').trim().toLowerCase();
+  if (!text) return null;
+  return ['false', '0', 'no', 'off'].includes(text) ? WRITE_MODES.AUTOMATIC : WRITE_MODES.REVIEW;
 }
 
 function normalizeWriteMode(value: unknown, fallback: WriteMode = WRITE_MODES.REVIEW): WriteMode {
@@ -103,12 +110,9 @@ function normalizeWriteMode(value: unknown, fallback: WriteMode = WRITE_MODES.RE
 
 function normalizeReviewConfig(values: ReviewConfig = {}): ReviewConfig {
   const hasMode = Object.prototype.hasOwnProperty.call(values, 'WRITE_MODE');
-  const hasLegacyFlag = Object.prototype.hasOwnProperty.call(values, 'DRY_RUN');
   const mode = hasMode
     ? normalizeWriteMode(values.WRITE_MODE)
-    : hasLegacyFlag
-      ? (isEnabled(values.DRY_RUN) ? WRITE_MODES.REVIEW : WRITE_MODES.AUTOMATIC)
-      : WRITE_MODES.REVIEW;
+    : legacyWriteMode(values.DRY_RUN) || WRITE_MODES.REVIEW;
   return {
     ...values,
     WRITE_MODE: mode,
@@ -140,9 +144,7 @@ function writeReviewConfig(payload: ReviewConfig = {}) {
     normalizedPayload.WRITE_MODE = normalizeWriteMode(normalizedPayload.WRITE_MODE);
     normalizedPayload.DRY_RUN = normalizedPayload.WRITE_MODE === WRITE_MODES.REVIEW ? 'true' : 'false';
   } else if (Object.prototype.hasOwnProperty.call(normalizedPayload, 'DRY_RUN')) {
-    normalizedPayload.WRITE_MODE = isEnabled(normalizedPayload.DRY_RUN)
-      ? WRITE_MODES.REVIEW
-      : WRITE_MODES.AUTOMATIC;
+    normalizedPayload.WRITE_MODE = legacyWriteMode(normalizedPayload.DRY_RUN) || WRITE_MODES.REVIEW;
   }
   const merged = normalizeReviewConfig({ ...loadReviewConfig(), ...normalizedPayload });
   const body = [
@@ -160,10 +162,7 @@ function getWriteMode() {
   if (Object.prototype.hasOwnProperty.call(process.env, 'TAGVICO_WRITE_MODE')) {
     return normalizeWriteMode(process.env.TAGVICO_WRITE_MODE);
   }
-  if (Object.prototype.hasOwnProperty.call(process.env, 'DRY_RUN')) {
-    return isEnabled(process.env.DRY_RUN) ? WRITE_MODES.REVIEW : WRITE_MODES.AUTOMATIC;
-  }
-  return loadReviewConfig().WRITE_MODE;
+  return legacyWriteMode(process.env.DRY_RUN) || loadReviewConfig().WRITE_MODE;
 }
 
 function isReviewModeEnabled() {

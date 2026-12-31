@@ -4,6 +4,7 @@ import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
  
 const config = require('../config/config');
  
+const { parseLocalizedDate } = require('./ocrNormalizer');
 const triggerTagPolicy = require('./triggerTagPolicy');
  
 const { compareMetadata } = require('./metadataDiff');
@@ -66,14 +67,9 @@ class PaperlessService {
   /** The date as Paperless expects it, or null when the text is not a date. */
   normalizeDocumentDate(value: unknown): string | null {
     const text = String(value || '').trim();
-    const iso = /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ].*)?)?)?$/.exec(text);
-    const dayFirst = /^(\d{1,2})[.-](\d{1,2})[.-](\d{4})$/.exec(text);
-    const [year, month = '01', day = '01'] = iso ? iso.slice(1) : dayFirst ? dayFirst.slice(1).reverse() : [];
-    if (!year) return null;
-    const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-    // An impossible day such as 31 February moves to another date.
-    const parsed = new Date(`${date}T00:00:00Z`);
-    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(date) ? date : null;
+    // Models answer with just a year or month when the document says no more.
+    if (/^\d{4}(-\d{2})?$/.test(text)) return parseLocalizedDate(text.length === 4 ? `${text}-01-01` : `${text}-01`);
+    return parseLocalizedDate(text);
   }
 
   /**
@@ -343,7 +339,7 @@ class PaperlessService {
       // Input validation
       if (!tagNames) {
         console.warn('[DEBUG] No tags provided to processTags');
-        return { tagIds: [], errors: [] };
+        return { tagIds: [], assigned: [], errors: [] };
       }
 
       // Convert to array if string is passed
@@ -355,10 +351,12 @@ class PaperlessService {
 
       if (tagsArray.length === 0) {
         console.warn('[DEBUG] No valid tags to process');
-        return { tagIds: [], errors: [] };
+        return { tagIds: [], assigned: [], errors: [] };
       }
   
       const tagIds = [];
+      /** Which id belongs to which name; skipped names are not in it. */
+      const assigned = [];
       const errors = [];
       const processedTags = new Set(); // Prevent duplicates
       
@@ -394,6 +392,7 @@ class PaperlessService {
   
           if (tag && tag.id) {
             tagIds.push(tag.id);
+            assigned.push({ name: tagName, id: tag.id });
             processedTags.add(normalizedName);
           }
   
@@ -424,6 +423,7 @@ class PaperlessService {
   
       return { 
         tagIds: [...new Set(tagIds)], // Remove any duplicates
+        assigned,
         errors 
       };      
     } catch (error) {

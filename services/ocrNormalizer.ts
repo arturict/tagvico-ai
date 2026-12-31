@@ -53,7 +53,30 @@ const FR_MONTHS = {
   décembre: 12
 };
 
-const ALL_MONTHS: Record<string, number> = Object.assign({}, DE_MONTHS, FR_MONTHS);
+const EN_MONTHS = {
+  january: 1,
+  february: 2,
+  march: 3,
+  april: 4,
+  may: 5,
+  june: 6,
+  july: 7,
+  august: 8,
+  september: 9,
+  october: 10,
+  november: 11,
+  december: 12
+};
+
+const ALL_MONTHS: Record<string, number> = Object.assign({}, DE_MONTHS, FR_MONTHS, EN_MONTHS);
+
+/** The month a word means, also when shortened: "Aug.", "Sept", "Dez". */
+function monthNumber(word: string): number | null {
+  const wanted = unaccent(word.toLowerCase());
+  if (wanted.length < 3) return null;
+  const months = new Set(Object.entries(ALL_MONTHS).filter(([name]) => unaccent(name).startsWith(wanted)).map(([, month]) => month));
+  return months.size === 1 ? [...months][0] : null;
+}
 
 // German ASCII digraph replacements. Order matters: longest first so
 // "ss" doesn't replace the "ss" produced by "ß" before we get a chance to.
@@ -132,59 +155,42 @@ function parseCurrencyAmount(value: unknown): number | null {
 }
 
 /**
- * Parse a German / French date string. Recognised formats:
- *   - "12. März 2026"        -> 2026-03-12
- *   - "12.03.2026"           -> 2026-03-12
- *   - "12 mars 2026"         -> 2026-03-12
- *   - "March 12, 2026"       -> 2026-03-12
- *   - "2026-03-12"           -> 2026-03-12
- * Returns an ISO 8601 date string (YYYY-MM-DD) or null.
+ * Parse a German, French or English date string. Recognised formats:
+ *   - "12. März 2026", "12 mars 2026", "31st August 2026"
+ *   - "March 12, 2026", and "August 2026" as the first of that month
+ *   - "12.03.2026", "12/03/2026" (day first)
+ *   - "2026-03-12", with or without a time
+ * Returns an ISO 8601 date string (YYYY-MM-DD), or null for anything else. It
+ * never guesses: a wrong date in the archive is worse than none.
  */
 function parseLocalizedDate(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (trimmed === '') return null;
+  const text = value.trim();
 
-  // "12. März 2026" / "12 mars 2026"
-  const deFrMatch = trimmed.match(/^(\d{1,2})\.?\s+([A-Za-zäöüÄÖÜéèêëàâçïîôùûÉÈÊËÀÂÇÏÎÔÛ]+)\.?\s+(\d{4})$/);
-  if (deFrMatch) {
-    const day = Number(deFrMatch[1]);
-    const monthName = deFrMatch[2].toLowerCase();
-    const year = Number(deFrMatch[3]);
-    const month = ALL_MONTHS[monthName];
-    if (month) return formatIsoDate(year, month, day);
+  const dayFirst = /^(\d{1,2})(?:\.|st|nd|rd|th|er)?\s+(\p{L}+)\.?,?\s+(\d{4})$/u.exec(text);
+  if (dayFirst) return formatIsoDate(Number(dayFirst[3]), monthNumber(dayFirst[2]), Number(dayFirst[1]));
+
+  const monthFirst = /^(\p{L}+)\.?(?:\s+(\d{1,2})(?:st|nd|rd|th)?,?)?\s+(\d{4})$/u.exec(text);
+  if (monthFirst) return formatIsoDate(Number(monthFirst[3]), monthNumber(monthFirst[1]), Number(monthFirst[2] || 1));
+
+  const numeric = /^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})$/.exec(text);
+  if (numeric) {
+    const [first, second, year] = numeric.slice(1).map(Number);
+    // Only an American date has a second number above twelve.
+    return second > 12 ? formatIsoDate(year, first, second) : formatIsoDate(year, second, first);
   }
 
-  // "12.03.2026" or "12-03-2026"
-  const numericMatch = trimmed.match(/^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})$/);
-  if (numericMatch) {
-    const day = Number(numericMatch[1]);
-    const month = Number(numericMatch[2]);
-    const year = Number(numericMatch[3]);
-    if (month >= 1 && month <= 12) return formatIsoDate(year, month, day);
-  }
-
-  // "2026-03-12", with or without a time. The written day counts, whatever the
-  // time zone of this machine.
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/);
-  if (isoMatch) return formatIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
-
-  // "March 12, 2026" is read as local midnight, so read it back the same way.
-  // Without a year in the text, Date.parse would make one up.
-  const parsed = new Date(trimmed);
-  if (/\d{4}/.test(trimmed) && !Number.isNaN(parsed.getTime())) {
-    return formatIsoDate(parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate());
-  }
-
-  return null;
+  // The written day counts, whatever the time zone of this machine.
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(text);
+  return iso ? formatIsoDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) : null;
 }
 
-function formatIsoDate(year: number, month: number, day: number): string | null {
-  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return null;
-  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
-  const mm = String(month).padStart(2, '0');
-  const dd = String(day).padStart(2, '0');
-  return `${year}-${mm}-${dd}`;
+function formatIsoDate(year: number, month: number | null, day: number): string | null {
+  if (!month || !year) return null;
+  const date = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  // An impossible day such as 31 February moves to another date.
+  const parsed = new Date(`${date}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(date) ? date : null;
 }
 
 /**

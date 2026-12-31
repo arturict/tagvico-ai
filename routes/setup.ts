@@ -52,7 +52,7 @@ const debugService = require('../services/debugService.js');
 const configFile = require('../config/config.js');
 const onboardingService = require('../services/onboardingService');
 const jwt = require('../services/jwtCompat');
-const bcrypt = require('bcryptjs');
+const { hashPassword, passwordMatches } = require('../services/passwordService');
 const { authenticateJWT, isAuthenticated } = require('./auth.js');
 const { getJwtSecret } = require('../services/authSecret');
 const { resolveDataDirectory } = require('../services/dataDirectory');
@@ -525,15 +525,7 @@ router.post('/login', loginLimiter, async (req: Req, res: Res) => {
     // Get user data - returns a single user object
     const user = await documentModel.getUser(username);
     
-    // Check if user was found and has required fields
-    if (!user || !user.password) {
-      console.log('[FAILED LOGIN] User not found or invalid data:', username);
-      return res.render('login', { error: 'Invalid credentials' });
-    }
-
-    // Compare passwords
-    const isValidPassword = await bcrypt.compare(password, user.password);
-    console.log('Password validation result:', isValidPassword);
+    const isValidPassword = await passwordMatches(password, user?.password);
 
     if (isValidPassword) {
       if (user.mfa_enabled && (!user.mfa_secret || !totpService.verify(user.mfa_secret, String(otp || '')))) {
@@ -3725,7 +3717,7 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
     // The selected write mode takes effect on the next scan without a restart.
     persistWriteMode(req.body, true);
 
-    const hashedPassword = await bcrypt.hash(password, 15);
+    const hashedPassword = await hashPassword(password);
     const ownerCreated = await documentModel.addUser(username, hashedPassword);
     if (!ownerCreated) {
       throw new Error('Could not create the owner account. Initial setup remains open for retry.');
@@ -4254,7 +4246,7 @@ router.post('/api/tag-exceptions/:id/approve', express.json(), async (req: Req, 
     if (tagExceptionService.assignmentCount(exception.document_id) < policy.maximum) {
       const updated = await paperlessService.updateDocument(exception.document_id, { tags: [tag.id] });
       if (!updated) throw new Error('Paperless rejected the document tag update');
-      tagExceptionService.recordAssignments(exception.document_id, [exception.suggested_name], [tag.id]);
+      tagExceptionService.recordAssignments(exception.document_id, [{ name: exception.suggested_name, id: tag.id }]);
       applied = true;
     }
     tagExceptionService.resolve(exception.id, 'approved', group.id);
@@ -4292,7 +4284,7 @@ router.post('/api/mfa/verify', express.json(), async (req: Req, res: Res) => {
 router.post('/api/mfa/disable', express.json(), async (req: Req, res: Res) => {
   const username = req.user?.username;
   const user = await documentModel.getUser(username);
-  if (!user || !await bcrypt.compare(String(req.body?.password || ''), user.password)) return res.status(403).json({ error: 'Current password is invalid' });
+  if (!user || !await passwordMatches(req.body?.password, user.password)) return res.status(403).json({ error: 'Current password is invalid' });
   await documentModel.setUserMfaSettings(username, false);
   res.json({ success: true });
 });
