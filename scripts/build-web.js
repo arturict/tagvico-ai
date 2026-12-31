@@ -18,6 +18,20 @@ try {
     windowsHide: true
   });
   process.exitCode = result.status === 0 ? 0 : 1;
+
+  // Packages the web build did not bundle are loaded at runtime. The Docker image
+  // only has production dependencies, so each one must be listed there.
+  const external = path.join(process.cwd(), '.next/node_modules');
+  const production = require(path.join(process.cwd(), 'package.json')).dependencies;
+  const names = !process.exitCode && fs.existsSync(external) ? fs.readdirSync(external) : [];
+  const packages = names.flatMap((name) => name.startsWith('@')
+    ? fs.readdirSync(path.join(external, name)).map((child) => `${name}/${child}`)
+    : [name]).map((name) => name.replace(/-[0-9a-f]{16}$/, ''));
+  const missing = packages.filter((name) => !(name in production));
+  if (missing.length) {
+    console.error(`Move to "dependencies" in package.json, the web server loads it at runtime: ${missing.join(', ')}`);
+    process.exitCode = 1;
+  }
 } finally {
   fs.rmSync(buildDataDir, { recursive: true, force: true });
 }

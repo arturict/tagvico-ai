@@ -23,7 +23,7 @@ for (const removedPath of [
   }
 }
 
-const nextConfig = fs.readFileSync(path.join(root, 'next.config.ts'), 'utf8');
+const nextConfig = fs.readFileSync(path.join(root, 'next.config.mjs'), 'utf8');
 if (/source:\s*['"]\/automation\/settings['"][\s\S]{0,160}destination:\s*`\$\{backend\}\/settings`/.test(nextConfig)) {
   failures.push('/automation/settings must not rewrite to the legacy EJS settings page.');
 }
