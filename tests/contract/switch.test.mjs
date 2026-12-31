@@ -81,7 +81,10 @@ async function call(app, method, route, body, expected = 200) {
   if (response.headers.get('set-cookie')) app.cookie = response.headers.get('set-cookie').split(';')[0];
   return response.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text;
 }
-const signIn = (app) => call(app, 'POST', '/api/auth/login', OWNER);
+async function signIn(app) {
+  await call(app, 'POST', '/api/auth/login', OWNER);
+  app.connection = (await call(app, 'GET', '/api/paperless-connection')).connection;
+}
 const setUp = async (app, baseUrl = PAPERLESS) => call(app, 'POST', '/api/setup/v3', {
   paperless: { baseUrl, token: await paperlessToken(), username: 'tagvico-e2e' },
   provider: { instanceId: 'compatible', modelId: FAKE_MODEL, values: { baseUrl: `http://localhost:${ai.port}/v1`, apiKey: FAKE_KEY } },
@@ -252,6 +255,7 @@ test('only one version uses a data folder, also where it cannot be locked', asyn
   // A lock file that may only be read still locks.
   fs.chmodSync(path.join(data, '.tagvico.lock'), 0o444);
   await refused(start('node', data, PORT + 5), /is using this data folder/);
+  fs.chmodSync(path.join(data, '.tagvico.lock'), 0o644);
   assert.equal((await health(app)).backend, 'healthy');
   assert.ok(!fs.existsSync(sign), 'who does not start leaves nothing');
   await stop(app);
@@ -263,7 +267,6 @@ test('only one version uses a data folder, also where it cannot be locked', asyn
   await stop(app);
   await refused(start('blood', data, PORT + 5), /delete the file \.tagvico-no-lock/);
   fs.rmSync(sign);
-  fs.chmodSync(path.join(data, '.tagvico.lock'), 0o644);
 
   // After a crash, a start with a lock clears away what is left, and one without a lock asks.
   app = await up('blood', data);
@@ -281,17 +284,21 @@ test('started at the same moment without a lock, never both go on', async () => 
     try { require(${JSON.stringify(path.join(ROOT, 'scripts/single-writer.js'))}).lockFolder(${JSON.stringify(data)}, { warn() {} }); console.log('starts'); } catch { console.log('refuses'); } process.exit(); });
     console.log('ready');`;
   const seen = {};
-  for (let i = 0; i < 60; i += 1) {
+  for (let i = 0; i < 120; i += 1) {
     for (const name of ['.tagvico-no-lock', '.tagvico-blood.running']) fs.rmSync(path.join(data, name), { force: true });
     const node = spawn(process.execPath, ['-e', code], { env: { ...process.env, ...noLocks() } });
     let said = '';
     node.stdout.on('data', (part) => { said += part; });
     await until('the current version', 10, () => said.includes('ready'));
-    // Blood needs a few milliseconds to get to the folder; the other one comes before, during and after.
+    // Both need a few milliseconds to get to the folder, so the first one starts a little earlier,
+    // from 30 milliseconds for the one to 9 for the other.
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const early = 30 - (i % 40);
+    const done = new Promise((resolve) => node.once('exit', resolve));
+    if (early > 0) { node.stdin.write('go'); await wait(early); }
     const blood = start('blood', data, PORT + 5);
-    await new Promise((resolve) => setTimeout(resolve, i % 20));
-    node.stdin.write('go');
-    await new Promise((resolve) => node.once('exit', resolve));
+    if (early <= 0) { await wait(-early); node.stdin.write('go'); }
+    await done;
     const starts = said.includes('starts');
     await until('Blood', 20, async () => /Listening|cannot start/.test(blood.log));
     const both = `${starts ? 'node' : '-'} ${/Listening/.test(blood.log) ? 'blood' : '-'}`;

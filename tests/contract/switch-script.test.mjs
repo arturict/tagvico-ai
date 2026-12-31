@@ -246,6 +246,8 @@ test('.env is either the old or the new one, wherever saving it fails', async ()
       const only = (tool, code) => `case "$*" in ${mine_(tool)}) ${count(marks[tool])}; ${code} ;; esac`;
       await asBefore(home, state, await change(home, target, { tools: { ...Object.fromEntries(['cp', 'awk', 'sed', 'ls'].map((tool) => [tool, only(tool, ':')])), mv: only('mv', 'exit 1') } }), /could not be saved\. Going back/);
       for (const [tool, mark] of Object.entries(marks)) { calls[tool] = Number(fs.readFileSync(mark, 'utf8')); assert.ok(calls[tool] > 0, tool); }
+      // The last look only happens after "mv" said that it failed.
+      calls.sed -= 1;
       for (const tool of ['cp', 'awk', 'sed', 'ls']) {
         for (let at = 1; at <= calls[tool]; at += 1) {
           for (const half of ['cp', 'awk'].includes(tool) ? [false, true] : [false]) {
