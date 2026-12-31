@@ -13,6 +13,7 @@ type AnalyzeBody = {
   content?: unknown;
   existingTags?: unknown;
   id?: unknown;
+  connection?: unknown;
 };
 
 export async function POST(request: Request) {
@@ -32,7 +33,7 @@ export async function POST(request: Request) {
     return await manualBackendRequest(request, '/manual/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, id, existingTags })
+      body: JSON.stringify({ content, id, existingTags, connection: body.connection })
     }, 120_000);
   } catch (error) {
     return apiError(error);

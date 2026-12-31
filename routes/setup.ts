@@ -82,7 +82,9 @@ const codexLoginLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 5, 
 const chatgptLoginLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10, keyPrefix: 'chatgpt-login' });
 const totpService = require('../services/totpService');
 const { assertMayProcess } = require('../services/filingRules');
-const { assertMadeHere, assertSameConnection, bindPaperless, connectionId, currentArchive } = require('../services/paperlessConnection');
+const { forModel } = require('../services/modelGate');
+const { compareMetadata } = require('../services/metadataDiff');
+const { assertSameConnection, assertStillConnected, bindPaperless, connectionId, currentArchive } = require('../services/paperlessConnection');
 const { paperlessStatus } = require('../services/paperlessHttp');
 const { PublicError } = require('../services/safeError');
 const pendingMfaSecrets = new Map();
@@ -338,6 +340,16 @@ router.use(async (req: Req, res: Res, next: Next) => {
 router.use((req: Req, _res: Res, next: Next) => (
   req.path.startsWith('/setup') || !currentArchive() ? next() : bindPaperless({}, next)
 ));
+
+// What still works while a person has to say which Paperless this is.
+const WORKS_WITHOUT_PAPERLESS = /^\/(login|logout|setup|settings|api\/(paperless|chatgpt|codex|copilot|compatible|telemetry|mfa|key-regenerate|scan\/stop))(\/|$)/;
+
+/** Every other change says at once why nothing happens, instead of failing somewhere on the way. */
+router.use((req: Req, res: Res, next: Next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || WORKS_WITHOUT_PAPERLESS.test(req.path)) return next();
+  try { assertStillConnected(); } catch (error) { return sendPaperlessError(res, error); }
+  next();
+});
 
 // Cookie-authenticated mutations must originate from this application. API-key
 // clients are not subject to browser CSRF and remain usable without Origin.
@@ -914,7 +926,6 @@ router.get('/api/history', async (req: Req, res: Res) => {
     const filteredDocs = historyPage.rows.map((doc: UnknownRecord) => {
       const tagIds: string[] = doc.tags === '[]' ? [] : JSON.parse(String(doc.tags || '[]'));
       const resolvedTags = tagIds.map((id: string) => tagMap.get(parseInt(id))).filter((tag): tag is NamedItem => Boolean(tag));
-      const baseURL = (process.env.PAPERLESS_API_URL || '').replace(/\/api$/, '');
 
       resolvedTags.sort((a: NamedItem, b: NamedItem) => a.name.localeCompare(b.name));
 
@@ -925,7 +936,7 @@ router.get('/api/history', async (req: Req, res: Res) => {
         created_at: doc.created_at,
         tags: resolvedTags,
         correspondent: doc.correspondent || 'Not assigned',
-        link: `${baseURL}/documents/${doc.document_id}/`
+        link: `${currentArchive()}/documents/${doc.document_id}/`
       };
     });
 
@@ -1463,6 +1474,7 @@ router.post('/api/scan/now', async (req: Req, res: Res) => {
       : res.status(409).json({ error: 'A document scan is already running.' });
   } catch (error) {
     console.error('[ERROR] during manual document scan:', errorMessage(error));
+    if (error instanceof PublicError) return sendPaperlessError(res, error);
     return res.status(500).json({ error: 'Error during document scan' });
   }
 });
@@ -2561,6 +2573,7 @@ router.post('/api/webhook/document', async (req: Req, res: Res) => {
       return res.status(404).json({ error: `Paperless has no document ${documentId}` });
     }
     console.error(`[ERROR] Webhook for document ${documentId}:`, errorMessage(error));
+    if (error instanceof PublicError) return sendPaperlessError(res, error);
     return res.status(502).json({ error: 'Paperless cannot be reached or did not accept the API token.' });
   }
 });
@@ -2966,6 +2979,9 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *                 type: integer
  *                 description: The Paperless document the text belongs to. Its ignore tags are checked first, and the token usage is recorded for it.
  *                 example: 123
+ *               connection:
+ *                 type: string
+ *                 description: The connection that /manual/preview answered with. The text goes to a model only while Tagvico is still connected to that Paperless.
  *     responses:
  *       200:
  *         description: Document analysis results
@@ -3003,7 +3019,7 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *       404:
  *         description: Paperless does not have a document with this id
  *       409:
- *         description: The document has an ignore tag, so its text is not sent to an AI provider
+ *         description: The document has an ignore tag, or the Paperless address changed since the preview. The text is not sent to an AI provider.
  *         content:
  *           application/json:
  *             schema:
@@ -3016,20 +3032,24 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/manual/analyze', express.json(), async (req: Req, res: Res) => {
-  const { content, id } = req.body;
+  const { content, id, connection } = req.body;
   if (!content || typeof content !== 'string') {
     return res.status(400).json({ error: 'Valid content string is required' });
   }
   if (id && !normalizeDocumentId(id)) return res.status(400).json({ error: 'Invalid document id' });
   try {
-    if (id) await assertMayProcess(await paperlessService.getDocument(id as number, 'id,tags'));
-    const names = async (list: Promise<NamedItem[]>) => (await list).map(({ name }) => name);
-    const [tags, correspondents, documentTypes] = await Promise.all([
-      names(paperlessService.getTags({ throwOnError: true })),
-      names(paperlessService.listCorrespondentsNames({ throwOnError: true })),
-      names(paperlessService.listDocumentTypesNames({ throwOnError: true }))
-    ]);
-    const analysis = await AIServiceFactory.getService().analyzeDocument(content, tags, correspondents, documentTypes, id || []);
+    assertSameConnection(connection);
+    const analysis = await forModel(async () => {
+      const names = async (list: Promise<NamedItem[]>) => (await list).map(({ name }) => name);
+      const [tags, correspondents, documentTypes] = await Promise.all([
+        names(paperlessService.getTags({ throwOnError: true })),
+        names(paperlessService.listCorrespondentsNames({ throwOnError: true })),
+        names(paperlessService.listDocumentTypesNames({ throwOnError: true }))
+      ]);
+      // Last before the model: refuses a document that has an ignore tag now.
+      if (id) await paperlessService.getDocument(id as number, 'id,tags');
+      return AIServiceFactory.getService().analyzeDocument(content, tags, correspondents, documentTypes, id || []);
+    });
     if (analysis.error) {
       console.error(`[ERROR] Manual analysis of document ${Number(id) || 'without id'}:`, analysis.error);
       return res.status(502).json({ error: analysis.error });
@@ -3814,9 +3834,7 @@ router.get('/dashboard/doc/:id', async (req: Req, res: Res) => {
   }
   try {
     // Redirect to paperless-ngx and show detail page of the document (for example https://paperless.example.com/documents/887/details)
-    const paperlessUrl = process.env.PAPERLESS_API_URL;
-    const paperlessUrlWithoutApi = (paperlessUrl || '').replace('/api', '');
-    const redirectUrl = `${paperlessUrlWithoutApi}/documents/${docId}/details`;
+    const redirectUrl = `${currentArchive()}/documents/${docId}/details`;
     console.log('Redirecting to Paperless-ngx URL:', redirectUrl);
     res.redirect(redirectUrl);
   } catch (error) {
@@ -3941,8 +3959,6 @@ router.post('/api/history/:id/restore', async (req: Req, res: Res) => {
   const documentId = Number(req.params.id);
   const original = await documentModel.getOriginalData(documentId);
   if (!original) return res.status(404).json({ error: 'No original snapshot is available' });
-  try { assertMadeHere(original.created_at, 'This snapshot', 'Nothing was restored.'); }
-  catch (error) { return sendPaperlessError(res, error); }
   let snapshot: Record<string, unknown>;
   try { snapshot = JSON.parse(original.snapshot_json || '{}'); } catch { snapshot = {}; }
   const update: Record<string, unknown> = {
@@ -3959,18 +3975,21 @@ router.post('/api/history/:id/restore', async (req: Req, res: Res) => {
   // Restoration must replace metadata exactly. The normal update path merges
   // tags and preserves an existing correspondent, which is correct for new AI
   // suggestions but would leave Tagvico-created values behind during restore.
-  const restored = await paperlessService.patchDocument(documentId, update);
-  if (!restored?.ok) return res.status(restored?.status === 409 ? 409 : 502).json({ error: restored?.error || 'Paperless-ngx rejected the restore' });
+  // A person asked for it, so it also works on a document with an ignore tag.
+  let restored: { before: Record<string, unknown>; after: Record<string, unknown> };
+  try { restored = await paperlessService.changeDocument(documentId, () => paperlessService.writable(update), { evenIfExcluded: true }); }
+  catch (error) { return sendPaperlessError(res, error); }
+  const { before, after } = restored;
   historyService.addToHistory(
     documentId,
-    Array.isArray(restored.after?.tags) ? restored.after.tags : update.tags || [],
-    String(restored.after?.title || update.title || `Document ${documentId}`),
-    String(restored.after?.correspondent || update.correspondent || ''),
-    restored.diff || [],
+    after.tags || [],
+    String(after.title || `Document ${documentId}`),
+    String(after.correspondent || ''),
+    compareMetadata(before, after),
     {
       eventType: 'restored',
       source: 'history',
-      metadata: restored.after || update
+      metadata: after
     }
   );
   res.json({ success: true });
@@ -4210,7 +4229,6 @@ router.post('/api/tag-exceptions/:id/approve', express.json(), async (req: Req, 
     const group = policy.groups.find((item: { id: string; enabled: boolean; tags: string[] }) => item.id === String(req.body.groupId || ''));
     if (!group) return res.status(400).json({ error: 'A valid destination group is required' });
     if (!group.enabled) return res.status(400).json({ error: 'The destination group must be enabled' });
-    assertMadeHere(exception.created_at, 'This tag request', 'Reject it and scan the document again.');
     const document = await paperlessService.getDocument(exception.document_id);
     await assertMayProcess(document);
     group.tags = tagGroupService.cleanTags([...group.tags, exception.suggested_name]);
@@ -4221,7 +4239,7 @@ router.post('/api/tag-exceptions/:id/approve', express.json(), async (req: Req, 
     const tag = await paperlessService.findExistingTag(exception.suggested_name) || await paperlessService.createTagSafely(exception.suggested_name);
     let applied = false;
     if (tagExceptionService.assignmentCount(exception.document_id) < policy.maximum) {
-      await paperlessService.updateDocument(exception.document_id, { tags: [tag.id] }, { throwOnError: true });
+      await paperlessService.changeDocument(exception.document_id, (current: Record<string, unknown>) => paperlessService.addSuggested(current, { tags: [tag.id] }));
       tagExceptionService.recordAssignments(exception.document_id, [{ name: exception.suggested_name, id: tag.id }]);
       applied = true;
     }

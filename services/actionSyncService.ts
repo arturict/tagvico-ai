@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import * as actionCenter from '../models/actionCenter';
+import { assertMayProcess, ignoredTagIds } from './filingRules';
 import { decryptSecret } from './secretBox';
-import { assertMadeHere, bindPaperless, currentConnection, madeHere } from './paperlessConnection';
+import { bindPaperless, currentConnection } from './paperlessConnection';
 import { createPaperlessClient } from './paperlessHttp';
-import { createNamed, deleteEntry, findByName, writeChanges } from './paperlessWrite';
+import { changeDocument, createNamed, deleteEntry, findByName, writeChanges } from './paperlessWrite';
 import { errorText as errorMessage, PublicError } from './safeError';
 
 const FIELDS = {
@@ -76,15 +77,9 @@ function fingerprint(value: unknown) {
   return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-/** Paperless documents are numbered per Paperless, so a case cannot follow to another one. */
-function assertCaseHere(action: { createdAt?: unknown }) {
-  assertMadeHere(action.createdAt, 'This action', 'It stays here, but it is no longer synced.');
-}
-
 export async function pushCase(householdId: string, caseId: string, memberId: string | null) {
   const action = actionCenter.getCase(householdId, caseId);
   if (!action) throw new Error('Action case not found');
-  assertCaseHere(action);
   return bindPaperless({}, () => pushToPaperless(action, householdId, caseId, memberId));
 }
 
@@ -92,20 +87,18 @@ async function pushToPaperless(action: NonNullable<ReturnType<typeof actionCente
   try {
     const client = clientFor(householdId, memberId);
     const { fields, tag } = await schemaFor(householdId, memberId);
-    const before = (await client.get(`/documents/${action.paperlessDocumentId}/`, { params: { fields: 'id,custom_fields,tags' } })).data as Record<string, unknown>;
-    const existingFields = Array.isArray(before.custom_fields) ? before.custom_fields : [];
-    const managedIds = new Set(Object.values(fields).map((field) => field.id));
-    const customFields = existingFields.filter((entry: unknown) => typeof entry !== 'object' || entry === null || !managedIds.has(Number((entry as { field?: unknown }).field)));
-    const due = action.dueAt ? String(action.dueAt).slice(0, 10) : null;
-    customFields.push(
+    const managedFields = [
       { field: fields.caseId.id, value: action.id },
       { field: fields.status.id, value: action.status },
-      { field: fields.due.id, value: due },
+      { field: fields.due.id, value: action.dueAt ? String(action.dueAt).slice(0, 10) : null },
       { field: fields.assignee.id, value: action.assignee_name || null }
-    );
-    const existingTags = Array.isArray(before.tags) ? before.tags.map(Number).filter(Number.isFinite) : [];
-    const patch = { custom_fields: customFields, tags: Array.from(new Set([...existingTags, tag.id])) };
-    const after = await writeChanges(client, `/documents/${action.paperlessDocumentId}/`, before, patch);
+    ];
+    const managedIds = new Set(managedFields.map(({ field }) => field));
+    // A person keeps this action, so it is synced for a document with an ignore tag too.
+    const { after } = await changeDocument(client, action.paperlessDocumentId, (current) => ({
+      custom_fields: [...(current.custom_fields as Array<{ field: number }> || []).filter(({ field }) => !managedIds.has(Number(field))), ...managedFields],
+      tags: [...new Set([...(current.tags as number[] || []).map(Number), tag.id])]
+    }), { evenIfExcluded: true });
     const currentFingerprint = fingerprint({ custom_fields: after.custom_fields, tags: after.tags });
     actionCenter.markSynced(householdId, caseId, currentFingerprint);
     actionCenter.addEvent(caseId, memberId, 'paperless.synced', { fingerprint: currentFingerprint });
@@ -121,7 +114,6 @@ async function pushToPaperless(action: NonNullable<ReturnType<typeof actionCente
 export async function pullCase(householdId: string, caseId: string, memberId: string | null) {
   const action = actionCenter.getCase(householdId, caseId);
   if (!action) throw new Error('Action case not found');
-  assertCaseHere(action);
   return bindPaperless({}, () => pullFromPaperless(action, householdId, caseId, memberId));
 }
 
@@ -148,9 +140,16 @@ export async function patchPaperlessDocument(householdId: string, memberId: stri
   const client = clientFor(householdId, memberId);
   const requested = Object.keys(safePatch);
   const select = (document: Record<string, unknown>) => Object.fromEntries(requested.map((key) => [key, document[key]]));
-  const before = (await client.get(`/documents/${documentId}/`, { params: { fields: ['id', ...requested].join(',') } })).data as Record<string, unknown>;
-  const after = await writeChanges(client, `/documents/${documentId}/`, before, safePatch);
+  const { before, after } = await changeDocument(client, documentId, () => safePatch);
   return { ok: true, documentId, changedFields: requested, before: select(before), after: select(after) };
+}
+
+/** Throws when the document has an ignore tag now. For proposals of the assistant, which a tag also stops. */
+export async function assertDocumentAllowed(householdId: string, memberId: string | null, documentId: number) {
+  // Without ignore tags an action stays possible while Paperless is away.
+  if (!(await ignoredTagIds()).size) return;
+  const { data } = await clientFor(householdId, memberId).get(`/documents/${documentId}/`, { params: { fields: 'id,tags' } });
+  await assertMayProcess(data);
 }
 
 export async function getPaperlessDocument(householdId: string, memberId: string | null, documentId: number) {
@@ -297,7 +296,6 @@ let activeReconciliation: Promise<ReconciliationResult> | null = null;
 async function runReconciliation(limit: number): Promise<ReconciliationResult> {
   const results = { checked: 0, changed: 0, failed: 0 };
   for (const target of actionCenter.listSyncTargets(limit)) {
-    if (!madeHere(target.created_at)) continue;
     try {
       if (['pending', 'error'].includes(target.sync_status)) {
         await pushCase(target.household_id, target.case_id, target.member_id);

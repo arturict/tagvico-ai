@@ -5,7 +5,6 @@
 
 import { loadReviewConfig, getWriteMode, isReviewModeEnabled, normalizeWriteMode, REVIEW_PATH, WRITE_MODES, writeReviewConfig } from './writeMode';
 import { applyProposal } from './documentUpdateService';
-import { assertMadeHere } from './paperlessConnection';
 import { errorText as errorMessage, PublicError } from './safeError';
  
 const documentModel = require('../models/document');
@@ -16,16 +15,6 @@ const historyService = require('./historyService');
 const { compareMetadata } = require('./metadataDiff');
 
 type JsonRecord = Record<string, unknown>;
-interface Metadata extends JsonRecord {
-  title?: string | null;
-  correspondent?: string | number | null;
-  tags?: number[];
-  document_type?: number | null;
-  custom_fields?: unknown;
-  owner?: number | null;
-  created?: string | null;
-  language?: string | null;
-}
 interface AnalysisMetrics {
   promptTokens?: number;
   completionTokens?: number;
@@ -176,7 +165,6 @@ async function applySuggestion(id: number, reviewedBy: string | null = null) {
     // local-only and makes rollback/history useful even if the process exits
     // immediately after Paperless accepts the patch.
     if (!parsed) throw new PublicError('Stored review suggestion is invalid');
-    assertMadeHere(parsed.created_at, 'This suggestion', 'Reject it and scan the document again.');
     await documentModel.saveOriginalSnapshot(parsed.document_id, parsed.original_metadata || {});
     const { before, after } = await applyProposal(parsed.document_id, approvedChanges(parsed));
     paperlessApplied = true;
@@ -233,30 +221,6 @@ async function rejectSuggestion(id: number, reviewedBy: string | null = null, no
   return { ok: true, suggestion: parseSuggestion(rejected) };
 }
 
-// Kept for compatibility with callers that explicitly submit a manual patch.
-// It is an explicit user action, so DRY_RUN does not block it.
-async function applyMetadata(documentId: number, metadata: Metadata = {}) {
-  if (!documentId) return { ok: false, reason: 'documentId is required', dryRun: isReviewModeEnabled() };
-  if (typeof paperlessService.patchDocument !== 'function') {
-    return { ok: false, reason: 'paperlessService.patchDocument not implemented', dryRun: isReviewModeEnabled() };
-  }
-  const result = await paperlessService.patchDocument(documentId, metadata);
-  if (!result.ok) return { ok: false, reason: result.error || 'patch failed', dryRun: isReviewModeEnabled() };
-  historyService.addToHistory(
-    documentId,
-    metadata.tags || result.after?.tags || [],
-    metadata.title || result.after?.title || null,
-    metadata.correspondent || result.after?.correspondent || null,
-    result.diff || [],
-    {
-      eventType: 'processed',
-      source: 'manual',
-      metadata: result.after || metadata
-    }
-  );
-  return { ok: true, dryRun: isReviewModeEnabled(), diff: result.diff || [] };
-}
-
 module.exports = {
   REVIEW_PATH,
   WRITE_MODES,
@@ -276,6 +240,5 @@ module.exports = {
   // queue rather than projecting unrelated history rows.
   listRecentAnalyses: listPendingSuggestions,
   applySuggestion,
-  rejectSuggestion,
-  applyMetadata
+  rejectSuggestion
 };

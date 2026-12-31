@@ -65,8 +65,8 @@ export async function saveManualUpdate(input: ManualUpdate) {
   if (Number(input.ownerId) > 0) updates.owner = Number(input.ownerId);
   if (!Object.keys(updates).length) throw new ManualUpdateError(400, 'No changes provided');
 
-  const document = await paperlessService.updateDocument(documentId, updates, { replace: true, throwOnError: true });
-  if (!document) throw new ManualUpdateError(502, 'Paperless did not confirm the change.');
+  // A person chose this document and these values, so an ignore tag does not matter here.
+  const { after: document } = await paperlessService.changeDocument(documentId, () => paperlessService.writable(updates), { evenIfExcluded: true });
   await documentModel.addProcessedDocument(documentId, document.title);
   return document;
 }

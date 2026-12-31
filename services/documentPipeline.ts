@@ -6,10 +6,12 @@
 // document at the same time.
 
 import { applyProposal, buildProposal, splitByConfidence } from './documentUpdateService';
-import { assertMayProcess, DocumentExcludedError } from './filingRules';
+import { DocumentExcludedError } from './filingRules';
+import { forModel } from './modelGate';
 import { modelNotice } from './modelLifecycle';
-import { archiveOf, assertStillConnected, bindPaperless, boundArchive, ConnectionChangedError, madeHere, noteConnection } from './paperlessConnection';
+import { archiveOf, assertStillConnected, bindPaperless, boundIdentity, ConnectionChangedError } from './paperlessConnection';
 import { paperlessStatus } from './paperlessHttp';
+import { WriteConflictError } from './paperlessWrite';
 import { classifyProviderFailure, ProviderError, requestedWaitMs } from './providerFailure';
 import type { ProviderFailure } from './providerFailure';
 import { applySavedSettings } from './settingsRuntimeSync';
@@ -56,7 +58,7 @@ interface Outcome {
   title?: string;
   /** Why a document was left alone. */
   reason?: string;
-  /** Fields that wait for a person because the AI was not sure. */
+  /** Fields that wait for a person because the AI was not sure or somebody edited them. */
   held?: string[];
 }
 /** What one document needs over several attempts. */
@@ -163,12 +165,6 @@ async function analysisOptions() {
   return options;
 }
 
-/** Keeps the state a restore goes back to: the first one seen in this Paperless. */
-async function rememberOriginal(documentId: number, original: PaperlessDocument) {
-  const known = await documentModel.getOriginalData(documentId);
-  await documentModel.saveOriginalSnapshot(documentId, original, { replace: Boolean(known) && !madeHere(known.created_at) });
-}
-
 /** Puts a result, or the uncertain part of it, in the review queue. False when one is waiting there already. */
 async function stage(work: Work, proposal: Record<string, unknown>, metrics: Analysis['metrics'] = null, reservation: { id: number } | null = null): Promise<boolean> {
   const { document, source, result } = work;
@@ -180,20 +176,41 @@ async function stage(work: Work, proposal: Record<string, unknown>, metrics: Ana
   return true;
 }
 
-/** Writes what the AI was sure about and leaves the rest for a person. */
+/**
+ * Writes what the AI was sure about and leaves the rest for a person. When
+ * nothing was written and something waits, the document counts as waiting.
+ */
 async function saveToPaperless(work: Work, proposal: Record<string, unknown>): Promise<Outcome> {
   const { analysis, original } = work.result as NonNullable<Work['result']>;
   const documentId = work.document.id;
   const { certain, held } = splitByConfidence(proposal, analysis);
-  assertStillConnected();
-  await rememberOriginal(documentId, original);
-  const { before, after } = await applyProposal(documentId, certain);
-  if (certain.tags) controlledTaggingService.reportUnknown(documentId, analysis.document.tags);
   const metrics = {
     promptTokens: analysis.metrics?.promptTokens || 0,
     completionTokens: analysis.metrics?.completionTokens || 0,
     totalTokens: analysis.metrics?.totalTokens || 0
   };
+  const waitForPerson = async (waiting: Record<string, unknown>): Promise<Outcome> =>
+    ({ status: await stage(work, waiting, metrics) ? 'staged' : 'skipped', held: Object.keys(waiting) });
+  if (Object.keys(held).length && !Object.keys(certain).length) return waitForPerson(held);
+
+  assertStillConnected();
+  await documentModel.saveOriginalSnapshot(documentId, original);
+  let applied;
+  try {
+    applied = await applyProposal(documentId, certain, { analysed: original });
+  } catch (error) {
+    // Paperless has something else now than Tagvico expected, so a person decides.
+    if (error instanceof WriteConflictError) {
+      console.warn(`[WARN] Document ${documentId}: ${error.message}`);
+      return waitForPerson(proposal);
+    }
+    throw error;
+  }
+  const { before, after, overtaken } = applied;
+  Object.assign(held, overtaken);
+  if (certain.tags) controlledTaggingService.reportUnknown(documentId, analysis.document.tags);
+  if (after === before && Object.keys(held).length) return waitForPerson(held);
+
   const historySaved = historyService.addToHistory(
     documentId,
     after.tags || [],
@@ -225,6 +242,30 @@ async function analyze(original: PaperlessDocument, content: string, { vocabular
   return analysis;
 }
 
+/** Reads the document and asks the AI about it. Returns an outcome when it is left alone. */
+async function readAndAnalyze(work: Work, reservation: { id: number } | null): Promise<Outcome | null> {
+  const { document } = work;
+  const original: PaperlessDocument = await paperlessService.getDocument(document.id);
+  if (!original.user_can_change) {
+    console.log(`[DEBUG] Document ${document.id} is not editable by the Tagvico user, skipping`);
+    if (reservation) await reviewService.failSuggestion(reservation.id, 'document is not editable');
+    await documentModel.setProcessingStatus(document.id, document.title, 'complete');
+    return { status: 'skipped', reason: 'I may not edit it' };
+  }
+
+  const content = String(original.content || '').slice(0, MAX_CONTENT_LENGTH);
+  if (!content || content.length < config.minContentLength) {
+    console.log(`[DEBUG] Document ${document.id} has insufficient OCR content`);
+    if (config.ocr?.enabled === 'yes') await documentModel.addToOcrQueue(document.id, document.title, 'short_content');
+    else await documentModel.addFailedDocument(document.id, document.title, 'short_content_ocr_disabled', 'ocr');
+    await documentModel.setProcessingStatus(document.id, document.title, 'failed');
+    if (reservation) await reviewService.failSuggestion(reservation.id, 'insufficient OCR content');
+    return { status: await documentModel.isDocumentFailed(document.id) ? 'failed' : 'skipped' };
+  }
+  work.result = { analysis: await analyze(original, content, work), original, content };
+  return null;
+}
+
 /** One attempt. Throws when the AI provider or Paperless fails. */
 async function processOnce(work: Work): Promise<Outcome> {
   const { document, source } = work;
@@ -240,29 +281,10 @@ async function processOnce(work: Work): Promise<Outcome> {
 
   await documentModel.setProcessingStatus(document.id, document.title, 'processing');
   try {
-    if (!work.result) {
-      const original: PaperlessDocument = await paperlessService.getDocument(document.id);
-      await assertMayProcess(original);
-      if (!original.user_can_change) {
-        console.log(`[DEBUG] Document ${document.id} is not editable by the Tagvico user, skipping`);
-        if (reservation) await reviewService.failSuggestion(reservation.id, 'document is not editable');
-        await documentModel.setProcessingStatus(document.id, document.title, 'complete');
-        return { status: 'skipped', reason: 'I may not edit it' };
-      }
+    const leftAlone = work.result ? null : await forModel(() => readAndAnalyze(work, reservation));
+    if (leftAlone) return leftAlone;
 
-      const content = String(original.content || '').slice(0, MAX_CONTENT_LENGTH);
-      if (!content || content.length < config.minContentLength) {
-        console.log(`[DEBUG] Document ${document.id} has insufficient OCR content`);
-        if (config.ocr?.enabled === 'yes') await documentModel.addToOcrQueue(document.id, document.title, 'short_content');
-        else await documentModel.addFailedDocument(document.id, document.title, 'short_content_ocr_disabled', 'ocr');
-        await documentModel.setProcessingStatus(document.id, document.title, 'failed');
-        if (reservation) await reviewService.failSuggestion(reservation.id, 'insufficient OCR content');
-        return { status: await documentModel.isDocumentFailed(document.id) ? 'failed' : 'skipped' };
-      }
-      work.result = { analysis: await analyze(original, content, work), original, content };
-    }
-
-    const { analysis, original, content } = work.result;
+    const { analysis, original, content } = work.result as NonNullable<Work['result']>;
     const proposal = await buildProposal(analysis, original, content);
     let outcome: Outcome | null = null;
     if (!reservation) {
@@ -347,7 +369,6 @@ async function includeRequestedRescans(documents: DocumentReference[]): Promise<
   const merged = new Map(documents.map((document) => [Number(document.id), document]));
   for (const request of await documentModel.getPendingRescanRequests(500)) {
     const documentId = Number(request.document_id);
-    if (!madeHere(request.requested_at)) continue;
     if (!Number.isInteger(documentId) || merged.has(documentId)) continue;
     try {
       merged.set(documentId, await paperlessService.getDocument(documentId));
@@ -412,7 +433,7 @@ async function scan(source: ScanSource): Promise<ScanResult> {
 export async function runScan(source: ScanSource): Promise<ScanResult | null> {
   if (scanControl.running) return null;
   applySavedSettings();
-  noteConnection();
+  assertStillConnected();
   Object.assign(scanControl, { running: true, stopRequested: false, startedAt: new Date().toISOString(), source });
   const finish = (result: ScanResult) => { scanControl.last = { ...result, source, finishedAt: new Date().toISOString() }; };
   try {
@@ -428,18 +449,19 @@ export async function runScan(source: ScanSource): Promise<ScanResult | null> {
   }
 }
 
-interface QueuedDocument { document: DocumentReference; customPrompt: string | null; archive: string }
+interface QueuedDocument { document: DocumentReference; customPrompt: string | null; paperless: ReturnType<typeof boundIdentity> }
 const webhookQueue: QueuedDocument[] = [];
 let webhookWorker: Promise<void> | null = null;
 
 async function drainWebhookQueue() {
-  let vocabulary: (Vocabulary & { archive: string }) | null = null;
+  let vocabulary: (Vocabulary & { generation: number }) | null = null;
   for (let next = webhookQueue.shift(); next; next = webhookQueue.shift()) {
-    const { document, customPrompt, archive } = next;
+    const { document, customPrompt, paperless } = next;
     applySavedSettings();
     try {
-      await bindPaperless({ archive, automatic: true }, async () => {
-        if (vocabulary?.archive !== archive) vocabulary = { ...await loadVocabulary(), archive };
+      await bindPaperless({ ...paperless, automatic: true }, async () => {
+        const { generation } = paperless;
+        if (vocabulary?.generation !== generation) vocabulary = { ...await loadVocabulary(), generation };
         await handleDocument(document, vocabulary, 'webhook', customPrompt);
       });
     } catch (error) {
@@ -462,10 +484,10 @@ function startWebhookWorker() {
 /** Queue a document announced by Paperless. Returns its place in the queue. */
 export function enqueueWebhookDocument(document: DocumentReference, customPrompt: string | null = null): number {
   // Paperless can announce a document twice, for example added and updated.
-  const archive = boundArchive();
-  const waiting = webhookQueue.findIndex((entry) => entry.document.id === document.id && entry.archive === archive);
-  if (waiting >= 0) webhookQueue[waiting] = { document, customPrompt, archive };
-  else webhookQueue.push({ document, customPrompt, archive });
+  const paperless = boundIdentity();
+  const waiting = webhookQueue.findIndex((entry) => entry.document.id === document.id && entry.paperless.generation === paperless.generation);
+  if (waiting >= 0) webhookQueue[waiting] = { document, customPrompt, paperless };
+  else webhookQueue.push({ document, customPrompt, paperless });
   const position = waiting >= 0 ? waiting + 1 : webhookQueue.length;
   startWebhookWorker();
   return position;

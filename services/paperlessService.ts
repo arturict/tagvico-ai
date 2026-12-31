@@ -2,7 +2,7 @@
 import axios from 'axios';
 import { archiveOf, boundToken, currentConnection } from './paperlessConnection';
 import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
-import { createNamed, deleteEntry, findByName, writeChanges } from './paperlessWrite';
+import { changeDocument, type ChangeOptions, createNamed, deleteEntry, findByName } from './paperlessWrite';
 import { errorText as errorMessage, PublicError } from './safeError';
  
 const config = require('../config/config');
@@ -10,8 +10,7 @@ const config = require('../config/config');
 const { parseLocalizedDate } = require('./ocrNormalizer');
 const triggerTagPolicy = require('./triggerTagPolicy');
  
-const { compareMetadata } = require('./metadataDiff');
-const { mayCreate } = require('./filingRules');
+const { ignoredTagIds, mayCreate } = require('./filingRules');
 
 type AxiosClient = ReturnType<typeof axios.create>;
 interface NamedResource { id: number; name: string; [key: string]: unknown }
@@ -168,7 +167,7 @@ class PaperlessService {
 
   async initializeWithCredentials(apiUrl: string, apiToken: string) {
     this.reset();
-    this.client = createPaperlessClient(apiUrl, apiToken, PAPERLESS_REQUEST_TIMEOUT_MS);
+    this.client = createPaperlessClient(apiUrl, apiToken, PAPERLESS_REQUEST_TIMEOUT_MS, { unsaved: true });
     // Setup tries a connection before it is saved, so it stays until reset().
     this.connection = null;
 
@@ -193,17 +192,6 @@ class PaperlessService {
     });
     this.remember(this.customFieldCache, fieldName.toLowerCase(), field);
     return field;
-  }
-
-  /**
-   * The custom-field values of a document. Throws when they cannot be read:
-   * Paperless replaces the whole list on every write, so an empty answer here
-   * would delete the values that are already there.
-   */
-  async getExistingCustomFields(documentId: number | string) {
-    this.initialize();
-    const response = await this.client.get(`/documents/${documentId}/`);
-    return response.data.custom_fields || [];
   }
 
   async findExistingCustomField(fieldName: string) {
@@ -406,11 +394,6 @@ class PaperlessService {
     return ids;
   }
 
-  /** The tags that keep a document away from Tagvico. Throws when they cannot be read. */
-  async ignoredTagIds(): Promise<Set<number>> {
-    return new Set(await this.tagIdsFor(triggerTagPolicy.parseTags(config.ignoreTags)));
-  }
-
   /**
    * Every document a scan may work on. Throws when a page or a configured tag
    * cannot be read: without the ignore tags a scan would touch documents the
@@ -419,7 +402,7 @@ class PaperlessService {
   async getAllDocuments(): Promise<ScannableDocument[]> {
     this.initialize();
     if (!this.client) throw new Error('Paperless client not initialized');
-    const ignored = await this.ignoredTagIds();
+    const ignored: Set<number> = await ignoredTagIds();
     const triggerPolicy = triggerTagPolicy.getPolicy(process.env);
     if (triggerPolicy.fellBackToAllDocuments) {
       console.warn('[WARN] Trigger-tag filtering was enabled without tags. Scanning all eligible documents instead.');
@@ -485,12 +468,6 @@ class PaperlessService {
   // Aktualisierte getDocuments Methode
   async getDocuments() {
     return this.getAllDocuments();
-  }
-
-  async getDocumentContent(documentId: number | string) {
-    this.initialize();
-    const response = await this.client.get(`/documents/${documentId}/`);
-    return response.data.content;
   }
 
   async getDocument(documentId: number | string, fields?: string) {
@@ -577,18 +554,6 @@ class PaperlessService {
         return null;
     }
 }
-  // Checks if the document is accessable by the current user
-  async getPermissionOfDocument(documentId: number | string) {
-    this.initialize();
-    try {
-      const response = await this.client.get(`/documents/${documentId}/`);
-      return response.data.user_can_change;
-    } catch (error) {
-      console.error(`[ERROR] No Permission to edit document ${documentId}:`, errorMessage(error));
-      return null;
-    }
-  }
-
   async getUsers({ throwOnError = false }: { throwOnError?: boolean } = {}) {
     this.initialize();
     try {
@@ -619,82 +584,46 @@ class PaperlessService {
   }
 
 
-  /** Sends what really changes and returns the document as Paperless has it now. */
-  async writeDocument(documentId: number | string, before: DocumentUpdate, updates: DocumentUpdate): Promise<DocumentUpdate> {
-    const after: DocumentUpdate = await writeChanges(this.client, `/documents/${documentId}/`, before, updates).catch((error) => {
+  /** Changes a document (see paperlessWrite.ts) and says in one sentence when Paperless refuses. */
+  async changeDocument(documentId: number | string, change: (current: DocumentUpdate) => DocumentUpdate, options?: ChangeOptions): Promise<{ before: DocumentUpdate; after: DocumentUpdate }> {
+    this.initialize();
+    if (!this.client) throw new PublicError('Paperless is not connected yet.');
+    try {
+      const result = await changeDocument(this.client, documentId, change, options);
+      if (result.after !== result.before) console.log(`[SUCCESS] Updated document ${documentId}`);
+      return result;
+    } catch (error) {
+      if (error instanceof PublicError) throw error;
       // A tag may have been deleted since its id was cached. The next attempt looks again.
       if (errorResponse(error).status === 400) this.clearTagCache();
-      throw error;
-    });
-    if (after !== before) console.log(`[SUCCESS] Updated document ${documentId}`);
-    return after;
-  }
-
-  /**
-   * Set exactly these fields and report what changed. A list, such as the tags,
-   * replaces the one the document has.
-   *
-   * `current` is the document as just read, for callers that already have it.
-   */
-  async patchDocument(documentId: number | string, partial: DocumentUpdate = {}, { current }: { current?: DocumentUpdate } = {}) {
-    this.initialize();
-    if (!this.client) return { ok: false, error: 'Paperless is not connected yet.' };
-    if (!documentId) return { ok: false, error: 'documentId is required' };
-    try {
-      const before = current || await this.getDocument(documentId);
-      const after = await this.writeDocument(documentId, before, partial);
-      return { ok: true, before, after, diff: compareMetadata(before, after) };
-    } catch (error) {
-      if (error instanceof PublicError) return { ok: false, error: error.message, status: error.status, cause: error };
-      return { ok: false, error: `Paperless did not accept the update: ${paperlessErrorMessage(error)}`, status: errorResponse(error).status, cause: error };
-    }
-  }
-
-  /**
-   * Write metadata without removing anything the document already has: tags are
-   * added and an existing correspondent stays. Returns the updated document, or
-   * null when Paperless did not accept the write (it throws with `throwOnError`).
-   */
-  async updateDocument(
-    documentId: number | string,
-    updates: DocumentUpdate,
-    // Automatic updates add tags and keep a correspondent that is already set.
-    // `replace` is for values a person chose.
-    { current, throwOnError = false, replace = false }: { current?: DocumentUpdate; throwOnError?: boolean; replace?: boolean } = {}
-  ) {
-    this.initialize();
-    if (!this.client) {
-      if (throwOnError) throw new PublicError('Paperless is not connected yet.');
-      return null;
-    }
-    try {
-      const before = current || await this.getDocument(documentId);
-      return await this.writeDocument(documentId, before, this.prepareUpdate(documentId, before, updates, replace));
-    } catch (error) {
       console.error(`[ERROR] updating document ${documentId}:`, paperlessErrorMessage(error));
-      if (!throwOnError) return null;
-      if (error instanceof PublicError) throw error;
       throw new Error(`Paperless did not accept the update: ${paperlessErrorMessage(error)}`, { cause: error });
     }
   }
 
-  /** The update in the form Paperless takes, merged with what the document has. */
-  prepareUpdate(documentId: number | string, before: DocumentUpdate, updates: DocumentUpdate, replace = false): DocumentUpdate {
+  /** Suggested values added to what the document has: tags are joined, a correspondent and an owner stay. */
+  addSuggested(current: DocumentUpdate, updates: DocumentUpdate): DocumentUpdate {
     const patch: DocumentUpdate = { ...updates };
-    if (patch.tags && !replace) patch.tags = [...new Set([...(before.tags || []), ...patch.tags])];
-    if (!replace && before.correspondent) delete patch.correspondent;
-    if (!replace && before.owner) delete patch.owner;
+    if (patch.tags) patch.tags = [...new Set([...(current.tags || []), ...patch.tags])];
+    if (current.correspondent) delete patch.correspondent;
+    if (current.owner) delete patch.owner;
+    return this.writable(patch);
+  }
+
+  /** The values in the form Paperless takes. */
+  writable(updates: DocumentUpdate): DocumentUpdate {
+    const patch: DocumentUpdate = { ...updates };
     if (patch.created !== undefined) {
       const created = this.normalizeDocumentDate(patch.created);
       if (created) patch.created = created;
       else {
-        console.warn(`[WARN] The suggested date for document ${documentId} is not a date. Keeping the current one.`);
+        console.warn('[WARN] The suggested date is not a date. Keeping the current one.');
         delete patch.created;
       }
     }
     if (patch.title && patch.title.length > 128) {
       patch.title = `${patch.title.substring(0, 124)}…`;
-      console.warn(`[WARN] Title truncated to 128 characters for document ${documentId}`);
+      console.warn('[WARN] Title truncated to 128 characters');
     }
     return patch;
   }

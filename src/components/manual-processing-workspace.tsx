@@ -141,14 +141,14 @@ export function ManualProcessingWorkspace() {
   const existingTags = useMemo(() => splitTags(tags, loaded?.tags || []), [tags, loaded]);
 
   const analyze = async () => {
-    if (!documentId) return;
+    if (!documentId || !loaded) return;
     setBusy('analyzing');
     setStatus('Asking the configured model for filing suggestions…');
     try {
       const result = await json<{ document?: Record<string, unknown> }>('/api/manual/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content, id: documentId, existingTags })
+        body: JSON.stringify({ content, id: documentId, existingTags, connection: loaded.connection })
       }, 120_000);
       const doc = result.document || {};
       if (Array.isArray(doc.tags)) setTags(doc.tags.map(String).join(', '));

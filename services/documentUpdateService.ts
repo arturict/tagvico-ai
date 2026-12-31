@@ -12,6 +12,7 @@
 // reaches Tagvico.
 
 import { assertMayProcess } from './filingRules';
+import { sameValue } from './paperlessWrite';
 import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
@@ -137,8 +138,10 @@ async function lookUp(kind: string, find: () => Promise<{ id: number } | null>):
   }
 }
 
-/** The Paperless update for a proposal. Creates missing names when the settings allow it. */
-async function resolveProposal(documentId: number, proposal: Proposal, current: PaperlessDocument): Promise<JsonRecord> {
+interface CustomValue { key: string; name: string; suggested: unknown; field: number; value: unknown }
+
+/** The proposal with the ids Paperless has for its names. Creates missing names when the settings allow it. */
+async function resolveNames(documentId: number, proposal: Proposal, current: PaperlessDocument): Promise<{ update: JsonRecord; customValues: CustomValue[] }> {
   const update: JsonRecord = {};
   if (Object.hasOwn(proposal, 'tags')) {
     const { tagIds, errors } = await controlledTaggingService.processSuggestions(documentId, proposal.tags);
@@ -149,16 +152,9 @@ async function resolveProposal(documentId: number, proposal: Proposal, current: 
   if (cleanText(proposal.created)) update.created = cleanText(proposal.created);
   const documentType = cleanText(proposal.document_type);
   if (documentType) update.document_type = await lookUp('document type', () => paperlessService.getOrCreateDocumentType(documentType));
-  if (proposal.custom_fields) {
-    const customFields = await customFieldsService.mergeSuggestions(
-      await customFieldsService.listFields(),
-      proposal.custom_fields,
-      // Paperless replaces the whole list, so the values it has now go along.
-      current.custom_fields || await paperlessService.getExistingCustomFields(documentId),
-      (name: string) => paperlessService.findExistingCustomField(name)
-    );
-    if (customFields.length) update.custom_fields = customFields;
-  }
+  const customValues: CustomValue[] = proposal.custom_fields
+    ? await customFieldsService.convertSuggestions(proposal.custom_fields, (name: string) => paperlessService.findExistingCustomField(name))
+    : [];
   const correspondent = cleanText(proposal.correspondent);
   // An existing correspondent stays, so a new one is not even created.
   if (correspondent && !current.correspondent) {
@@ -166,19 +162,49 @@ async function resolveProposal(documentId: number, proposal: Proposal, current: 
   }
   if (cleanText(proposal.language)) update.language = cleanText(proposal.language);
   if (typeof proposal.owner === 'number' && !current.owner) update.owner = proposal.owner;
-  return update;
+  return { update, customValues };
+}
+
+interface Applied {
+  before: PaperlessDocument;
+  after: PaperlessDocument;
+  /** Suggestions left out because somebody changed the same field since the analysis. */
+  overtaken: Proposal;
 }
 
 /**
- * Writes a proposal. The AI request or the approval can take long, so this
- * always starts from the document as it is now and keeps what changed since.
+ * Writes a proposal. The AI request or the approval can take long, and so can
+ * creating names, so the values are put together from the document as it is
+ * right before the write and keep what changed since. `analysed` is the document
+ * the AI saw, when no person looked at the proposal: then a field somebody
+ * edited in the meantime stays as it is too.
  */
-async function applyProposal(documentId: number, proposal: Proposal): Promise<{ before: PaperlessDocument; after: PaperlessDocument }> {
-  const before: PaperlessDocument = await paperlessService.getDocument(documentId);
-  await assertMayProcess(before);
-  const update = await resolveProposal(documentId, proposal, before);
-  const after = await paperlessService.updateDocument(documentId, update, { current: before, throwOnError: true });
-  return { before, after };
+async function applyProposal(documentId: number, proposal: Proposal, { analysed }: { analysed?: PaperlessDocument } = {}): Promise<Applied> {
+  // First, so that no name is created for a document Tagvico may not touch.
+  const known: PaperlessDocument = await paperlessService.getDocument(documentId, 'id,tags,correspondent,owner');
+  await assertMayProcess(known);
+  const { update, customValues } = await resolveNames(documentId, proposal, known);
+  const overtaken: Proposal = {};
+  const { before, after } = await paperlessService.changeDocument(documentId, (current: PaperlessDocument) => {
+    const edited = (field: string, now: unknown, seen: unknown, wanted: unknown) =>
+      Boolean(analysed) && !sameValue(field, now, seen) && !sameValue(field, now, wanted);
+    const updates = { ...update };
+    for (const field of ['title', 'created', 'document_type']) {
+      if (updates[field] === undefined || !edited(field, current[field], analysed?.[field], updates[field])) continue;
+      delete updates[field];
+      overtaken[field] = proposal[field];
+    }
+    const valueOf = (document: PaperlessDocument | undefined, field: number) =>
+      document?.custom_fields?.find((entry) => Number(entry.field) === Number(field))?.value;
+    const editedValues = customValues.filter(({ field, value }) => edited('value', valueOf(current, field), valueOf(analysed, field), value));
+    if (editedValues.length) {
+      overtaken.custom_fields = Object.fromEntries(editedValues.map(({ key, name, suggested }) => [key, { field_name: name, value: suggested }]));
+    }
+    const values = customValues.filter((entry) => !editedValues.includes(entry));
+    if (values.length) updates.custom_fields = customFieldsService.mergeValues(values, current.custom_fields);
+    return paperlessService.addSuggested(current, updates);
+  });
+  return { before, after, overtaken };
 }
 
-export { applyProposal, buildProposal, resolveProposal, splitByConfidence };
+export { applyProposal, buildProposal, splitByConfidence };

@@ -3,6 +3,9 @@
 // How anything is changed in Paperless, for every client: the background work
 // and the household members with their own token.
 //
+// - Documents are changed by changeDocument() only. It reads the document right
+//   before the change and works from what it finds, so an edit somebody made in
+//   the meantime stays. The HTTP client refuses any other change of a document.
 // - Only fields that really change are sent.
 // - When the answer to a change gets lost, nothing is simply sent again.
 //   Somebody may have edited the entry since, so it is read first.
@@ -14,6 +17,18 @@ import { PublicError } from './safeError';
 type AxiosClient = ReturnType<typeof axios.create>;
 export type PaperlessFields = Record<string, unknown>;
 export interface NamedResource { id: number; name: string; [key: string]: unknown }
+
+/**
+ * A change that may not be tried again by itself: Paperless did not confirm it,
+ * and the entry has a value now that is neither the old nor the new one, or it
+ * cannot be read. What Paperless has stays, and a person decides.
+ */
+export class WriteConflictError extends PublicError {
+  constructor(message: string) {
+    super(message, 409);
+    this.name = 'WriteConflictError';
+  }
+}
 
 function comparable(field: string, value: unknown): string {
   if (field === 'tags') return JSON.stringify([...new Set((value as unknown[] || []).map(Number))].sort((a, b) => a - b));
@@ -33,29 +48,91 @@ export function changedFields(entry: PaperlessFields, updates: PaperlessFields):
     && comparable(field, value) !== comparable(field, entry[field])));
 }
 
+/** True when both values mean the same to Paperless. */
+export const sameValue = (field: string, a: unknown, b: unknown) => comparable(field, a) === comparable(field, b);
+
+/** True when what the change was for is in `now`. For lists only the entries it added, changed or removed count. */
+function arrived(field: string, before: unknown, wanted: unknown, now: unknown): boolean {
+  if (field === 'tags') {
+    const [old, target, current] = [before, wanted, now].map((list) => new Set((list as unknown[] || []).map(Number)));
+    return [...target].every((id) => old.has(id) || current.has(id)) && [...old].every((id) => target.has(id) || !current.has(id));
+  }
+  if (field === 'custom_fields') {
+    const [old, target, current] = [before, wanted, now].map((list) =>
+      new Map((list as Array<{ field: unknown; value: unknown }> || []).map((entry) => [Number(entry.field), JSON.stringify(entry.value ?? null)])));
+    return [...new Set([...old.keys(), ...target.keys()])].every((id) => old.get(id) === target.get(id) || current.get(id) === target.get(id));
+  }
+  return sameValue(field, wanted, now);
+}
+
 /**
- * Changes one entry, such as `/documents/12/`, and returns it as Paperless has
- * it now. `before` is the entry as just read. When nobody knows whether the
- * change arrived, the entry is read: with the new values the write is done,
- * otherwise this throws and the caller has to start from the current state.
+ * Nobody knows whether this change arrived, so the entry is read once. Returns
+ * it when the change is there. Throws the first error when nothing happened, so
+ * the caller may start again from the current state, and a WriteConflictError
+ * in every other case.
  */
-export async function writeChanges(client: AxiosClient, path: string, before: PaperlessFields, updates: PaperlessFields): Promise<PaperlessFields> {
+async function settle(client: AxiosClient, path: string, before: PaperlessFields, patch: PaperlessFields, error: unknown): Promise<PaperlessFields> {
+  let now: PaperlessFields;
+  try {
+    now = (await client.get(path)).data;
+  } catch {
+    throw new WriteConflictError(`Paperless did not confirm the change of ${path} and cannot be asked right now. Check it in Paperless before you repeat it.`);
+  }
+  const fields = Object.keys(patch);
+  if (fields.every((field) => arrived(field, before[field], patch[field], now[field]))) return now;
+  if (now.modified === before.modified && fields.every((field) => sameValue(field, before[field], now[field]))) throw error;
+  throw new WriteConflictError('Somebody changed this in Paperless while Tagvico was writing. What Paperless has now was kept, and nothing was sent again.');
+}
+
+/** Changes one entry, such as `/tags/12/`, and returns it as Paperless has it now. `before` is the entry as just read. */
+export async function writeChanges(client: AxiosClient, path: string, before: PaperlessFields, updates: PaperlessFields, request: object = {}): Promise<PaperlessFields> {
   const patch = changedFields(before, updates);
   if (!Object.keys(patch).length) return before;
   try {
-    const { data } = await client.patch(path, patch);
+    const { data } = await client.patch(path, patch, request);
     return data?.id ? data : { ...before, ...patch };
   } catch (error) {
     if (!outcomeUnknown(error)) throw error;
-    let current: PaperlessFields;
-    try {
-      current = (await client.get(path)).data;
-    } catch {
-      throw new PublicError(`Paperless did not confirm the change of ${path} and cannot be asked right now. Check it in Paperless before you repeat it.`, 502);
-    }
-    if (Object.keys(changedFields(current, patch)).length) throw error;
-    return current;
+    return settle(client, path, before, patch, error);
   }
+}
+
+/** Reads a document and makes sure Tagvico may change it at this moment. */
+async function readForChange(client: AxiosClient, documentId: number, evenIfExcluded: boolean): Promise<PaperlessFields> {
+  const { DocumentExcludedError, ignoredTagIds } = require('./filingRules') as typeof import('./filingRules');
+  const ignored = evenIfExcluded ? new Set<number>() : await ignoredTagIds();
+  const document: PaperlessFields = (await client.get(`/documents/${documentId}/`)).data;
+  if ((document.tags as unknown[] || []).some((tag) => ignored.has(Number(tag)))) throw new DocumentExcludedError();
+  if (document.user_can_change === false) throw new PublicError('The Paperless account may not edit this document. Nothing was changed.', 409);
+  return document;
+}
+
+export interface ChangeOptions {
+  /** Only for what a person does to this one document by hand. An ignore tag keeps everything else away. */
+  evenIfExcluded?: boolean;
+}
+
+/**
+ * The only way to change a document. `change` gets the document as it is right
+ * before the write and returns the new values. It cannot wait for anything, so
+ * whatever needs a request, such as the id of a name, is looked up before.
+ */
+export async function changeDocument(
+  client: AxiosClient,
+  documentId: number | string,
+  change: (current: PaperlessFields) => PaperlessFields,
+  { evenIfExcluded = false }: ChangeOptions = {}
+): Promise<{ before: PaperlessFields; after: PaperlessFields }> {
+  const id = Number(documentId);
+  const before = await readForChange(client, id, evenIfExcluded);
+  const after = await writeChanges(client, `/documents/${id}/`, before, change(before), { checkedDocument: id });
+  return { before, after };
+}
+
+/** Adds a note under the same rules. */
+export async function addDocumentNote(client: AxiosClient, documentId: number, note: string): Promise<void> {
+  await readForChange(client, documentId, false);
+  await client.post(`/documents/${documentId}/notes/`, { note }, { checkedDocument: documentId } as object);
 }
 
 /** Exact name lookup, ignoring case. A partial search would only see its first page. */

@@ -2,10 +2,9 @@
 //
 // Removes the local records of documents that were deleted in Paperless. That
 // cannot be undone, so a document missing from the list is only a hint:
-// Paperless has to confirm each one, and it must be the Paperless the records
-// were made with.
+// Paperless has to confirm each one.
 
-import { bindPaperless, madeHere } from './paperlessConnection';
+import { bindPaperless } from './paperlessConnection';
 import { PublicError } from './safeError';
 
 const paperlessService = require('./paperlessService');
@@ -22,9 +21,7 @@ async function goneDocuments(): Promise<number[]> {
   const existing = new Set(listed);
   const gone: number[] = [];
   for (const documentId of tracked) {
-    if (existing.has(documentId)) continue;
-    const records: string[] = await documentModel.getLocalRecordTimes(documentId);
-    if (records.every(madeHere) && await paperlessService.isDocumentGone(documentId)) gone.push(documentId);
+    if (!existing.has(documentId) && await paperlessService.isDocumentGone(documentId)) gone.push(documentId);
   }
   return gone;
 }
