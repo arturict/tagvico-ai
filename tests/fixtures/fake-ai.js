@@ -8,6 +8,7 @@ const http = require('node:http');
  * @param {object} [options]
  * @param {number} [options.latencyMs] Delay before every answer.
  * @param {(request: object) => unknown} [options.reply] Assistant content for a request, also as a promise; objects are sent as JSON.
+ *   `{ call: name, input }` asks for a tool instead.
  */
 async function startFakeAi(options = {}) {
   const requests = [];
@@ -20,7 +21,7 @@ async function startFakeAi(options = {}) {
     document_date: '2026-02-03',
     language: 'en',
     custom_fields: {},
-    confidence: { title: 0.9, tags: 0.9, correspondent: 0.9, document_type: 0.9, custom_fields: 0.9, owner: 0.1 }
+    confidence: { title: 0.9, tags: 0.9, correspondent: 0.9, document_type: 0.9, document_date: 0.9, custom_fields: 0.9, owner: 0.1 }
   }));
 
   const server = http.createServer(async (request, response) => {
@@ -47,19 +48,22 @@ async function startFakeAi(options = {}) {
     const forcedTool = body.tool_choice?.function?.name;
     const content = await reply(body);
     if (ollama) return send(200, { response: typeof content === 'string' ? content : JSON.stringify(content), prompt_eval_count: 1200, eval_count: 80 });
-    const message = forcedTool
+    const asked = content && typeof content === 'object' && content.call;
+    const message = asked
+      ? { role: 'assistant', content: null, tool_calls: [{ index: 0, id: `call_${requests.length}`, type: 'function', function: { name: content.call, arguments: JSON.stringify(content.input || {}) } }] }
+      : forcedTool
       ? { role: 'assistant', content: null, tool_calls: [{ id: 'call_fake', type: 'function', function: { name: forcedTool, arguments: '{"supported":true}' } }] }
       : { role: 'assistant', content: typeof content === 'string' ? content : JSON.stringify(content) };
     if (body.stream) {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.write(`data: ${JSON.stringify({ ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta: message, finish_reason: null }] })}\n\n`);
-      response.write(`data: ${JSON.stringify({ ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: asked ? 'tool_calls' : 'stop' }] })}\n\n`);
       return response.end('data: [DONE]\n\n');
     }
     return send(200, {
       ...base,
       object: 'chat.completion',
-      choices: [{ index: 0, message, finish_reason: forcedTool ? 'tool_calls' : 'stop' }],
+      choices: [{ index: 0, message, finish_reason: forcedTool || asked ? 'tool_calls' : 'stop' }],
       usage: { prompt_tokens: 1200, completion_tokens: 80, total_tokens: 1280 }
     });
   });

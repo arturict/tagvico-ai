@@ -64,10 +64,10 @@ test('a type created by somebody else in the meantime is used', async () => {
 
 test('an unreadable date keeps the date of the document', async () => {
   const { id } = paperless.addDocument({ created: '2025-05-05' });
-  await service.updateDocument(id, { title: 'New', created: 'sometime in spring' });
+  await service.changeDocument(id, () => service.writable({ title: 'New', created: 'sometime in spring' }));
   assert.equal(paperless.document(id).created, '2025-05-05');
   assert.equal(paperless.document(id).title, 'New');
-  await service.updateDocument(id, { created: '24.12.2025' });
+  await service.changeDocument(id, () => service.writable({ created: '24.12.2025' }));
   assert.equal(paperless.document(id).created, '2025-12-24');
 });
 
@@ -79,22 +79,23 @@ test('custom fields: new values are converted and existing ones survive', async 
   const { id } = paperless.addDocument({ custom_fields: existing });
   const customFields = runtime.load('services/customFieldsService.js');
   customFields.invalidate();
-  const merged = await customFields.mergeSuggestions(await customFields.listFields(), {
+  const values = await customFields.convertSuggestions({
     0: { field_name: 'amount', value: "CHF 1'200.50" },
     1: { field_name: 'Kind', value: 'private' },
     2: { field_name: 'Note', value: '' },
     3: { field_name: 'Unknown', value: 'x' }
-  }, existing, (name) => service.findExistingCustomField(name));
-  await service.updateDocument(id, { custom_fields: merged }, { throwOnError: true });
+  }, (name) => service.findExistingCustomField(name));
+  await service.changeDocument(id, (current) => ({ custom_fields: customFields.mergeValues(values, current.custom_fields) }));
   assert.deepEqual(paperless.document(id).custom_fields, [
     { field: amount.id, value: 'CHF1200.50' }, { field: kind.id, value: 'x1' }, { field: note.id, value: 'written by hand' }
   ]);
 });
 
-test('custom fields that cannot be read are an error, not an empty list', async () => {
+test('a document that cannot be read is not changed', async () => {
   const { id } = paperless.addDocument({ custom_fields: [{ field: 1, value: 'x' }] });
   paperless.fail('GET /api/documents', 500, 5);
-  await assert.rejects(service.getExistingCustomFields(id));
+  await assert.rejects(service.changeDocument(id, () => ({ custom_fields: [] })));
+  assert.deepEqual(paperless.changes(), []);
 });
 
 test('counting documents does not download their text', async () => {

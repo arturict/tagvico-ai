@@ -61,6 +61,7 @@ async function startFakePaperless(options = {}) {
     custom_fields: [],
     created: '2026-01-15',
     added: '2026-01-15T10:00:00Z',
+    modified: '2026-01-15T10:00:00Z',
     owner: 1,
     user_can_change: true,
     notes: [],
@@ -108,6 +109,7 @@ async function startFakePaperless(options = {}) {
     };
   };
 
+  let edits = 0;
   const patchDocument = (current, body) => {
     const problems = {};
     if (body.title !== undefined && (body.title === null || String(body.title).length > 128)) {
@@ -131,7 +133,7 @@ async function startFakePaperless(options = {}) {
     }
     if (Object.keys(problems).length) return { status: 400, body: problems };
     const known = Object.fromEntries(Object.entries(body).filter(([key]) => key in current && key !== 'id'));
-    const saved = { ...current, ...known };
+    const saved = { ...current, ...known, modified: `2026-01-15T10:00:00.${String(edits += 1).padStart(6, '0')}Z` };
     store.documents.set(current.id, saved);
     return { status: 200, body: saved };
   };
@@ -162,6 +164,7 @@ async function startFakePaperless(options = {}) {
     }
     const record = store[name].get(Number(id));
     if (!record) return { status: 404, body: { detail: 'No Document matches the given query.' } };
+    if (name === 'documents' && action === 'notes' && method === 'POST') record.notes.push({ note: body.note });
     if (name === 'documents' && action === 'notes') return { status: 200, body: record.notes };
     if (action) return { status: 404, body: { detail: 'Not found.' } };
     if (method === 'GET') return { status: 200, body: project(record, url) };

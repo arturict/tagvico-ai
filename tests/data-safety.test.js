@@ -58,7 +58,8 @@ test('a date is read as written or left out, never made up', () => {
 test('an unreadable date keeps the one the document has', async () => {
   const { paperless, load } = runtime;
   paperless.addDocument({ id: 2, title: 'Scan', content: TEXT, created: '2026-05-04' });
-  await load('services/paperlessService.js').updateDocument(2, { title: 'New', created: 'sometime in summer' });
+  const service = load('services/paperlessService.js');
+  await service.changeDocument(2, () => service.writable({ title: 'New', created: 'sometime in summer' }));
   assert.equal(paperless.document(2).title, 'New');
   assert.equal(paperless.document(2).created, '2026-05-04');
 });

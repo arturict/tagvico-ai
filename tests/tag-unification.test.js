@@ -41,17 +41,15 @@ function fakePaperless() {
         .filter((document) => document.tags.includes(id))
         .map((document) => ({ ...document, tags: [...document.tags] }));
     },
-    async getDocument(id) {
+    async changeDocument(id, change) {
       const document = documents.get(id);
       if (!document) throw new Error('Document not found');
-      return { ...document, tags: [...document.tags] };
-    },
-    async patchDocument(id, patch) {
-      const document = documents.get(id);
-      if (!document) return { ok: false, error: 'Document not found' };
+      const before = { ...document, tags: [...document.tags] };
+      const { tags: next } = change(before);
+      if (!next) return { before, after: before };
       calls.patches += 1;
-      document.tags = [...patch.tags];
-      return { ok: true, after: { ...document, tags: [...document.tags] } };
+      document.tags = [...next];
+      return { before, after: { ...document, tags: [...document.tags] } };
     },
     async deleteUnusedTag(id) {
       const tag = tags.get(id);

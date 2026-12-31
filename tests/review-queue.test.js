@@ -46,14 +46,15 @@ test('review suggestions apply and reject by durable suggestion id', () => {
       loaded: true,
       exports: {
         getDocument: async (id) => ({ id, title: 'Before', tags: [7], correspondent: null, owner: 99 }),
-        ignoredTagIds: async () => new Set(),
-        updateDocument: async (id, patch, { current }) => {
+        changeDocument: async (id, change) => {
+          const before = { id, title: 'Before', tags: [7], correspondent: null, owner: 99, custom_fields: [] };
+          const patch = change(before);
           patchCall = { id, patch };
-          return { ...current, ...patch, id };
+          return { before, after: { ...before, ...patch } };
         },
+        addSuggested: (current, updates) => updates,
         getOrCreateCorrespondent: async () => ({ id: 11 }),
         getOrCreateDocumentType: async () => ({ id: 12 }),
-        getExistingCustomFields: async () => [],
         findExistingCustomField: async (name) => name === 'Cost center'
           ? { id: 13, name: 'Cost center', data_type: 'string' }
           : null,
@@ -323,11 +324,14 @@ test('history restore replaces metadata exactly, including empty tags', () => {
       filename: paperlessPath,
       loaded: true,
       exports: {
-        patchDocument: async (id, patch) => {
-          patchCall = { id, patch };
-          return { ok: true, after: { id, ...patch }, diff: [] };
+        changeDocument: async (id, change, options) => {
+          const before = { id, title: 'Changed', tags: [7] };
+          const patch = change(before);
+          patchCall = { id, patch, options };
+          return { before, after: { id, ...patch } };
         },
-        updateDocument: async () => { throw new Error('restore must not use the merging update path'); }
+        writable: (updates) => updates,
+        addSuggested: () => { throw new Error('restore must not merge'); }
       }
     };
 

@@ -32,10 +32,11 @@ test('OpenAI requests from one scan share a batch', async () => {
       async retrieve() { throw new Error('completed batches should not be polled'); }
     }
   };
-  const results = await Promise.all([
+  const { forModel } = require('../dist/services/modelGate');
+  const results = await forModel(() => Promise.all([
     batchService.enqueue(client, { model: 'gpt-test', messages: [{ role: 'user', content: 'one' }] }),
     batchService.enqueue(client, { model: 'gpt-test', messages: [{ role: 'user', content: 'two' }] })
-  ]);
+  ]));
   assert.equal(inputLines.length, 2);
   assert.equal(results.every((result) => result.choices[0].message.content.includes('Test')), true);
 });

@@ -10,11 +10,16 @@ const { startFakeAi } = require('./fake-ai');
 
 const root = path.join(__dirname, '../..');
 
+/** Below the range outgoing connections take their ports from, so none takes this one before the app starts. */
 const freePort = () => new Promise((resolve) => {
-  const server = net.createServer().listen(0, '127.0.0.1', () => {
+  const server = net.createServer();
+  const pick = () => server.listen(20_000 + Math.floor(Math.random() * 12_000), '127.0.0.1');
+  server.on('error', pick);
+  server.on('listening', () => {
     const { port } = server.address();
     server.close(() => resolve(port));
   });
+  pick();
 });
 
 /**
@@ -25,8 +30,9 @@ const freePort = () => new Promise((resolve) => {
  * @param {object} [options]
  * @param {Record<string, string>} [options.settings] Saved settings (the .env in the data directory).
  * @param {(request: object) => unknown} [options.reply] AI answer for a request.
+ * @param {(dataDirectory: string) => void} [options.prepare] Puts files into the data directory before the first start.
  */
-async function startApp({ settings = {}, reply } = {}) {
+async function startApp({ settings = {}, reply, prepare } = {}) {
   const dataDirectory = fs.mkdtempSync(path.join(process.env.TAGVICO_TEST_DATA_ROOT || os.tmpdir(), 'app-'));
   const paperless = await startFakePaperless();
   const ai = await startFakeAi({ reply });
@@ -52,10 +58,11 @@ async function startApp({ settings = {}, reply } = {}) {
     fs.writeFileSync(envPath, Object.entries(saved).map(([key, value]) => `${key}='${value}'\n`).join(''));
   };
   saveSettings();
+  prepare?.(dataDirectory);
 
   const [port, backendPort] = [await freePort(), await freePort()];
   const output = [];
-  const children = [];
+  let children = [];
   const launch = (args, environment) => {
     const child = spawn(process.execPath, args, {
       cwd: root,
@@ -76,17 +83,28 @@ async function startApp({ settings = {}, reply } = {}) {
     }
     throw new Error(`${address} did not start:\n${output.join('').slice(-3000)}`);
   };
-  launch(['dist/server.js'], { TAGVICO_AI_PORT: String(backendPort) });
-  await ready(`${backendUrl}/health`);
-  launch([require.resolve('next/dist/bin/next'), 'start', '-p', String(port)], { TAGVICO_BACKEND_URL: backendUrl });
-  await ready(`${url}/login`);
+  const start = async (environment = {}) => {
+    launch(['dist/server.js'], { ...environment, TAGVICO_AI_PORT: String(backendPort) });
+    await ready(`${backendUrl}/health`);
+    launch([require.resolve('next/dist/bin/next'), 'start', '-p', String(port)], { ...environment, TAGVICO_BACKEND_URL: backendUrl });
+    await ready(`${url}/login`);
+  };
+  const stop = async () => {
+    await Promise.all(children.map((child) => new Promise((resolve) => {
+      if (child.exitCode !== null) return resolve();
+      child.once('exit', resolve);
+      child.kill('SIGTERM');
+    })));
+    children = [];
+  };
+  await start();
 
   const Database = require('better-sqlite3');
   const database = (action) => {
     const db = new Database(path.join(dataDirectory, 'documents.db'));
     try { return action(db); } finally { db.close(); }
   };
-  database((db) => db.prepare("INSERT INTO users (id, username, password) VALUES (1, 'owner', 'no-password')").run());
+  database((db) => db.prepare("INSERT OR IGNORE INTO users (id, username, password) VALUES (1, 'owner', 'no-password')").run());
   const cookie = `jwt=${require('jsonwebtoken').sign({ id: 1, username: 'owner' }, saved.JWT_SECRET)}`;
 
   /** A request of the signed-in browser. */
@@ -130,14 +148,16 @@ async function startApp({ settings = {}, reply } = {}) {
       }
       throw new Error(`Waited in vain for ${description}:\n${output.join('').slice(-3000)}`);
     },
+    /** Stops both processes and starts them again. `between` runs while they are down. */
+    async restart({ environment, between } = {}) {
+      await stop();
+      await between?.();
+      await start(environment);
+    },
     /** Everything both processes have logged so far. */
     log: () => output.join(''),
     async close() {
-      await Promise.all(children.map((child) => new Promise((resolve) => {
-        if (child.exitCode !== null) return resolve();
-        child.once('exit', resolve);
-        child.kill('SIGTERM');
-      })));
+      await stop();
       await Promise.all([paperless.close(), ai.close()]);
       fs.rmSync(dataDirectory, { recursive: true, force: true });
     }

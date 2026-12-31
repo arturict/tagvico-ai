@@ -11,7 +11,7 @@ const filing = (extra = {}) => ({
   document_date: '2026-02-03',
   language: 'en',
   custom_fields: {},
-  confidence: { title: 1, tags: 1, correspondent: 1, document_type: 1, custom_fields: 1, owner: 1 },
+  confidence: { title: 1, tags: 1, correspondent: 1, document_type: 1, document_date: 1, custom_fields: 1, owner: 1 },
   ...extra
 });
 
@@ -52,7 +52,7 @@ test('Review first: a scan stages a suggestion and writes nothing to Paperless',
   assert.equal(patches().length, 0, 'switching to automatic must not write around a waiting review');
 });
 
-test('automatic: a scan keeps what the document already has and needs three requests per document', async () => {
+test('automatic: a scan keeps what the document already has and needs four requests per document', async () => {
   setMode('automatic');
   const kept = runtime.paperless.add('tags', { name: 'Kept' });
   const field = runtime.paperless.add('custom_fields', { name: 'Existing note', data_type: 'string', extra_data: {} });
@@ -68,7 +68,8 @@ test('automatic: a scan keeps what the document already has and needs three requ
   assert.equal(document.owner, 1);
   assert.deepEqual(document.custom_fields, [{ field: field.id, value: 'keep me' }]);
   const perDocument = runtime.paperless.requests.filter((entry) => entry.path === `/api/documents/${id}/`);
-  assert.deepEqual(perDocument.map((entry) => entry.method), ['GET', 'GET', 'PATCH']);
+  // For the AI, before names are created, and right before the change.
+  assert.deepEqual(perDocument.map((entry) => entry.method), ['GET', 'GET', 'GET', 'PATCH']);
   assert.equal(await runtime.documents.isDocumentProcessed(id), true);
 });
 

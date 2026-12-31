@@ -289,19 +289,23 @@ test('follow-up proposals without a planning model still read the document and c
 });
 
 test('Paperless outages and missing tokens surface as calm tool failures, and the answer still arrives', async () => {
-  await withChatWorkspace(async ({ actions, agent, context, turn, writeEnv, workspace, url }) => {
-    writeEnv('http://127.0.0.1:9/api');
+  await withChatWorkspace(async ({ actions, agent, context, turn, server, workspace }) => {
+    // Drops every connection, like a Paperless that is away.
+    const answers = server.listeners('request');
+    server.removeAllListeners('request');
+    server.on('request', (request) => request.socket.destroy());
     const down = await turn([{ role: 'user', text: 'How many documents are in Paperless?' }], async () => 'I could not reach Paperless.');
     assert.equal(down.activities[0].status, 'failed');
     assert.equal(down.activities[0].detail, companion.COMPANION_TOOL_ERRORS.unreachable);
     assert.equal(down.chunks.find((chunk) => chunk.type === 'tool-output-error').errorText, companion.COMPANION_TOOL_ERRORS.unreachable);
     assert.equal(down.text, 'I could not reach Paperless.');
+    server.removeAllListeners('request');
+    for (const answer of answers) server.on('request', answer);
 
     const member = actions.addHouseholdMember(workspace.id, 'Kid', 'member');
     const executors = agent.companionToolExecutors({ ...context, memberId: member.id });
     await assert.rejects(() => executors.search_documents({ query: 'tax' }), new RegExp(companion.COMPANION_TOOL_ERRORS.access));
     await assert.rejects(() => executors.get_document({ documentId: -1 }), new RegExp(companion.COMPANION_TOOL_ERRORS.generic));
-    writeEnv(url);
   });
 });
 
@@ -386,6 +390,8 @@ async function planChat({ agent, context, prompt, steps, selectedEffort = 'high'
     return next ? responsesStream(next) : new Response('{}', { status: 500 });
   };
   try {
+    // The chat routes run every reply bound to one Paperless.
+    return await require('../dist/services/modelGate').forModel(async () => {
     const executors = agent.companionToolExecutors(context);
     const tools = Object.fromEntries(Object.keys(agent.companionToolSchemas).map((name) => [name, tool({
       description: agent.companionToolDescriptions[name],
@@ -405,6 +411,7 @@ async function planChat({ agent, context, prompt, steps, selectedEffort = 'high'
     const parts = [];
     for await (const part of result.stream) parts.push(part);
     return { requests, parts, steps: parts.some((part) => part.type === 'error') ? [] : await result.steps };
+    });
   } finally {
     auth.accessToken = previousToken;
     global.fetch = previousFetch;

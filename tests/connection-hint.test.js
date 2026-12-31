@@ -57,7 +57,7 @@ test('a host name Paperless does not know is explained in setup and in later err
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
-    const client = createPaperlessClient(`http://127.0.0.1:${server.address().port}/api`, 'token', 2000);
+    const client = createPaperlessClient(`http://127.0.0.1:${server.address().port}/api`, 'token', 2000, { unsaved: true });
     await assert.rejects(client.get('/documents/'), (error) => {
       assert.match(error.message, /127\.0\.0\.1.*PAPERLESS_ALLOWED_HOSTS/);
       assert.equal(error.response.status, 400);

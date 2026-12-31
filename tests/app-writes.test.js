@@ -36,7 +36,7 @@ test.beforeEach(async () => {
   state.during = null;
   answer();
   app.database((db) => {
-    for (const table of ['processed_documents', 'history_documents', 'original_documents', 'processing_status', 'failed_documents', 'review_suggestions']) db.exec(`DELETE FROM ${table}`);
+    for (const table of ['processed_documents', 'history_documents', 'original_documents', 'processing_status', 'failed_documents', 'review_suggestions', 'rescan_requests']) db.exec(`DELETE FROM ${table}`);
   });
 });
 
@@ -49,25 +49,78 @@ const scan = async () => (await app.api('/api/scan/now', {})).json;
 const patches = (id = 1) => paperless.requests.filter(({ method, path }) => method === 'PATCH' && path === `/api/documents/${id}/`).map(({ body }) => body);
 const suggestions = async () => (await app.api('/api/review-queue')).json.suggestions;
 
-test('a change whose answer got lost is not sent again over somebody else\'s edit', async () => {
-  paperless.addDocument({ id: 1, title: 'Old', content: CONTENT });
-  let edited = false;
+/** Runs `edit` right before the first request that `when` matches is answered, as if a person was quicker. */
+function meanwhile(when, edit) {
+  let done = false;
   paperless.fail((method, url) => {
-    if (method !== 'PATCH' || !url.pathname.includes('/documents/')) return false;
-    if (!edited) {
-      // Tagvico's change arrives, and then somebody edits the title.
-      edited = true;
-      queueMicrotask(() => setImmediate(() => { paperless.document(1).title = 'Edited by hand'; }));
-    }
-    return true;
-  }, 503, 1, {}, { applied: true });
+    if (!done && when(method, url.pathname)) { done = true; edit(); }
+    return false;
+  }, 500);
+}
+let edits = 0;
+/** What a person changes in Paperless. */
+const byHand = (fields, id = 1) => Object.assign(paperless.document(id), fields, { modified: `2026-05-05T10:00:0${edits += 1}Z` });
+const isDocument = (path) => path === '/api/documents/1/';
+const MONEY = { custom_fields: { 0: { field_name: 'Total', value: 'CHF 12.50' } } };
+
+test('a change whose answer got lost never replaces what somebody entered since', async () => {
+  for (const applied of [true, false]) {
+    app.database((db) => { for (const table of ['processed_documents', 'review_suggestions']) db.exec(`DELETE FROM ${table}`); });
+    paperless.clearFaults();
+    paperless.requests.length = 0;
+    paperless.addDocument({ id: 1, title: 'Old', content: CONTENT, custom_fields: [{ field: 5, value: '1.00' }] });
+    answer(MONEY);
+    meanwhile((method, path) => method === 'GET' && isDocument(path) && patches().length > 0, () => byHand({ title: 'Edited by hand', custom_fields: [{ field: 5, value: 'CHF99.00' }] }));
+    paperless.fail('PATCH /api/documents/1/', 503, 1, {}, { applied });
+    const result = await scan();
+    const document = paperless.document(1);
+    assert.equal(document.title, 'Edited by hand', `applied: ${applied}`);
+    assert.deepEqual(document.custom_fields, [{ field: 5, value: 'CHF99.00' }], `applied: ${applied}`);
+    assert.equal(patches().length, 1, 'nothing is sent a second time');
+    assert.deepEqual([result.processed, result.stagedForReview], [0, 1]);
+    const [suggestion] = await suggestions();
+    assert.equal(suggestion.proposed_metadata.title, 'New title', 'a person can still choose it');
+  }
+});
+
+test('a change that certainly did not arrive is made in the next attempt', async () => {
+  paperless.addDocument({ id: 1, title: 'Old', content: CONTENT });
+  paperless.fail('PATCH /api/documents/1/', 503, 1);
+  assert.equal((await scan()).processed, 1);
+  assert.equal(paperless.document(1).title, 'New title');
+});
+
+test('what a person does while names are created stays', async () => {
+  paperless.add('tags', { id: 3, name: 'Tax' });
+  paperless.addDocument({ id: 1, title: 'Old', content: CONTENT, custom_fields: [{ field: 5, value: '1.00' }] });
+  answer(MONEY);
+  meanwhile((method, path) => method === 'POST' && path === '/api/correspondents/', () => {
+    paperless.add('correspondents', { id: 44, name: 'Chosen by hand' });
+    byHand({ title: 'Edited by hand', tags: [3], correspondent: 44, custom_fields: [{ field: 5, value: 'CHF99.00' }] });
+  });
   await scan();
-  const titles = patches().map((body) => body.title).filter(Boolean);
-  assert.equal(edited, true);
-  // Reading showed another title, so the next attempt starts from there.
-  assert.ok(titles.length <= 2, JSON.stringify(titles));
-  const reads = paperless.requests.filter(({ path }) => path === '/api/documents/1/').map(({ method }) => method);
-  assert.ok(!reads.join(' ').includes('PATCH PATCH'), 'the document is read before anything is sent again');
+  const document = paperless.document(1);
+  assert.equal(document.title, 'Edited by hand');
+  assert.ok(document.tags.includes(3));
+  assert.equal(document.correspondent, 44);
+  assert.deepEqual(document.custom_fields, [{ field: 5, value: 'CHF99.00' }]);
+  assert.equal(document.created, '2026-02-03', 'the rest is written');
+  const [suggestion] = await suggestions();
+  assert.equal(suggestion.proposed_metadata.title, 'New title');
+});
+
+test('an ignore tag or a lost permission while names are created stops the write', async () => {
+  for (const change of [{ tags: [9] }, { user_can_change: false }]) {
+    paperless.store.correspondents.clear();
+    paperless.store.tags.clear();
+    await app.api('/api/settings/clear-tag-cache', {});
+    paperless.add('tags', { id: 9, name: 'Private' });
+    paperless.addDocument({ id: 1, title: 'Old', content: CONTENT });
+    meanwhile((method, path) => method === 'POST' && path === '/api/correspondents/', () => byHand(change));
+    assert.equal((await scan()).processed, 0, JSON.stringify(change));
+    assert.deepEqual(patches(), [], JSON.stringify(change));
+    app.database((db) => { for (const table of ['failed_documents', 'review_suggestions', 'rescan_requests']) db.exec(`DELETE FROM ${table}`); });
+  }
 });
 
 test('a confirmed approval stays applied when Paperless fails right after it', async () => {
@@ -146,6 +199,45 @@ test('no way into the app touches a document with an ignore tag', async () => {
   assert.deepEqual(paperless.changes(), []);
 });
 
+test('a tag renamed to an ignore tag counts at once', async () => {
+  paperless.add('tags', { id: 9, name: 'Family' });
+  paperless.addDocument({ id: 2, title: 'First', content: CONTENT });
+  assert.equal((await scan()).processed, 1, 'the names are known now');
+  paperless.addDocument({ id: 1, title: 'Diary', content: CONTENT, tags: [9] });
+  paperless.store.tags.get(9).name = 'Private';
+  app.ai.requests.length = 0;
+  paperless.requests.length = 0;
+  assert.equal((await app.call('/api/manual/analyze', { id: 1, content: CONTENT })).status, 409);
+  const left = app.log().split('Document 1 is left alone').length;
+  assert.equal((await app.api('/api/webhook/document', { document_id: 1 })).status, 202);
+  await app.until(() => app.log().split('Document 1 is left alone').length > left || app.ai.requests.length, 'the webhook to finish');
+  await scan();
+  assert.equal(app.ai.requests.length, 0);
+  assert.deepEqual(paperless.changes(), []);
+});
+
+test('the chat neither reads nor changes a document with an ignore tag', async () => {
+  paperless.add('tags', { id: 9, name: 'Private' });
+  paperless.addDocument({ id: 1, title: 'Diary', content: 'secret-diary-entry about the invoice', tags: [9] });
+  paperless.addDocument({ id: 2, title: 'Power bill', content: 'open-power-bill invoice text' });
+  const steps = [{ call: 'search_documents', input: { query: 'invoice' } }, { call: 'get_document', input: { documentId: 1 } }, { call: 'get_document', input: { documentId: 2 } }];
+  state.during = () => { state.answer = steps.shift() || 'Done.'; };
+  const { json: { sessionId } } = await app.call('/api/companion');
+  const { status, text } = await app.call('/api/companion', { sessionId, messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'Which invoices do I have?' }] }] });
+  assert.equal(status, 200, text);
+  const sent = JSON.stringify(app.ai.requests);
+  assert.ok(app.ai.requests.length >= 4, `${app.ai.requests.length} requests`);
+  assert.doesNotMatch(sent, /secret-diary-entry|Diary/);
+  assert.match(sent, /open-power-bill/);
+
+  app.database((db) => db.prepare("INSERT INTO agent_approvals (id, household_id, action_type, payload_json) VALUES ('excluded', (SELECT id FROM households), 'paperless.patch', ?)")
+    .run(JSON.stringify({ documentId: 1, patch: { title: 'Renamed by the assistant' } })));
+  const approved = await app.call('/api/approvals/excluded', { decision: 'approved' });
+  assert.ok(approved.status >= 400, approved.text);
+  assert.match(approved.text, /ignore tag/);
+  assert.deepEqual(paperless.changes(), []);
+});
+
 test('an ignore tag added while a suggestion waits stops the approval', async () => {
   await use({ TAGVICO_WRITE_MODE: 'review' });
   try {
@@ -205,15 +297,65 @@ test('ambiguous amounts and dates wait for a person and replace nothing', async 
   }
 });
 
-test('an answer without any confidence is not written without asking', async () => {
-  await use({ AI_PROVIDER: 'ollama' });
-  try {
-    paperless.addDocument({ id: 1, title: 'Old', content: CONTENT });
-    answer({ confidence: undefined });
+test('only a known currency next to an amount counts', async () => {
+  for (const [index, [text, stored]] of [['125 kWh', null], ['10 net', null], ['12.50 abc', null], ['usd 12.34', 'USD12.34'], ['12.34 €', 'EUR12.34'], ['Fr. 1\'200.50', 'CHF1200.50'], ['12.34', '12.34']].entries()) {
+    const id = index + 1;
+    paperless.addDocument({ id, title: 'Old', content: CONTENT });
+    answer({ custom_fields: { 0: { field_name: 'Total', value: text } } });
     await scan();
-    assert.deepEqual(patches(), []);
-    const [suggestion] = await suggestions();
-    assert.equal(suggestion.proposed_metadata.title, 'New title');
+    assert.deepEqual(paperless.document(id).custom_fields, stored ? [{ field: 5, value: stored }] : [], text);
+    const waiting = (await suggestions()).find((entry) => entry.document_id === id);
+    assert.equal(Boolean(waiting), !stored, text);
+    if (!stored) assert.ok(JSON.stringify(waiting.proposed_metadata.unclear).includes(text));
+  }
+});
+
+test('an answer without any confidence waits for a person, however the model leaves it out', async () => {
+  const zero = Object.fromEntries(Object.keys(SURE).map((field) => [field, 0]));
+  try {
+    for (const provider of ['ollama', 'compatible']) {
+      await use({ AI_PROVIDER: provider });
+      for (const [index, confidence] of [undefined, null, {}, zero].entries()) {
+        const id = index + 1;
+        paperless.addDocument({ id, title: 'Old', content: CONTENT, created: '2020-05-05' });
+        answer({ confidence });
+        const result = await scan();
+        const label = `${provider} ${JSON.stringify(confidence)}`;
+        assert.deepEqual([result.processed, result.stagedForReview], [0, 1], label);
+        assert.deepEqual(patches(id), [], label);
+        assert.equal(paperless.store.correspondents.size, 0, label);
+        const waiting = (await suggestions()).find((entry) => entry.document_id === id);
+        assert.equal(waiting.proposed_metadata.title, 'New title', label);
+        assert.equal(waiting.proposed_metadata.created, '2026-02-03', label);
+      }
+      assert.equal((await app.api('/api/navigation/counts')).json.waiting, 4, 'the menu shows the review queue');
+      paperless.store.documents.clear();
+      app.database((db) => { for (const table of ['processed_documents', 'review_suggestions']) db.exec(`DELETE FROM ${table}`); });
+    }
+  } finally {
+    await use({ AI_PROVIDER: 'compatible' });
+  }
+});
+
+test('an answer that is no filing answer is a failure, not an empty success', async () => {
+  try {
+    for (const provider of ['ollama', 'compatible']) {
+      await use({ AI_PROVIDER: provider });
+      for (const [index, reply] of [{ error: 'no data' }, { tags: [] }, { tags: 'Invoice', correspondent: null }, { tags: [], correspondent: { name: 'X' } }].entries()) {
+        const id = index + 1;
+        paperless.addDocument({ id, title: 'Old', content: CONTENT });
+        state.answer = reply;
+        const result = await scan();
+        const label = `${provider} ${JSON.stringify(reply)}`;
+        assert.deepEqual([result.processed, result.stagedForReview, result.failed], [0, 0, 1], label);
+        assert.equal(app.database((db) => db.prepare('SELECT COUNT(*) FROM processed_documents').pluck().get()), 0, label);
+        const manual = await app.call('/api/manual/analyze', { id, content: CONTENT });
+        assert.equal(manual.status, 502, label);
+        paperless.store.documents.clear();
+        app.database((db) => db.exec('DELETE FROM failed_documents'));
+      }
+    }
+    assert.deepEqual(paperless.changes(), []);
   } finally {
     await use({ AI_PROVIDER: 'compatible' });
   }

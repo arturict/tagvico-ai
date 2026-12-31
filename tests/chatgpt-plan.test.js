@@ -6,6 +6,7 @@ const path = require('node:path');
 
 const authModule = require('../dist/services/chatgptPlanAuthService');
 const planModule = require('../dist/services/chatgptPlanService');
+const { forModel } = require('../dist/services/modelGate');
 const { resolveDataDirectory } = require('../dist/services/dataDirectory');
 const providerRegistry = require('../dist/services/providerRegistry');
 
@@ -143,11 +144,11 @@ test('filing requests follow the plan-usage Responses contract and read the stre
     sent = body;
     return sse([
       { type: 'response.output_text.delta', delta: '{"title":"Rechnung August",' },
-      { type: 'response.output_text.delta', delta: '"correspondent":"Swisscom","tags":["Rechnung"],"document_type":"Invoice","document_date":"2026-08-04","language":"de","owner":null,"custom_fields":{},"confidence":{"title":0.9,"correspondent":0.95,"tags":0.9,"document_type":0.9,"custom_fields":1,"owner":1}}' },
+      { type: 'response.output_text.delta', delta: '"correspondent":"Swisscom","tags":["Rechnung"],"document_type":"Invoice","document_date":"2026-08-04","language":"de","owner":null,"custom_fields":{},"confidence":{"title":0.9,"correspondent":0.95,"tags":0.9,"document_type":0.9,"document_date":0.9,"custom_fields":1,"owner":1}}' },
       { type: 'response.completed', response: { usage: { input_tokens: 120, output_tokens: 40, total_tokens: 160 } } }
     ]);
   };
-  const result = await planModule.default.analyzeDocument('Swisscom Rechnung', ['Rechnung'], ['Swisscom'], ['Invoice']);
+  const result = await forModel(() => planModule.default.analyzeDocument('Swisscom Rechnung', ['Rechnung'], ['Swisscom'], ['Invoice']));
   assert.equal(result.error, undefined);
   assert.equal(result.document.correspondent, 'Swisscom');
   assert.deepEqual(result.metrics, { promptTokens: 120, completionTokens: 40, totalTokens: 160 });
@@ -166,11 +167,11 @@ test('a usage limit stops the request with a pointer to ChatGPT usage settings',
     { type: 'response.output_text.delta', delta: 'partial' },
     { type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'limit' } } }
   ]);
-  await assert.rejects(planModule.default.generateText('hi'), /usage limit.*chatgpt\.com\/settings\/usage/);
+  await assert.rejects(forModel(() => planModule.default.generateText('hi')), /usage limit.*chatgpt\.com\/settings\/usage/);
   responsesReply = () => new Response(': keep-alive\n\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n', {
     headers: { 'Content-Type': 'text/event-stream' }
   });
-  await assert.rejects(planModule.default.generateText('hi'), /ended before it completed/);
+  await assert.rejects(forModel(() => planModule.default.generateText('hi')), /ended before it completed/);
 });
 
 test('model discovery lists only models the plan marks for display', async () => {

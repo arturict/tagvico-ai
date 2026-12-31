@@ -31,7 +31,7 @@ test('the restricted names and the Paperless fields reach the AI request', async
   runtime.paperless.add('custom_fields', { id: 71, name: 'Amount', data_type: 'monetary', extra_data: { default_currency: 'CHF' } });
   runtime.load('services/customFieldsService.js').invalidate();
   await withConfig({ restrictToExistingTags: 'yes', aiProvider: 'compatible' }, async () => {
-    const answer = await runtime.load('services/customService.js').analyzeDocument('Invoice from City Power', names.tags, names.correspondents, names.documentTypes, 'x', 'Prefer short titles.');
+    const answer = await runtime.load('services/modelGate.js').forModel(() => runtime.load('services/customService.js').analyzeDocument('Invoice from City Power', names.tags, names.correspondents, names.documentTypes, 'x', 'Prefer short titles.'));
     assert.equal(answer.error, undefined);
   });
   const system = systemOf(runtime.ai.requests.at(-1));
@@ -62,8 +62,8 @@ test('the ChatGPT plan can fill in custom fields', async () => {
   const { filingSchema } = runtime.load('services/filingPrompt.js');
   const field = filingSchema(['Amount', 'Due']).properties.custom_fields.items;
   assert.deepEqual(field.properties.field_name.enum, ['Amount', 'Due']);
-  const { mergeSuggestions, listFields } = runtime.load('services/customFieldsService.js');
-  const merged = await mergeSuggestions(await listFields(), [{ field_name: 'Amount', value: '12.50' }], [], async () => null);
+  const { convertSuggestions } = runtime.load('services/customFieldsService.js');
+  const merged = await convertSuggestions([{ field_name: 'Amount', value: '12.50' }], async () => null);
   assert.deepEqual(merged.map((entry) => entry.field), [71], 'the list form of the strict schema is understood');
 });
 

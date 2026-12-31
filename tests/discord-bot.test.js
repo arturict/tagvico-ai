@@ -435,15 +435,16 @@ test('slash clear removes only the current user-channel history', async () => {
   service.users = new Map([[userId, {
     discordId: userId, paperlessToken: 'tok', paperlessUrl: 'http://paperless/api',
   }]]);
-  service.histories.set(`${userId}:dm-one`, [{ question: 'q', answer: 'a' }]);
-  service.histories.set(`${userId}:dm-two`, [{ question: 'q2', answer: 'a2' }]);
+  const [one, two] = ['dm-one', 'dm-two'].map((channel) => service.historyKey(userId, channel));
+  service.histories.set(one, [{ question: 'q', answer: 'a' }]);
+  service.histories.set(two, [{ question: 'q2', answer: 'a2' }]);
   let reply;
   await service.handleSlashCommand({
     user: { id: userId }, channel: { type: 1 }, channelId: 'dm-one',
     commandName: 'clear', reply: async (value) => { reply = value; },
   });
-  assert.equal(service.histories.has(`${userId}:dm-one`), false);
-  assert.equal(service.histories.has(`${userId}:dm-two`), true);
+  assert.equal(service.histories.has(one), false);
+  assert.equal(service.histories.has(two), true);
   assert.match(reply.content, /cleared/i);
 });
 
