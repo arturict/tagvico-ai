@@ -90,6 +90,7 @@ test('Paperless downloads enforce Telegram size limits before metadata lookup', 
 
   try {
     axios.create = () => ({
+      interceptors: { request: { use() {} }, response: { use() {} } },
       get: async (url, requestConfig) => {
         if (url.endsWith('/download/')) {
           assert.equal(requestConfig.responseType, 'arraybuffer');
@@ -116,6 +117,7 @@ test('within-limit Paperless downloads preserve filename and content type', asyn
 
   try {
     axios.create = () => ({
+      interceptors: { request: { use() {} }, response: { use() {} } },
       get: async (url, requestConfig) => {
         if (url.endsWith('/download/')) {
           assert.equal(requestConfig.maxContentLength, 50 * 1024 * 1024);

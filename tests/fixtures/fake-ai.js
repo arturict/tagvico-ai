@@ -19,7 +19,8 @@ async function startFakeAi(options = {}) {
     document_type: 'Invoice',
     document_date: '2026-02-03',
     language: 'en',
-    custom_fields: {}
+    custom_fields: {},
+    confidence: { title: 0.9, tags: 0.9, correspondent: 0.9, document_type: 0.9, custom_fields: 0.9, owner: 0.1 }
   }));
 
   const server = http.createServer(async (request, response) => {

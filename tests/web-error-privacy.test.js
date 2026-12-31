@@ -12,7 +12,10 @@ const filing = { title: 'Synthetic invoice', tags: [], correspondent: 'Example S
 let answer;
 let app;
 
-test.before(async () => { app = await startApp({ reply: (request) => answer ? answer(request) : filing }); });
+test.before(async () => {
+  app = await startApp({ reply: (request) => answer ? answer(request) : filing });
+  app.paperless.addDocument({ id: 1, title: 'Scan' });
+});
 test.after(() => app.close());
 
 function assertPrivate(text, where) {
@@ -48,6 +51,7 @@ test('an analysis that works still returns the suggestions', async () => {
 test('an answer that is no JSON fails the document, and neither the answer nor a title is logged', async () => {
   const quote = `Sorry, I cannot do this. The text says: ${DOCUMENT_TEXT}`;
   answer = () => quote;
+  app.paperless.store.documents.delete(1);
   const { id } = app.paperless.addDocument({ title: 'Ada Example private treatment', content: `${DOCUMENT_TEXT}. `.repeat(5) });
   try {
     const { status, text } = await app.call('/api/manual/analyze', { id, content: DOCUMENT_TEXT });

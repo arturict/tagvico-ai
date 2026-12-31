@@ -46,13 +46,10 @@ test('review suggestions apply and reject by durable suggestion id', () => {
       loaded: true,
       exports: {
         getDocument: async (id) => ({ id, title: 'Before', tags: [7], correspondent: null, owner: 99 }),
-        patchDocument: async (id, patch) => {
+        ignoredTagIds: async () => new Set(),
+        updateDocument: async (id, patch, { current }) => {
           patchCall = { id, patch };
-          return {
-            ok: true,
-            after: { id, ...patch },
-            diff: [{ field: 'title', before: 'Before', after: patch.title, applied: true }]
-          };
+          return { ...current, ...patch, id };
         },
         getOrCreateCorrespondent: async () => ({ id: 11 }),
         getOrCreateDocumentType: async () => ({ id: 12 }),
@@ -76,7 +73,7 @@ test('review suggestions apply and reject by durable suggestion id', () => {
       id: controlledPath,
       filename: controlledPath,
       loaded: true,
-      exports: { processSuggestions: async () => ({ tagIds: [9], errors: [] }) }
+      exports: { processSuggestions: async () => ({ tagIds: [9], errors: [] }), reportUnknown() {} }
     };
     require(customFieldsPath).listFields = async () => [];
 
@@ -109,7 +106,7 @@ test('review suggestions apply and reject by durable suggestion id', () => {
       const applied = await review.applySuggestion(reservation.id, 'alice');
       assert.equal(applied.ok, true);
       assert.equal(patchCall.id, 515);
-      assert.deepEqual(patchCall.patch.tags, [7, 9]);
+      assert.deepEqual(patchCall.patch.tags, [9]);
       assert.equal(patchCall.patch.title, 'Proposed title');
       assert.equal(patchCall.patch.correspondent, 11);
       assert.equal(patchCall.patch.created, '2026-07-10');

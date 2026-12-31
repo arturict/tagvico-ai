@@ -45,15 +45,13 @@ test('a date is read as written or left out, never made up', () => {
   for (const [text, date] of [
     ['31 August 2026', '2026-08-31'], ['31st August 2026', '2026-08-31'], ['August 31, 2026', '2026-08-31'],
     ['31. Dez. 2026', '2026-12-31'], ['1er août 2026', '2026-08-01'], ['31.08.2026', '2026-08-31'],
-    ['08/31/2026', '2026-08-31'], ['August 2026', '2026-08-01'], ['2026-08-31T23:30:00+02:00', '2026-08-31'],
+    ['08/31/2026', '2026-08-31'], ['August 2026', null], ['2026-08', null], ['2026', null], ['08/09/2026', null], ['03.13.2026', null], ['2026-08-31 to 2026-09-01', null], ['2026-08-31T23:30:00+02:00', '2026-08-31'],
     ['31 February 2026', null], ['2026-02-31', null], ['Invoice 2026', null], ['31 Foo 2026', null],
     ['Ju 2026', null], ['Jui 2026', null], ['soon', null], ['', null]
   ]) {
     assert.equal(parseLocalizedDate(text), date, text);
     assert.equal(paperless.normalizeDocumentDate(text), date, text);
   }
-  assert.equal(paperless.normalizeDocumentDate('2026'), '2026-01-01');
-  assert.equal(paperless.normalizeDocumentDate('2026-08'), '2026-08-01');
   assert.equal(paperless.normalizeDocumentDate(null), null);
 });
 

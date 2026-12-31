@@ -29,10 +29,16 @@ test('a short outage is bridged, a refused request is not repeated', async () =>
   assert.equal(paperless.requests.length, 1);
 });
 
-test('creating a tag is not repeated when the answer was lost', async () => {
+test('a tag is looked up before it is created again when the answer was lost', async () => {
+  const posts = () => paperless.requests.filter((entry) => entry.method === 'POST').length;
+  paperless.fail('POST /api/tags', 502, 1, {}, { applied: true });
+  const tag = await service.createTagSafely('Only once');
+  assert.equal(paperless.store.tags.get(tag.id).name, 'Only once');
+  assert.equal(posts(), 1);
+  // Here it never arrived.
   paperless.fail('POST /api/tags', 502, 1);
-  await assert.rejects(service.createTagSafely('Only once'));
-  assert.equal(paperless.requests.filter((entry) => entry.method === 'POST').length, 1);
+  assert.equal((await service.createTagSafely('Second try')).name, 'Second try');
+  assert.equal(posts(), 3);
 });
 
 test('a printed Paperless error does not contain the API token', async () => {

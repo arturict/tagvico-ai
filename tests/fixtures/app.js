@@ -112,6 +112,24 @@ async function startApp({ settings = {}, reply } = {}) {
     apiKey: saved.API_KEY,
     call,
     saveSettings,
+    /** A request of a program with the API key, straight to the backend. */
+    async api(route, body, method = body === undefined ? 'GET' : 'POST') {
+      const response = await fetch(`${backendUrl}${route}`, {
+        method,
+        headers: { 'x-api-key': saved.API_KEY, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+      });
+      return { status: response.status, json: await response.json().catch(() => null) };
+    },
+    /** Waits until `check` returns something, and returns it. */
+    async until(check, description = 'the expected state') {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const value = await check();
+        if (value) return value;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error(`Waited in vain for ${description}:\n${output.join('').slice(-3000)}`);
+    },
     /** Everything both processes have logged so far. */
     log: () => output.join(''),
     async close() {

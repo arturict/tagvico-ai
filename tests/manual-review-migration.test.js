@@ -65,7 +65,7 @@ test('manual workspace only uses guarded Next APIs and respects read-only roles'
   assert.match(workspace, /['"]\/api\/manual\/analyze['"]/);
   assert.match(workspace, /['"]\/api\/manual\/update-document['"]/);
   assert.doesNotMatch(workspace, /['"]\/manual\/(documents|analyze|updateDocument)/);
-  assert.match(workspace, /disabled=\{options\.canMutate !== true \|\| !previewReady/);
+  assert.match(workspace, /disabled=\{options\.canMutate !== true \|\| !loaded/);
   assert.match(workspace, /!content\.trim\(\)/);
   assert.match(workspace, /options\.documentTypes\.find/);
   assert.match(workspace, /requestId !== previewRequest\.current/);

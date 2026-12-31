@@ -51,7 +51,7 @@ function fakePaperless() {
       if (!document) return { ok: false, error: 'Document not found' };
       calls.patches += 1;
       document.tags = [...patch.tags];
-      return { ok: true };
+      return { ok: true, after: { ...document, tags: [...document.tags] } };
     },
     async deleteUnusedTag(id) {
       const tag = tags.get(id);

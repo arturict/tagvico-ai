@@ -1,77 +1,55 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const path = require('node:path');
 const test = require('node:test');
+const { startRuntime } = require('./fixtures/runtime');
 
-const service = (name) => path.join(__dirname, '../dist/services', name);
+const FIELDS = ['title', 'tags', 'correspondent', 'document_type', 'custom_fields'];
+const scores = (value) => Object.fromEntries(FIELDS.map((field) => [field, value]));
+let runtime;
+let confidence;
 
-function loadBuilder(t) {
-  const calls = { owners: 0 };
-  const stubs = {
-    'paperlessService.js': {
-      getOrCreateDocumentType: async () => ({ id: 31 }),
-      getOrCreateCorrespondent: async () => ({ id: 41 }),
-      getExistingCustomFields: async () => [{ field: 9, value: 'kept' }],
-      findExistingCustomField: async (name) => ({ id: name === 'Amount' ? 7 : 8, name }),
-      getUsers: async () => { calls.owners += 1; return []; }
-    },
-    'controlledTaggingService.js': { processSuggestions: async () => ({ tagIds: [21], errors: [] }) },
-    'ownerProfileService.js': { findOwnerMatch: () => ({ id: 51, username: 'member', matched: [] }) }
-  };
-  const customFields = require(service('customFieldsService.js'));
-  const listFields = customFields.listFields;
-  customFields.listFields = async () => [{ id: 7, name: 'Amount', type: 'integer' }, { id: 8, name: 'Note', type: 'string' }];
-  const previous = new Map();
-  const builderPath = require.resolve(service('documentUpdateService.js'));
-  for (const [name, exports] of Object.entries(stubs)) {
-    const id = require.resolve(service(name));
-    previous.set(id, require.cache[id]);
-    require.cache[id] = { id, filename: id, loaded: true, exports };
-  }
-  delete require.cache[builderPath];
-  t.after(() => {
-    customFields.listFields = listFields;
-    delete require.cache[builderPath];
-    for (const [id, module] of previous) {
-      if (module) require.cache[id] = module; else delete require.cache[id];
-    }
+test.before(async () => {
+  runtime = await startRuntime({
+    env: { TAGVICO_WRITE_MODE: 'automatic' },
+    reply: () => ({
+      title: 'New title', tags: ['Invoice'], correspondent: 'Sender', document_type: 'Invoice', document_date: '2026-02-02', confidence,
+      custom_fields: { 0: { field_name: 'Amount', value: 'not a number' }, 1: { field_name: 'Note', value: ' paid ' } }
+    })
   });
-  return { calls, buildUpdateData: require(builderPath).buildUpdateData };
-}
+  const { paperless } = runtime;
+  paperless.add('custom_fields', { id: 7, name: 'Amount', data_type: 'integer', extra_data: {} });
+  paperless.add('custom_fields', { id: 8, name: 'Note', data_type: 'string', extra_data: {} });
+  paperless.add('custom_fields', { id: 9, name: 'Kept', data_type: 'string', extra_data: {} });
+});
+test.after(() => runtime.close());
 
-const source = { id: 5, title: 'Old title', created: '2026-01-01' };
-const analysis = (held) => ({
-  document: {
-    held_for_review: held,
-    title: 'New title',
-    tags: ['Invoice'],
-    correspondent: 'Sender',
-    document_type: 'Invoice',
-    document_date: '2026-02-02',
-    custom_fields: { 0: { field_name: 'Amount', value: 'not a number' }, 1: { field_name: 'Note', value: ' paid ' } }
-  }
+const scan = async (id) => {
+  runtime.paperless.addDocument({ id, title: 'Old title', content: 'Long enough to be analyzed.', custom_fields: [{ field: 9, value: 'kept' }] });
+  assert.equal((await runtime.pipeline.runScan('manual')).processed, 1);
+  const waiting = await runtime.load('services/reviewService.js').listPendingSuggestions();
+  return { document: runtime.paperless.document(id), waiting: waiting.find((entry) => Number(entry.document_id) === id)?.proposed_metadata };
+};
+
+test('fields below the confidence threshold wait for a person, and nothing is created for them', async () => {
+  confidence = scores(0.2);
+  const { document, waiting } = await scan(1);
+  assert.equal(document.title, 'Old title');
+  assert.deepEqual([document.tags, document.correspondent, document.document_type], [[], null, null]);
+  assert.equal(document.created, '2026-02-02');
+  for (const name of ['tags', 'correspondents', 'document_types']) assert.equal(runtime.paperless.store[name].size, 0, name);
+  assert.deepEqual(waiting.tags, ['Invoice']);
+  assert.equal(waiting.title, 'New title');
+  assert.equal(waiting.correspondent, 'Sender');
 });
 
-test('fields below the confidence threshold are never written', async (t) => {
-  const { buildUpdateData, calls } = loadBuilder(t);
-  const update = await buildUpdateData(
-    analysis(['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner']),
-    source
-  );
-  assert.deepEqual(update, { created: '2026-02-02' });
-  assert.equal(calls.owners, 0);
-});
-
-test('confident fields are written and custom fields must match their declared type', async (t) => {
-  const { buildUpdateData } = loadBuilder(t);
-  assert.deepEqual(await buildUpdateData(analysis([]), source), {
-    tags: [21],
-    title: 'New title',
-    created: '2026-02-02',
-    document_type: 31,
-    custom_fields: [{ field: 8, value: 'paid' }, { field: 9, value: 'kept' }],
-    correspondent: 41,
-    owner: 51
-  });
+test('confident fields are written, and only a value that does not fit its field waits', async () => {
+  confidence = scores(0.9);
+  const { document, waiting } = await scan(2);
+  assert.equal(document.title, 'New title');
+  assert.equal(document.tags.length, 1);
+  assert.ok(document.correspondent && document.document_type);
+  assert.deepEqual(document.custom_fields, [{ field: 8, value: 'paid' }, { field: 9, value: 'kept' }]);
+  assert.deepEqual(Object.keys(waiting), ['unclear']);
+  assert.match(waiting.unclear[0], /^Amount: not a number/);
 });

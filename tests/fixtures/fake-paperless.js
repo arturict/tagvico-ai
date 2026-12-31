@@ -188,6 +188,7 @@ async function startFakePaperless(options = {}) {
     let result;
     if (fault) {
       fault.times -= 1;
+      if (fault.applied) answer(request.method, url, body, request.headers);
       if (fault.status === 0) { request.socket.destroy(); return; }
       result = { status: fault.status, body: { detail: 'Injected failure.' }, headers: fault.headers };
     } else {
@@ -207,11 +208,16 @@ async function startFakePaperless(options = {}) {
     add,
     addDocument,
     document: (id) => store.documents.get(id),
-    /** Lets the next `times` matching requests fail; status 0 drops the connection. */
-    fail: (match, status, times = 1, headers = {}) => {
+    /**
+     * Lets the next `times` matching requests fail; status 0 drops the
+     * connection. With `applied` the change happens and only its answer is lost.
+     */
+    fail: (match, status, times = 1, headers = {}, { applied = false } = {}) => {
       const matches = typeof match === 'function' ? match : (method, url) => `${method} ${url.pathname}`.includes(match);
-      faults.push({ match: matches, status, times, headers });
+      faults.push({ match: matches, status, times, headers, applied });
     },
+    /** The changes that arrived: method and path. */
+    changes: () => requests.filter(({ method }) => method !== 'GET').map(({ method, path }) => `${method} ${path}`),
     clearFaults: () => { faults.length = 0; },
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); })
   };
