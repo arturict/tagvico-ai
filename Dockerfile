@@ -31,9 +31,12 @@ RUN corepack enable
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 # Source maps and type declarations are never loaded, and Next.js needs its
-# compiler only to build.
+# compiler only to build. Tagvico uses the Codex and Copilot programs for text
+# only, never their voice mode or desktop window.
 RUN pnpm install --frozen-lockfile --prod && \
-    rm -rf "$(pnpm store path)" node_modules/.pnpm/@next+swc-* && \
+    rm -rf "$(pnpm store path)" node_modules/.pnpm/@next+swc-* \
+        node_modules/.pnpm/@openai+codex@*/node_modules/@openai/codex/vendor/*/codex-resources/voice \
+        node_modules/.pnpm/@github+copilot-linux*/node_modules/@github/copilot-linux*/webview && \
     find node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \) -delete
 
 FROM node:24.24-trixie-slim AS runtime
