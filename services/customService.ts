@@ -5,13 +5,12 @@ const {
 } = require('./serviceUtils');
 const OpenAI = require('openai');
 const config = require('../config/config');
-const RestrictionPromptService = require('./restrictionPromptService');
-const tagGroupService = require('./tagGroupService');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
 const confidenceGuard = require('./confidenceGuard');
 const { analysisFailure } = require('./providerFailure');
-const promptPolicyService = require('./promptPolicyService');
+const { filingPrompt } = require('./filingPrompt');
+const { gatewayHeaders } = require('./gatewayHeaders');
 type MessagePart = { type: string; text?: string; image_url?: { url: string } };
 type CompletionPayload = {
   model: string;
@@ -22,7 +21,6 @@ type CompletionPayload = {
   max_retries?: number;
 };
 type AnalysisOptions = { externalApiData?: unknown };
-type CustomField = { value: string };
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const nativeImport = new Function('specifier', 'return import(specifier)');
 
@@ -59,6 +57,7 @@ class CustomOpenAIService {
     if (['compatible', 'custom', 'opencode'].includes(provider) && apiUrl && (!this.client || this.clientKey !== `${provider}:${apiUrl}:${apiKey || ''}`)) {
       this.client = new OpenAI({
         baseURL: apiUrl,
+        defaultHeaders: gatewayHeaders(apiUrl),
         apiKey: apiKey || 'Tagvico AI-compatible'
       });
       this.clientKey = `${provider}:${apiUrl}:${apiKey || ''}`;
@@ -76,6 +75,7 @@ class CustomOpenAIService {
     const compatible = createOpenAICompatible({
       name: 'tagvicoCompatible',
       baseURL: providerConfig.apiUrl,
+      headers: gatewayHeaders(providerConfig.apiUrl),
       apiKey: providerConfig.apiKey || 'Tagvico AI-compatible',
       includeUsage: true
     });
@@ -119,9 +119,6 @@ class CustomOpenAIService {
       // Handle thumbnail caching
       const { thumbnailAvailable, thumbnailData } = await loadThumbnail(id);
 
-      // Format existing tags
-      const existingTagsList = existingTags.join(', ');
-
       // Get external API data if available and validate it
       const externalApiData = options.externalApiData ?? null;
       let validatedExternalApiData = null;
@@ -136,84 +133,14 @@ class CustomOpenAIService {
         }
       }
 
-      let systemPrompt = '';
-      let promptTags = '';
-      const configuredPrompt = promptPolicyService.configuredPrompt(customPrompt);
       const model = this.model;
       if (!model) throw new Error('Choose an OpenAI-compatible model before processing documents');
-
-      // Parse CUSTOM_FIELDS from environment variable
-      let customFieldsObj;
-      try {
-        customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-      } catch (error) {
-        console.error('Failed to parse CUSTOM_FIELDS:', error);
-        customFieldsObj = { custom_fields: [] };
-      }
-
-      // Generate custom fields template for the prompt
-      const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-      customFieldsObj.custom_fields.forEach((field: CustomField, index: number) => {
-        customFieldsTemplate[index] = {
-          field_name: field.value,
-          value: "Fill in the value based on your analysis"
-        };
-      });
-
-      // Convert template to string for replacement and wrap in custom_fields
-      const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-        .split('\n')
-        .map(line => '    ' + line)  // Add proper indentation
-        .join('\n');
-      const requiredPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-
-      // Get system prompt based on configuration
-      if (config.useExistingData === 'yes' && config.restrictToExistingTags === 'no' && config.restrictToExistingCorrespondents === 'no') {
-        systemPrompt = `
-        Pre-existing tags: ${existingTagsList}\n\n
-        Pre-existing correspondents: ${existingCorrespondentList}\n\n
-        Pre-existing document types: ${existingDocumentTypesList.join(', ')}\n\n
-        ` + configuredPrompt + '\n\n' + requiredPrompt;
-        promptTags = '';
-      } else {
-        systemPrompt = configuredPrompt + '\n\n' + requiredPrompt;
-        promptTags = '';
-      }
-
-      // Process placeholder replacements in system prompt
-      systemPrompt = RestrictionPromptService.processRestrictionsInPrompt(
-        systemPrompt,
-        existingTags,
-        existingCorrespondentList,
-        existingDocumentTypesList,
-        config
+      const { system: systemPrompt } = await filingPrompt(
+        { tags: existingTags, correspondents: existingCorrespondentList, documentTypes: existingDocumentTypesList },
+        { customPrompt, externalData: validatedExternalApiData }
       );
 
-      // Include validated external API data if available
-      if (validatedExternalApiData) {
-        systemPrompt += `\n\nAdditional context from external API:\n${validatedExternalApiData}`;
-      }
-
-      if (process.env.USE_PROMPT_TAGS === 'yes') {
-        promptTags = process.env.PROMPT_TAGS || '';
-        systemPrompt = `
-        Take these tags and try to match one or more to the document content.\n\n
-        ` + configuredPrompt + '\n\n' + config.specialPromptPreDefinedTags;
-      }
-
-      if (tagGroupService.promptContract() && !systemPrompt.includes('CONTROLLED TAGGING:')) systemPrompt += `\n\n${tagGroupService.promptContract()}`;
-
-      // Append the confidence-scoring contract so the model returns per-field
-      // scores that the guardrails module can compare against the threshold.
-      systemPrompt = confidenceGuard.appendConfidencePrompt(systemPrompt);
-
-      // Calculate tokens AFTER all prompt modifications are complete
-      const totalPromptTokens = await calculateTotalPromptTokens(
-        systemPrompt,
-        process.env.USE_PROMPT_TAGS === 'yes' ? [promptTags] : [],
-        model
-      );
+      const totalPromptTokens = await calculateTotalPromptTokens(systemPrompt, [], model);
 
       const maxTokens = Number(config.tokenLimit);
       const reservedTokens = totalPromptTokens + Number(config.responseTokens);

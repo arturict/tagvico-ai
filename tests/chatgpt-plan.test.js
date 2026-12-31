@@ -183,7 +183,7 @@ test('model discovery lists only models the plan marks for display', async () =>
   }
 });
 
-test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered only when they answer', async () => {
+test('unlisted GPT-6 Luna, 6.1 Terra and 6.2 Sol are checked once a week and offered only when they answer', async () => {
   const cacheFile = path.join(resolveDataDirectory(), 'chatgpt', 'models.json');
   fs.rmSync(cacheFile, { force: true });
   const previousFetch = global.fetch;
@@ -204,27 +204,27 @@ test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered o
     : Response.json({ error: { code: 'model_not_found', message: 'unknown model' } }, { status: 404 });
   const offered = async () => (await planModule.default.listModels()).map((model) => [model.id, model.isDefault]);
   try {
-    const before = { luna: probes('gpt-6-luna'), sol: probes('gpt-6-sol'), sol61: probes('gpt-6.1-sol') };
-    responsesReply = answers(['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol']);
+    const before = { luna: probes('gpt-6-luna'), terra: probes('gpt-6.1-terra'), sol62: probes('gpt-6.2-sol') };
+    responsesReply = answers(['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol']);
     assert.deepEqual(await offered(), [
-      ['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6-sol', false], ['gpt-6.1-sol', false]
+      ['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6.1-terra', false], ['gpt-6.2-sol', false]
     ]);
     const names = (await planModule.default.listModels()).map((model) => model.name);
-    assert.deepEqual([names[0], names[3], names[4]], ['GPT-6 Luna', 'GPT-6 Sol', 'GPT-6.1 Sol']);
+    assert.deepEqual([names[0], names[3], names[4]], ['GPT-6 Luna', 'GPT-6.1 Terra', 'GPT-6.2 Sol']);
     assert.deepEqual(
-      [probes('gpt-6-luna') - before.luna, probes('gpt-6-sol') - before.sol, probes('gpt-6.1-sol') - before.sol61],
+      [probes('gpt-6-luna') - before.luna, probes('gpt-6.1-terra') - before.terra, probes('gpt-6.2-sol') - before.sol62],
       [1, 1, 1],
       'each candidate is checked once and then served from the cache'
     );
     const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))['reader@example.com'];
     assert.equal(cache.ok, true, 'the top-level result stays GPT-6 Luna for older readers');
-    assert.deepEqual(Object.keys(cache.models).sort(), ['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol']);
+    assert.deepEqual(Object.keys(cache.models).sort(), ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol']);
 
     // A cache written before the candidate list only knew GPT-6 Luna.
     fs.writeFileSync(cacheFile, JSON.stringify({ 'reader@example.com': { ok: true, checkedAt: Date.now() } }));
     const lunaBefore = probes('gpt-6-luna');
-    responsesReply = answers(['gpt-6-sol']);
-    assert.deepEqual(await offered(), [['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6-sol', false]]);
+    responsesReply = answers(['gpt-6.1-terra']);
+    assert.deepEqual(await offered(), [['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6.1-terra', false]]);
     assert.equal(probes('gpt-6-luna'), lunaBefore, 'a legacy Luna result is still honoured');
 
     // An expired result is checked again.
@@ -233,10 +233,10 @@ test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered o
     assert.deepEqual(await offered(), [['gpt-6-astra', false], ['gpt-5.6-luna', true]]);
     assert.equal(probes('gpt-6-luna'), lunaBefore + 1);
 
-    // Only the model that answers is added, and Luna stays the default over a working Sol.
+    // Only the model that answers is added, and Luna stays the default over a working larger model.
     fs.rmSync(cacheFile, { force: true });
-    responsesReply = answers(['gpt-6.1-sol']);
-    assert.deepEqual(await offered(), [['gpt-6-astra', false], ['gpt-5.6-luna', true], ['gpt-6.1-sol', false]]);
+    responsesReply = answers(['gpt-6.2-sol']);
+    assert.deepEqual(await offered(), [['gpt-6-astra', false], ['gpt-5.6-luna', true], ['gpt-6.2-sol', false]]);
   } finally {
     global.fetch = previousFetch;
     responsesReply = previousReply;

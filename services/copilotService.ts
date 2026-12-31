@@ -9,8 +9,7 @@ import type {
 const config = require('../config/config');
 const confidenceGuard = require('./confidenceGuard');
 const { analysisFailure } = require('./providerFailure');
-const tagGroupService = require('./tagGroupService');
-const promptPolicyService = require('./promptPolicyService');
+const { externalDataText, filingPrompt } = require('./filingPrompt');
 const fs = require('fs').promises;
 const os = require('os');
 const path = require('path');
@@ -230,9 +229,12 @@ class CopilotService {
 
   async analyzeDocument(
     content: string,
-    existingTags: string[] = [],
+    tags: string[] = [],
     correspondents: string[] = [],
-    documentTypes: string[] = []
+    documentTypes: string[] = [],
+    _id?: unknown,
+    customPrompt: string | null = null,
+    options: { externalApiData?: unknown } = {}
   ) {
     let client: CopilotClient | undefined;
     let session: CopilotSession | undefined;
@@ -249,7 +251,10 @@ class CopilotService {
       });
       session.on('assistant.usage', (event) => { usage = event.data; });
 
-      const prompt = confidenceGuard.appendConfidencePrompt(`${promptPolicyService.configuredPrompt()}\n\n${config.mustHavePrompt}\n${tagGroupService.promptContract()}\nExisting tags: ${existingTags.join(', ')}\nExisting correspondents: ${correspondents.join(', ')}\nExisting document types: ${documentTypes.join(', ')}\n\nDocument OCR:\n${content}`);
+      const { system } = await filingPrompt({ tags, correspondents, documentTypes }, {
+        customPrompt, externalData: externalDataText(options.externalApiData), listAll: true
+      });
+      const prompt = `${system}\n\nDocument OCR:\n${content}`;
       const response = await session.sendAndWait({ prompt }, Number(config.copilot.timeoutMs));
       const document = confidenceGuard.annotateHeldFields(parseStructuredResponse(response?.data?.content));
       const promptTokens = usage?.inputTokens || 0;

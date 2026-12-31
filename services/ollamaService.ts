@@ -3,11 +3,12 @@ const config = require('../config/config');
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
+const { answerContract, existingNames, knownCustomFields } = require('./filingPrompt');
 const { normalizeProvider } = require('./providerCatalogService');
 const { analysisFailure } = require('./providerFailure');
+type ArchiveNames = import('./filingPrompt').ArchiveNames;
 type AnalysisOptions = { externalApiData?: unknown };
 type JsonSchema = Record<string, unknown>;
-type NamedValue = string | { name: string };
 type OllamaResponseData = {
     response?: string | { tags?: unknown; correspondent?: unknown; title?: unknown; document_date?: unknown; document_type?: unknown; language?: unknown; custom_fields?: unknown };
     prompt_eval_count?: number;
@@ -131,42 +132,9 @@ class OllamaService {
                 }
             }
 
-            // Build prompt
-            let prompt;
-            if (!customPrompt) {
-                prompt = this._buildPrompt(content, existingTags, existingCorrespondentList, existingDocumentTypesList, validatedExternalApiData);
-            } else {
-                // Parse CUSTOM_FIELDS for custom prompt
-                let customFieldsObj;
-                try {
-                    customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-                } catch (error) {
-                    console.error('Failed to parse CUSTOM_FIELDS:', error);
-                    customFieldsObj = { custom_fields: [] };
-                }
-
-                const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-                customFieldsObj.custom_fields.forEach((field: { value: string }, index: number) => {
-                    customFieldsTemplate[index] = {
-                        field_name: field.value,
-                        value: "Fill in the value based on your analysis"
-                    };
-                });
-
-                const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-                    .split('\n')
-                    .map(line => '    ' + line)
-                    .join('\n');
-
-                prompt = customPrompt + '\n\n' + config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr) + "\n\n" + tagGroupService.promptContract() + "\n\n" + JSON.stringify(content);
-                console.log('[DEBUG] Ollama Service started with custom prompt');
-            }
-
-            // Generate custom fields for the prompt
-            const customFieldsStr = this._generateCustomFieldsTemplate();
-
-            // Generate system prompt
-            const systemPrompt = this._generateSystemPrompt(customFieldsStr);
+            const names = { tags: existingTags, correspondents: existingCorrespondentList, documentTypes: existingDocumentTypesList };
+            const prompt = await this._buildPrompt(content, names, validatedExternalApiData, customPrompt);
+            const systemPrompt = RestrictionPromptService.replacePlaceholders(this._generateSystemPrompt(), names.tags, names.correspondents);
 
             const numCtx = this._calculateNumCtx(this._calculatePromptTokenCount(prompt + systemPrompt), RESPONSE_TOKENS);
 
@@ -252,105 +220,18 @@ class OllamaService {
         return content;
     }
 
-    /**
-     * Build prompt from content and existing data
-     * @param {string} content - Document content
-     * @param {Array} existingTags - List of existing tags
-     * @param {Array} existingCorrespondent - List of existing correspondents
-     * @param {Array} existingDocumentTypes - List of existing document types
-     * @returns {string} Formatted prompt
-     */
-    _buildPrompt(content: string, existingTags: string[] = [], existingCorrespondent: NamedValue[] = [], existingDocumentTypes: NamedValue[] = [], externalApiData: string | null = null) {
-        let systemPrompt;
-
-        // Validate that existingCorrespondent is an array and handle if it's not
-        const correspondentList = Array.isArray(existingCorrespondent)
-            ? existingCorrespondent
-            : [];
-
-        // Parse CUSTOM_FIELDS from environment variable
-        let customFieldsObj;
-        try {
-            customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-        } catch (error) {
-            console.error('Failed to parse CUSTOM_FIELDS:', error);
-            customFieldsObj = { custom_fields: [] };
-        }
-
-        // Generate custom fields template for the prompt
-        const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-        customFieldsObj.custom_fields.forEach((field: { value: string }, index: number) => {
-            customFieldsTemplate[index] = {
-                field_name: field.value,
-                value: "Fill in the value based on your analysis"
-            };
-        });
-
-        // Convert template to string for replacement and wrap in custom_fields
-        const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-            .split('\n')
-            .map(line => '    ' + line)  // Add proper indentation
-            .join('\n');
-
-        // Get system prompt based on configuration
-        if (config.useExistingData === 'yes' && config.restrictToExistingTags === 'no' && config.restrictToExistingCorrespondents === 'no') {
-            // Format existing tags
-            const existingTagsList = existingTags.join(', ');
-
-            // Format existing correspondents - handle both array of objects and array of strings
-            const existingCorrespondentList = correspondentList
-                .filter(Boolean)  // Remove any null/undefined entries
-                .map(correspondent => {
-                    if (typeof correspondent === 'string') return correspondent;
-                    return correspondent?.name || '';
-                })
-                .filter(name => name.length > 0)  // Remove empty strings
-                .join(', ');
-
-            // Format existing document types - handle both array of objects and array of strings
-            const existingDocumentTypesList = existingDocumentTypes
-                .filter(Boolean)  // Remove any null/undefined entries
-                .map(docType => {
-                    if (typeof docType === 'string') return docType;
-                    return docType?.name || '';
-                })
-                .filter(name => name.length > 0)  // Remove empty strings
-                .join(', ');
-
-            systemPrompt = `
-            Pre-existing tags: ${existingTagsList}\n\n
-            Pre-existing correspondents: ${existingCorrespondentList}\n\n
-            Pre-existing document types: ${existingDocumentTypesList}\n\n
-            ` + config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-        } else {
-            systemPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-        }
-
-        // Process placeholder replacements in system prompt
-        systemPrompt = RestrictionPromptService.processRestrictionsInPrompt(
-            systemPrompt,
-            existingTags,
-            correspondentList,
-            existingDocumentTypes,
-            config
-        );
-
-        // Include validated external API data if available
-        if (externalApiData) {
-            systemPrompt += `\n\nAdditional context from external API:\n${externalApiData}`;
-        }
-
-        if (process.env.USE_PROMPT_TAGS === 'yes') {
-            systemPrompt = `
-            Take these tags and try to match one or more to the document content.\n\n
-            ` + config.specialPromptPreDefinedTags;
-        }
-        if (tagGroupService.promptContract() && !systemPrompt.includes('CONTROLLED TAGGING:')) systemPrompt += `\n\n${tagGroupService.promptContract()}`;
-
-        return `${systemPrompt}
-        ${JSON.stringify(content)}
-        `;
+    /** What the model has to know about the archive, followed by the document. */
+    async _buildPrompt(content: string, names: ArchiveNames, externalApiData: string | null = null, customPrompt: string | null = null) {
+        const contract = tagGroupService.promptContract();
+        const parts = process.env.USE_PROMPT_TAGS === 'yes'
+            ? [`Take these tags and try to match one or more to the document content.\n\n${config.specialPromptPreDefinedTags}`]
+            : [
+                existingNames(names),
+                (await knownCustomFields()).prompt,
+                answerContract(),
+                externalApiData && `Additional context from external API:\n${externalApiData}`
+            ];
+        return [customPrompt, ...parts, contract, JSON.stringify(content)].filter(Boolean).join('\n\n');
     }
 
     /**
@@ -383,62 +264,19 @@ class OllamaService {
     }
 
     /**
-     * Generate custom fields template for prompts
-     * @returns {string} Custom fields template as a string
-     */
-    _generateCustomFieldsTemplate() {
-        let customFieldsObj;
-        try {
-            customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-        } catch (error) {
-            console.error('Failed to parse CUSTOM_FIELDS:', error);
-            customFieldsObj = { custom_fields: [] };
-        }
-
-        // Generate custom fields template for the prompt
-        const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-        customFieldsObj.custom_fields.forEach((field: { value: string }, index: number) => {
-            customFieldsTemplate[index] = {
-                field_name: field.value,
-                value: "Fill in the value based on your analysis"
-            };
-        });
-
-        // Convert template to string for replacement and wrap in custom_fields
-        return '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-            .split('\n')
-            .map(line => '    ' + line)  // Add proper indentation
-            .join('\n');
-    }
-
-    /**
      * Generate system prompt for document analysis
-     * @param {string} customFieldsStr - Custom fields as a string
      * @returns {string} System prompt
      */
-    _generateSystemPrompt(customFieldsStr: string) {
-        const systemPromptTemplate = `${promptPolicyService.configuredPrompt()}
+    _generateSystemPrompt() {
+        return `${promptPolicyService.configuredPrompt()}
 
             YOU MUSTNOT: Ask for additional information or clarification, or ask questions about the document, or ask for additional context.
             YOU MUSTNOT: Return a response without the desired JSON format.
-            YOU MUST: Return the result EXCLUSIVELY as a JSON object. The Tags, Title and Document_Type MUST be in the language that is used in the document.:
-            IMPORTANT: The custom_fields are optional and can be left out if not needed, only try to fill out the values if you find a matching information in the document.
-            Do not change the value of field_name, only fill out the values. If the field is about money only add the number without currency and always use a . for decimal places.
-            {
-                "title": "xxxxx",
-                "correspondent": "xxxxxxxx",
-                "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
-                "document_type": "Invoice/Contract/...",
-                "document_date": "YYYY-MM-DD",
-                "language": "en/de/es/...",
-                %CUSTOMFIELDS%
-            }
+            YOU MUST: Use exactly this format.
+            ${answerContract()}
             ALWAYS USE THE INFORMATION TO FILL OUT THE JSON OBJECT. DO NOT ASK BACK QUESTIONS.
             ${tagGroupService.promptContract()}
         `;
-
-        return systemPromptTemplate.replace('%CUSTOMFIELDS%', customFieldsStr);
     }
 
     /**

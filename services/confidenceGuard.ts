@@ -6,8 +6,7 @@
 // and flags low-confidence fields for human review.
 //
 // The provider services share this module so the threshold and "held for
-// review" rules stay consistent across openaiService, customService, and
-// azureService.
+// review" rules stay the same for all of them.
 
 declare namespace confidenceGuard {
   type ConfidenceField =

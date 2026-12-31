@@ -5,19 +5,15 @@ const {
 } = require('./serviceUtils');
 const OpenAI = require('openai');
 const config = require('../config/config');
-const RestrictionPromptService = require('./restrictionPromptService');
-const tagGroupService = require('./tagGroupService');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
 const confidenceGuard = require('./confidenceGuard');
 const { analysisFailure } = require('./providerFailure');
-const promptPolicyService = require('./promptPolicyService');
-const customFieldsService = require('./customFieldsService');
+const { filingPrompt } = require('./filingPrompt');
 const openaiBatchService = require('./openaiBatchService');
 const { ProviderAdapter } = require('./providerAdapter');
 const { isOpenAIReasoningModel, openAIReasoningEffort } = require('./openaiModelParameters');
 type AnalysisOptions = { externalApiData?: unknown };
-type CustomField = { value: string };
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 class OpenAIService extends ProviderAdapter {
@@ -43,6 +39,11 @@ class OpenAIService extends ProviderAdapter {
 
   modelMetadata() {
     return { id: config.aiModel || '', contextWindow: Number(config.tokenLimit || 0), supportsImages: true };
+  }
+
+  /** The model of the provider this service is running for. */
+  configuredModel(): string {
+    return normalizeProvider(config.aiProvider) === 'openrouter' ? config.openrouter.model : config.openai.model;
   }
 
   reset() {
@@ -100,9 +101,6 @@ class OpenAIService extends ProviderAdapter {
       // Handle thumbnail caching
       const { thumbnailAvailable, thumbnailData } = await loadThumbnail(id);
 
-      // Format existing tags
-      const existingTagsList = existingTags.join(', ');
-
       // Get external API data if available and validate it
       const externalApiData = options.externalApiData ?? null;
       let validatedExternalApiData = null;
@@ -117,105 +115,14 @@ class OpenAIService extends ProviderAdapter {
         }
       }
 
-      let systemPrompt = '';
-      let systemPromptExtra = '';
-      let promptTags = '';
-      const configuredPrompt = promptPolicyService.configuredPrompt(customPrompt);
       const provider = normalizeProvider(config.aiProvider);
-      const model = provider === 'openrouter'
-        ? config.openrouter.model
-        : config.openai.model || process.env.OPENAI_MODEL;
-
-      // Parse CUSTOM_FIELDS from environment variable
-      let customFieldsObj;
-      try {
-        customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-      } catch (error) {
-        console.error('Failed to parse CUSTOM_FIELDS:', error);
-        customFieldsObj = { custom_fields: [] };
-      }
-
-      // Generate custom fields template for the prompt
-      const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-      customFieldsObj.custom_fields.forEach((field: CustomField, index: number) => {
-        customFieldsTemplate[index] = {
-          field_name: field.value,
-          value: "Fill in the value based on your analysis"
-        };
-      });
-
-      // Convert template to string for replacement and wrap in custom_fields
-      const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-        .split('\n')
-        .map(line => '    ' + line)  // Add proper indentation
-        .join('\n');
-      const requiredPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-
-      // Discover live custom fields from Paperless and append a JSON
-      // description block. Falls back to the static env-var list when
-      // the discovery call fails (e.g. unauthenticated or offline).
-      let liveFieldList = [];
-      try {
-        liveFieldList = await customFieldsService.listFields();
-      } catch (error) {
-        console.warn('[WARN] Custom field discovery failed:', errorMessage(error));
-      }
-      if (liveFieldList.length > 0) {
-        const liveBlock = customFieldsService.formatForPrompt(liveFieldList);
-        systemPromptExtra = `\n\nKnown custom fields (from Paperless, with type info):\n${liveBlock}\n\nUse these field names exactly when populating custom_fields. Drop fields whose declared type does not match the value.`;
-      }
-
-      // Get system prompt and model
-      if (config.useExistingData === 'yes' && config.restrictToExistingTags === 'no' && config.restrictToExistingCorrespondents === 'no') {
-        systemPrompt = `
-        Pre-existing tags: ${existingTagsList}\n\n
-        Pre-existing correspondents: ${existingCorrespondentList}\n\n
-        Pre-existing document types: ${existingDocumentTypesList.join(', ')}\n\n
-        ` + configuredPrompt + '\n\n' + requiredPrompt;
-        promptTags = '';
-      } else {
-        systemPrompt = configuredPrompt + '\n\n' + requiredPrompt;
-        promptTags = '';
-      }
-
-      // Process placeholder replacements in system prompt
-      systemPrompt = RestrictionPromptService.processRestrictionsInPrompt(
-        systemPrompt,
-        existingTags,
-        existingCorrespondentList,
-        config
+      const model = this.configuredModel();
+      const { system: systemPrompt } = await filingPrompt(
+        { tags: existingTags, correspondents: existingCorrespondentList, documentTypes: existingDocumentTypesList },
+        { customPrompt, externalData: validatedExternalApiData }
       );
 
-      // Include validated external API data if available
-      if (validatedExternalApiData) {
-        systemPrompt += `\n\nAdditional context from external API:\n${validatedExternalApiData}`;
-      }
-
-      if (process.env.USE_PROMPT_TAGS === 'yes') {
-        promptTags = process.env.PROMPT_TAGS || '';
-        systemPrompt = `
-        Take these tags and try to match one or more to the document content.\n\n
-        ` + configuredPrompt + '\n\n' + config.specialPromptPreDefinedTags;
-      }
-
-      if (tagGroupService.promptContract() && !systemPrompt.includes('CONTROLLED TAGGING:')) systemPrompt += `\n\n${tagGroupService.promptContract()}`;
-
-      // Append the confidence-scoring contract so the model returns per-field
-      // scores that the guardrails module can compare against the threshold.
-      systemPrompt = confidenceGuard.appendConfidencePrompt(systemPrompt);
-
-      // Append the discovered custom field list, if any.
-      if (systemPromptExtra) {
-        systemPrompt += systemPromptExtra;
-      }
-
-      // Calculate tokens AFTER all prompt modifications are complete
-      const totalPromptTokens = await calculateTotalPromptTokens(
-        systemPrompt,
-        process.env.USE_PROMPT_TAGS === 'yes' ? [promptTags] : [],
-        model
-      );
+      const totalPromptTokens = await calculateTotalPromptTokens(systemPrompt, [], model);
 
       const maxTokens = Number(config.tokenLimit);
       const reservedTokens = totalPromptTokens + Number(config.responseTokens);
@@ -335,11 +242,11 @@ class OpenAIService extends ProviderAdapter {
       : String(apiData);
 
     // Calculate tokens for the data
-    const dataTokens = await calculateTokens(dataString, process.env.OPENAI_MODEL);
+    const dataTokens = await calculateTokens(dataString, this.configuredModel());
 
     if (dataTokens > maxTokens) {
       console.warn(`[WARNING] External API data (${dataTokens} tokens) exceeds limit (${maxTokens}), truncating`);
-      return await truncateToTokenLimit(dataString, maxTokens, process.env.OPENAI_MODEL);
+      return await truncateToTokenLimit(dataString, maxTokens, this.configuredModel());
     }
 
     console.log(`[DEBUG] External API data validated: ${dataTokens} tokens`);
@@ -378,7 +285,7 @@ class OpenAIService extends ProviderAdapter {
 
       // Truncate content if necessary
       const truncatedContent = await truncateToTokenLimit(content, availableTokens);
-      const model = process.env.OPENAI_MODEL || config.openai.model || '';
+      const model = this.configuredModel();
       // Make API request
       const responsePayload: Record<string, unknown> = {
         model,
@@ -460,7 +367,7 @@ class OpenAIService extends ProviderAdapter {
         throw new Error('OpenAI client not initialized - missing API key');
       }
 
-      const model = process.env.OPENAI_MODEL || config.openai.model;
+      const model = this.configuredModel();
 
       const response = await this.client.chat.completions.create({
         model: model,
@@ -479,7 +386,7 @@ class OpenAIService extends ProviderAdapter {
 
       return response.choices[0].message.content;
     } catch (error) {
-      console.error('Error generating text with OpenAI:', error);
+      console.error('Error generating text with OpenAI:', errorMessage(error));
       throw error;
     }
   }
@@ -492,22 +399,23 @@ class OpenAIService extends ProviderAdapter {
       if (!this.client) {
         throw new Error('OpenAI client not initialized - missing API key');
       }
+      const model = this.configuredModel();
       const response = await this.client.chat.completions.create({
-        model: process.env.OPENAI_MODEL,
+        model,
         messages: [
           {
             role: "user",
             content: "Test"
           }
         ],
-        ...(isOpenAIReasoningModel(process.env.OPENAI_MODEL) ? {} : { temperature: 0.7 })
+        ...(isOpenAIReasoningModel(model) ? {} : { temperature: 0.7 })
       });
       if (!response?.choices?.[0]?.message?.content) {
         throw new Error('Invalid API response structure');
       }
-      return { status: 'ok', model: process.env.OPENAI_MODEL };
+      return { status: 'ok', model };
     } catch (error) {
-      console.error('Error checking OpenAI status:', error);
+      console.error('Error checking OpenAI status:', errorMessage(error));
       return { status: 'error', error: errorMessage(error) };
     }
   }
