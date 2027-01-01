@@ -21,7 +21,7 @@ a fake one in `fake-ai.mjs`; no key and no request leaves the machine.
 
 The checks need a current version with pull request #85. Until that is in `main`, CI merges it into
 its checkout first; do the same on your machine:
-`git merge 622944c271869d0fe5b5c3235cb009e24be43315` on a branch you throw away.
+`git merge 74018dd85643344e82e2c56d57ce47f8744bdb37` on a branch you throw away.
 
 ```bash
 docker compose -f docker-compose.e2e.yml up -d --wait paperless-ngx

@@ -11,8 +11,10 @@ on:
       - 'contracts/connection.ts'
       - 'models/document.ts'
       - 'services/connectionQuestion.ts'
+      - 'services/dataDirectory.ts'
       - 'services/filingRules.ts'
       - 'services/paperlessConnection.ts'
+      - 'services/retiredCredentials.ts'
       - 'Dockerfile'
       - 'scripts/single-writer.js'
       - 'scripts/start-production.js'
@@ -48,9 +50,9 @@ jobs:
       - name: Add pull request #85 while it is not in main
         run: |
           [ ! -e services/paperlessConnection.ts ] || { echo "It is there already."; exit 0; }
-          git fetch -q --no-tags origin 622944c271869d0fe5b5c3235cb009e24be43315
+          git fetch -q --no-tags origin 74018dd85643344e82e2c56d57ce47f8744bdb37
           git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit FETCH_HEAD
-          echo "::notice::Checked together with pull request #85 at 622944c."
+          echo "::notice::Checked together with pull request #85 at 74018dd."
 
       - name: Build with the pinned compiler
         run: |
@@ -109,9 +111,9 @@ jobs:
       - name: Add pull request #85 while it is not in main
         run: |
           [ ! -e services/paperlessConnection.ts ] || { echo "It is there already."; exit 0; }
-          git fetch -q --no-tags origin 622944c271869d0fe5b5c3235cb009e24be43315
+          git fetch -q --no-tags origin 74018dd85643344e82e2c56d57ce47f8744bdb37
           git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit FETCH_HEAD
-          echo "::notice::Checked together with pull request #85 at 622944c."
+          echo "::notice::Checked together with pull request #85 at 74018dd."
 
       - name: Set up Node
         uses: actions/setup-node@v7
