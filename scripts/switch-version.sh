@@ -20,8 +20,10 @@ refuse() { echo "$1 Nothing was changed." >&2; exit 1; }
 
 # .env gets both settings in one step: the whole new file is written and checked next to it, and
 # then takes its place at once. So .env is always either the old or the new one.
+# Its name is a new one each time, and only this one file is ever deleted again.
 settings=$(readlink -f .env 2>/dev/null) || settings=$PWD/.env
-draft=$settings.switch
+draft=
+drop_draft() { [ -z "$draft" ] || rm -f "$draft"; draft=; }
 others() { sed -e '/^COMPOSE_FILE=/d' -e '/^TAGVICO_SOURCE=/d' "$1"; }
 holds() {
   one=$(sed -n 's/^COMPOSE_FILE=//p' "$1") && two=$(sed -n 's/^TAGVICO_SOURCE=//p' "$1") && [ "$one" = "$2" ] && [ "$two" = "$3" ]
@@ -32,8 +34,8 @@ access() { ls -ldn "$1" | awk '{ print $1, $3, $4 }'; }
 # Every other line stays, and so do the owner and the permissions.
 draft_settings() {
   [ ! -L "$settings" ] && { [ -f "$settings" ] || [ ! -e "$settings" ]; } || return 1
-  rm -f "$draft" || return 1
-  if [ -f "$settings" ]; then from=$settings; cp -p "$settings" "$draft"; else from=/dev/null; (umask 077 && : > "$draft"); fi || return 1
+  draft=$(mktemp "$settings.XXXXXX") || return 1
+  if [ -f "$settings" ]; then from=$settings; cp -p "$settings" "$draft" || return 1; else from=/dev/null; fi
   files_=$1 source_=$2 awk '!/^(COMPOSE_FILE|TAGVICO_SOURCE)=/ { print }
     END { if (ENVIRON["files_"] != "") print "COMPOSE_FILE=" ENVIRON["files_"]; if (ENVIRON["source_"] != "") print "TAGVICO_SOURCE=" ENVIRON["source_"] }' "$from" > "$draft" || return 1
   old_lines=$(others "$from") && new_lines=$(others "$draft") && [ "$old_lines" = "$new_lines" ] && holds "$draft" "$1" "$2" || return 1
@@ -68,9 +70,28 @@ for_version() {
 name_of() { if [ "$1" = blood ]; then echo "the Blood version (pre-alpha)"; else echo "the current version"; fi; }
 container() { for_version "$1" ps -aq "$service"; }
 
-# Where the data folder really is: "volume <name>" or "bind <path>"; empty when it is on neither.
+# The data folder of a container, understood the way both versions understand TAGVICO_DATA_DIR:
+# without spaces at the ends, from the working folder, and "data" when it is empty.
+folder_of() {
+  docker inspect -f '{{.Config.WorkingDir}}{{range .Config.Env}}{{println}}{{.}}{{end}}' "$1" | awk '
+    NR == 1 { at = $0; next }
+    sub(/^TAGVICO_DATA_DIR=/, "") { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); dir = $0 }
+    END {
+      if (dir == "") dir = "data"
+      if (dir !~ /^\//) dir = at "/" dir
+      count = split(dir, parts, "/")
+      for (i = 1; i <= count; i++) {
+        if (parts[i] == "..") { if (kept > 0) kept-- } else if (parts[i] != "" && parts[i] != ".") names[++kept] = parts[i]
+      }
+      for (i = 1; i <= kept; i++) whole = whole "/" names[i]
+      if (NR > 0) print (whole == "" ? "/" : whole)
+    }'
+}
+# Where that folder really is: "volume <name>" or "bind <path>"; empty when it is on neither.
 storage() {
-  docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$folder\"}}{{.Type}} {{if .Name}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}" "$1"
+  inside=$(folder_of "$1") && [ -n "$inside" ] || return 1
+  docker inspect -f '{{range .Mounts}}{{.Destination}}|{{.Type}} {{if .Name}}{{.Name}}{{else}}{{.Source}}{{end}}{{println}}{{end}}' "$1" |
+    inside=$inside awk 'index($0, ENVIRON["inside"] "|") == 1 { print substr($0, length(ENVIRON["inside"]) + 2) }'
 }
 
 # Waits until the right version answers inside its container. Gives up early when it keeps ending.
@@ -95,7 +116,7 @@ undo() {
   set +e
   echo "$1 Going back to $(name_of "$now")." >&2
   [ -z "${copying:-}" ] || rm -rf "$copying"
-  rm -f "$draft"
+  drop_draft
   case "$before" in
     running)
       if for_version "$now" up -d "$service" >&2 && healthy "$now"; then
@@ -133,13 +154,18 @@ change_to() {
     case "$own" in *:*) keep=$own ;; compose.y*ml | docker-compose.y*ml) keep= ;; *) keep=$own ;; esac
   fi
   for_version node config -q && for_version blood config -q || refuse "Docker Compose cannot use these files."
+  # Two changes at the same time would take the container away from each other.
+  if command -v flock >/dev/null 2>&1; then
+    exec 9< "${own%%:*}"
+    flock -n -E 75 9 2>/dev/null || [ $? != 75 ] || refuse "Somebody is changing the version right now."
+  fi
   id=$(container "$now") || refuse "Docker could not say whether Tagvico runs."
   case "$id" in *"
 "*) refuse "There is more than one $service container." ;; esac
   # Better now than after Tagvico was stopped.
-  trap 'rm -f "$draft"; exit 1' INT TERM HUP
-  draft_settings "$keep" "$from_source" || { rm -f "$draft"; refuse "The setting in $settings could not be prepared. You need to be its owner and to have some free disk space."; }
-  rm -f "$draft"
+  trap 'drop_draft; exit 1' INT TERM HUP
+  draft_settings "$keep" "$from_source" || { drop_draft; refuse "The setting in $settings could not be prepared. You need to be its owner and to have some free disk space."; }
+  drop_draft
   trap - INT TERM HUP
   if [ "$target" = node ] && question && ! waits_too; then refuse "$unanswered"; fi
   # This takes minutes the first time, and Tagvico goes on running meanwhile.
@@ -157,8 +183,7 @@ change_to() {
     for_version "$now" up --no-start --no-deps "$service" || undo "The place of your data could not be found."
     id=$(container "$now") && [ -n "$id" ] || undo "The place of your data could not be found."
   fi
-  folder=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | sed -n 's/^TAGVICO_DATA_DIR=//p') || folder=
-  folder=${folder:-/app/data}
+  folder=$(folder_of "$id") || folder=
   place=$(storage "$id") || place=
   [ -n "$place" ] || undo "The data folder $folder is not on a volume of its own, so it could get lost."
   [ "$before" != running ] || for_version "$now" stop "$service" || undo "Tagvico could not be stopped."
@@ -166,8 +191,7 @@ change_to() {
   if [ "$target" = node ] && question && ! waits_too; then undo "$unanswered"; fi
 
   if [ "$target" = blood ]; then
-    copying=tagvico-backup-$(date +%Y%m%d-%H%M%S)
-    (umask 077 && mkdir "$copying") || { copying=; undo "The folder for a copy of your data could not be made."; }
+    copying=$(mktemp -d "tagvico-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX") || { copying=; undo "The folder for a copy of your data could not be made."; }
     (umask 077 && docker cp "$id:$folder" - > "$copying/data.tar") || undo "Your data could not be copied."
     names=$(tar -tf "$copying/data.tar" 2>/dev/null) || undo "The copy of your data is not complete."
     printf '%s\n' "$names" | grep -q '/documents\.db$' || undo "There is no Tagvico data on $place. Start the current version once, or run this in the folder of your installation."
@@ -190,6 +214,7 @@ change_to() {
   draft_settings "$keep" "$from_source" || undo "The setting in .env could not be prepared."
   trap '' INT TERM HUP
   mv -f "$draft" "$settings" || holds "$settings" "$keep" "$from_source" || undo "The setting in .env could not be saved."
+  drop_draft
   trap - INT TERM HUP
 }
 
