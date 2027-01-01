@@ -223,15 +223,22 @@ const SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},
 /// The schema with the language as the first field, unless a person wrote their own instructions.
 /// Ollama writes the fields in this order. A small model that has just written "de" also writes the
 /// title and the tags in German, even when a person asked for another language.
-fn schema(own_instructions: bool) -> str {
-    if own_instructions { return SCHEMA }
-    let language = r#""language":{"type":"string"},"#
-    let title = r#""title":{"type":"string"},"#
-    SCHEMA.replace(language, "").replace(title, "$language$title")
+fn schema(own_instructions: bool) -> std.json.Value {
+    let whole = tagvico.js.parse(SCHEMA) ?? return tagvico.js.text("json")
+    if own_instructions { return whole }
+    let fields = tagvico.js.get(whole, "properties")
+    let sorted = std.json.object()
+    sorted.push("language", tagvico.js.get(fields, "language"))
+    for k in tagvico.js.keys(fields) { if !(k == "language") { sorted.push(k, tagvico.js.get(fields, k)) } }
+    let out = std.json.object()
+    out.push("type", tagvico.js.get(whole, "type"))
+    out.push("properties", sorted.finish())
+    out.push("required", tagvico.js.get(whole, "required"))
+    out.finish()
 }
 
 fn has_own_instructions(c: tagvico.conf.Conf) -> bool needs { tagvico.conf.Boot } {
-    !c.get("SYSTEM_PROMPT").trim().is_empty() || !c.or("CUSTOM_PROMPT", c.get("TAGVICO_CUSTOM_PROMPT")).trim().is_empty()
+    !c.get("SYSTEM_PROMPT").is_empty() || !c.or("CUSTOM_PROMPT", c.get("TAGVICO_CUSTOM_PROMPT")).is_empty()
 }
 
 /// The context for a request of `tokens`, in steps, because Ollama loads the model again whenever
@@ -258,7 +265,7 @@ fn ask_ollama(c: tagvico.conf.Conf, m: Model, system: str, text: str) -> (str, s
     // Half an hour: without a graphics card a long document takes many minutes.
     let r = post(m, "${m.base[0..m.base.len() - 3]}/api/generate", tagvico.js.obj([
         ("model", tagvico.js.text(m.name)), ("system", tagvico.js.text(system)), ("prompt", tagvico.js.text(text)), ("stream", tagvico.js.yes(false)),
-        ("think", tagvico.js.yes(false)), ("format", tagvico.js.parse(schema(has_own_instructions(c))) ?? tagvico.js.text("json")),
+        ("think", tagvico.js.yes(false)), ("format", schema(has_own_instructions(c))),
         ("options", tagvico.js.obj([("num_ctx", tagvico.js.num(size)), ("num_predict", tagvico.js.num(answer))]))]), 1800000)?
     let p = tagvico.js.n(r, "prompt_eval_count")
     let a = tagvico.js.n(r, "eval_count")
@@ -320,10 +327,10 @@ test "gives Ollama a context that holds the request" {
 }
 
 test "asks Ollama for the language first, unless a person wrote instructions" {
-    for (own, first) in [(false, "language"), (true, "title")] {
-        let fields = tagvico.js.keys(tagvico.js.get(tagvico.js.parse(schema(own)) ?? .Null, "properties"))
-        assert fields.len() == 8 && fields[0] == first
-    }
+    // The whole text, so that a field that moves or gets lost anywhere in it is noticed.
+    assert schema(true).encode() == (tagvico.js.parse(SCHEMA) ?? .Null).encode()
+    let want = r#"{"type":"object","properties":{"language":{"type":"string"},"title":{"type":"string"},"correspondent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"document_type":{"type":"string"},"document_date":{"type":"string"},"custom_fields":{"type":"object","additionalProperties":true},"confidence":{"type":"object","properties":{"title":{"type":"number"},"tags":{"type":"number"},"correspondent":{"type":"number"},"document_type":{"type":"number"},"document_date":{"type":"number"},"custom_fields":{"type":"number"},"owner":{"type":"number"}},"required":["title","tags","correspondent","document_type","document_date","custom_fields","owner"],"additionalProperties":false}},"required":["title","correspondent","tags","document_type","document_date","language","confidence"]}"#
+    assert schema(false).encode() == want
 }
 
 test "reads fenced answers and holds unsure fields" {

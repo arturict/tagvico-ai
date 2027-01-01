@@ -43,13 +43,18 @@ Titles and tags are meant to be in the language of the document. Small models
 need help with that, so Tagvico asks Ollama for the language of the document
 first and for the title and the tags after it.
 
-There is no setting for a fixed language. Write it in your own instructions
-instead, for example `CUSTOM_PROMPT=Write the title and the tags always in
-English.` With your own instructions (`CUSTOM_PROMPT`, `SYSTEM_PROMPT` or the
-prompt of a single request), Tagvico does not ask for the language first, because
-a small model would then ignore the language you want. If you have other
-instructions and a small model mixes languages, name the language you want in
-them.
+There is no setting for a fixed language. You can ask for one in your own
+instructions, for example `CUSTOM_PROMPT=Write the title and the tags always in
+English.` This is a wish, not a guarantee: Tagvico's own prompt still asks for
+the language of the document, and a small model does not always follow the right
+one of two rules. Check the first results in the review queue.
+
+With your own instructions, Tagvico does not ask for the language first, because
+a small model would then ignore the language you want. Your own instructions are
+`CUSTOM_PROMPT` (or the older name `TAGVICO_CUSTOM_PROMPT`, which counts when
+`CUSTOM_PROMPT` is empty), `SYSTEM_PROMPT` and the prompt of a single request. If
+your instructions are about something else and a small model mixes languages, add
+the language you want to them, for example "in the language of the document".
 
 ## Measuring a model
 

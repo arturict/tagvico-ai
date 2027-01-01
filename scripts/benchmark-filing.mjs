@@ -15,7 +15,11 @@
 //
 // The language check knows the words of the document itself and those in
 // benchmark-filing-words.mjs. A title or tag with any other word is counted as
-// "to check" and printed with a "?" for a person.
+// "to check" and printed with a "?" for a person. An answer without a title, a tag
+// or a type counts as "missing", never as right.
+//
+// Every answer is saved at once. The same command with the same --output goes on
+// after the last saved one.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -57,8 +61,12 @@ const plain = (text) => String(text || '').normalize('NFD').replace(/\p{M}/gu, '
 const isCompound = (word, known) => known(word) || Array.from(word, (_, end) => end).some((end) => end >= 3 && known(word.slice(0, end))
   && ['', 's', 'n', 'en', 'es'].some((joint) => word.startsWith(joint, end) && word.length - end - joint.length >= 3 && isCompound(word.slice(end + joint.length), known)));
 
-/** "yes", "no", or "check" when a word is unknown. Names of the sender have no language. */
+/**
+ * "yes", "no", "check" when a word is unknown, or "missing" when there is no word
+ * at all, as in an empty title or "2026". Names of the sender have no language.
+ */
 function inLanguage(text, document) {
+  if (!words(text).length) return 'missing';
   const own = new Set([...words(document.text), ...document.sender.flatMap(words)]);
   let unknown = false;
   for (const word of words(text)) {
@@ -72,17 +80,17 @@ function inLanguage(text, document) {
 }
 
 function score(document, answer, readDate) {
-  if (!answer) return { readable: false, sender: false, type: false, date: false, title: 'no', tags: 'no', typeLanguage: 'no', language: false };
+  if (!answer) return { readable: false, sender: false, type: false, date: false, title: 'missing', tags: 'missing', typeLanguage: 'missing', language: false };
   const sender = plain(answer.correspondent);
   const kind = KINDS.find(([, pattern]) => pattern.test(words(answer.document_type).join(' ')))?.[0];
-  const tags = (answer.tags || []).map((tag) => inLanguage(tag, document));
+  const tags = (answer.tags || []).map((tag) => inLanguage(tag, document)).filter((tag) => tag !== 'missing');
   return {
     readable: true,
     sender: document.sender.some((name) => ` ${sender} `.includes(` ${plain(name)} `)),
     type: document.type.includes(kind),
     date: [document.date].flat().includes(readDate(String(answer.document_date || ''))),
-    title: answer.title ? inLanguage(answer.title, document) : 'no',
-    tags: tags.includes('no') ? 'no' : tags.includes('check') ? 'check' : 'yes',
+    title: inLanguage(answer.title, document),
+    tags: ['no', 'check', 'yes'].find((found) => tags.includes(found)) || 'missing',
     typeLanguage: inLanguage(answer.document_type, document),
     language: String(answer.language || '').toLowerCase().startsWith(document.language)
   };
@@ -98,7 +106,7 @@ process.on('exit', () => fs.rmSync(dataDirectory, { recursive: true, force: true
 const require = createRequire(path.join(app, 'package.json'));
 const { parseLocalizedDate } = require('./dist/services/ocrNormalizer.js');
 
-async function measure() {
+async function measure(file) {
   const ollama = require('./dist/services/ollamaService.js');
   const { forModel } = require('./dist/services/modelGate.js');
   const only = options.only?.split(',');
@@ -108,31 +116,35 @@ async function measure() {
     console.log = console.warn = () => {};
     try { return await work(); } finally { Object.assign(console, { log, warn }); }
   };
+  const report = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { model: options.model, app, measuredAt: new Date().toISOString(), results: [] };
+  if (report.model !== options.model || report.app !== app) throw new Error(`${file} holds the answers of ${report.model} with ${report.app}. Choose another --output.`);
+  const { results } = report;
   // Loads the model and its instructions first, so that the first document is not slower than the others.
   const first = await quietly(() => forModel(() => ollama.analyzeDocument('Test', [], [], [], 'warm-up')));
   if (first.error && first.failure !== 'document') throw new Error(first.error);
-  const results = [];
   for (let run = 1; run <= Number(options.runs); run += 1) {
     for (const entry of chosen) {
+      if (results.some((result) => result.id === entry.id && result.run === run)) continue;
       const started = performance.now();
       const result = await quietly(() => forModel(() => ollama.analyzeDocument(entry.text, [], [], [], entry.id)));
       const seconds = Math.round((performance.now() - started) / 100) / 10;
       // A model that is missing or out of reach is no result. An answer that cannot be read is one.
       if (result.error && result.failure !== 'document') throw new Error(result.error);
       results.push({ id: entry.id, run, seconds, tokens: result.metrics?.completionTokens, answer: result.error ? null : result.document, error: result.error });
+      fs.writeFileSync(`${file}.part`, `${JSON.stringify(report, null, 1)}\n`);
+      fs.renameSync(`${file}.part`, file);
       process.stderr.write(`run ${run}  ${entry.id}  ${seconds} s\n`);
     }
   }
-  return { model: options.model, measuredAt: new Date().toISOString(), results };
+  return report;
 }
 
 let report;
 if (options.score) report = JSON.parse(fs.readFileSync(options.score, 'utf8'));
 else {
-  report = await measure();
-  const file = path.resolve(options.output || path.join('.local', 'benchmarks', 'filing', `${report.measuredAt.replace(/[:.]/g, '-')}.json`));
+  const file = path.resolve(options.output || path.join('.local', 'benchmarks', 'filing', `${new Date().toISOString().replace(/[:.]/g, '-')}.json`));
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(report, null, 1)}\n`);
+  report = await measure(file);
   console.log(`Saved ${file}`);
 }
 
@@ -142,15 +154,17 @@ const rows = report.results.map((result) => {
 });
 if (!options.quiet) {
   for (const { id, run, answer, error, score: points } of rows) {
-    const wrong = Object.entries(points).filter(([, value]) => value === false || value === 'no' || value === 'check').map(([name, value]) => (value === 'check' ? `${name}?` : name));
+    const wrong = Object.entries(points).filter(([, value]) => value === false || (typeof value === 'string' && value !== 'yes')).map(([name, value]) => `${name}${{ check: '?', missing: ' missing' }[value] || ''}`);
     console.log(`${id} #${run}  ${wrong.length ? `WRONG: ${wrong.join(', ')}` : 'ok'}`);
     console.log(answer ? `    ${answer.title} | ${answer.correspondent} | ${answer.document_type} | ${answer.document_date} | ${answer.tags.join(', ') || '(no tags)'}` : `    ${error}`);
   }
 }
 const count = (list, test) => `${list.filter(test).length}/${list.length}`;
 const language = (list, field) => {
-  const unknown = list.filter((row) => row.score[field] === 'check').length;
-  return count(list, (row) => row.score[field] === 'yes') + (unknown ? ` (+${unknown} to check)` : '');
+  const others = [['check', 'to check'], ['missing', 'missing']]
+    .map(([value, name]) => [list.filter((row) => row.score[field] === value).length, name])
+    .filter(([found]) => found).map(([found, name]) => `${found} ${name}`);
+  return count(list, (row) => row.score[field] === 'yes') + (others.length ? ` (${others.join(', ')})` : '');
 };
 const summary = (list) => {
   const seconds = list.map((row) => row.seconds).sort((a, b) => a - b);
@@ -158,6 +172,7 @@ const summary = (list) => {
   return {
     sender: count(list, (row) => row.score.sender), type: count(list, (row) => row.score.type), date: count(list, (row) => row.score.date),
     'title language': language(list, 'title'), 'tags language': language(list, 'tags'), 'type language': language(list, 'typeLanguage'),
+    'detected language': count(list, (row) => row.score.language),
     unreadable: count(list, (row) => !row.score.readable), 'tags per document': (tags.length / list.length).toFixed(1),
     'seconds (median)': seconds[Math.floor(seconds.length / 2)], 'seconds (slowest)': seconds.at(-1)
   };

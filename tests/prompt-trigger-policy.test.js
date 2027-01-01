@@ -34,3 +34,12 @@ test('configured prompts preserve operator control while retaining immutable saf
   assert.match(prompt, /issue, invoice or letter date/);
   assert.match(prompt, /Never use a service-period/);
 });
+
+test('the older TAGVICO_CUSTOM_PROMPT counts when CUSTOM_PROMPT is empty or only spaces', () => {
+  for (const empty of [undefined, '', ' \n ']) {
+    const env = { CUSTOM_PROMPT: empty, TAGVICO_CUSTOM_PROMPT: ' Use broad categories. ' };
+    assert.equal(promptPolicy.customInstructions(env), 'Use broad categories.');
+    assert.match(promptPolicy.configuredPrompt('', env), /Operator filing instructions:\nUse broad categories\./);
+  }
+  assert.equal(promptPolicy.customInstructions({ CUSTOM_PROMPT: 'Mine', TAGVICO_CUSTOM_PROMPT: 'Older' }), 'Mine');
+});

@@ -1,5 +1,7 @@
-// Made-up documents for scripts/benchmark-filing.mjs. Every person, company,
-// place, number and address is invented.
+// Made-up documents for scripts/benchmark-filing.mjs. The letters, people and
+// numbers are invented. The names of senders and towns are made-up words on
+// purpose: a web search for them on 1 January 2027 found no such company, school
+// or town. Names that only sound invented often exist, so search for new ones.
 //
 // - `sender`: any of these names counts, with or without the legal form.
 // - `type`: kinds that count, in any language (see KINDS in the benchmark).
@@ -90,9 +92,9 @@ Begründung der Abweichung: Die Kosten für auswärtige Verpflegung wurden auf d
 Rechtsmittel: Gegen diese Veranlagung kann innert 30 Tagen schriftlich Einsprache erhoben werden.`
   },
   {
-    id: 'de-rent-reminder-ocr', language: 'de', sender: ['Immobilien Sonnhalde', 'Immobi1ien Sonnhalde'], type: ['reminder'], date: '2026-03-16',
-    text: `lmmobilien Sonnhalde GmbH
-Immobilien Sonnhalde GmbH . Bahnh0fstrasse 20 . 9999 Musterthal
+    id: 'de-rent-reminder-ocr', language: 'de', sender: ['Immobilien Sonnquast', 'Immobi1ien Sonnquast'], type: ['reminder'], date: '2026-03-16',
+    text: `lmmobilien Sonnquast GmbH
+Immobilien Sonnquast GmbH . Bahnh0fstrasse 20 . 9999 Musterthal
 
 Musterthal, l6.03.2026
 
@@ -115,8 +117,8 @@ Mit freundl ichen Grüssen
 Verwa1tung`
   },
   {
-    id: 'de-school-trip', language: 'de', sender: ['Primarschule Lindenhof', 'Schule Lindenhof'], type: ['letter'], date: '2026-04-27',
-    text: `Primarschule Lindenhof, Musterthal
+    id: 'de-school-trip', language: 'de', sender: ['Primarschule Quarzacker', 'Schule Quarzacker'], type: ['letter'], date: '2026-04-27',
+    text: `Primarschule Quarzacker, Musterthal
 Klasse 5b
 
 27. April 2026
@@ -125,7 +127,7 @@ Klassenlager im Juni: Informationen und Anmeldung
 
 Liebe Eltern
 
-Vom 15. bis 19. Juni 2026 fährt die Klasse 5b ins Lager nach Hinterwald. Wir wandern, kochen zusammen und besuchen ein Bergwerk.
+Vom 15. bis 19. Juni 2026 fährt die Klasse 5b ins Lager nach Hintermusterwald. Wir wandern, kochen zusammen und besuchen ein Bergwerk.
 
 Kosten: CHF 160.00 pro Kind. Darin enthalten sind Reise, Unterkunft und Essen.
 Mitbringen: Schlafsack, Regenjacke, gute Schuhe, Taschenlampe.
@@ -138,8 +140,8 @@ Freundliche Grüsse
 Die Klassenlehrerin`
   },
   {
-    id: 'de-craftsman-no-date', language: 'de', sender: ['Malerei Farbklecks'], type: ['offer'], date: null,
-    text: `Malerei Farbklecks
+    id: 'de-craftsman-no-date', language: 'de', sender: ['Malerei Klecksolin'], type: ['offer'], date: null,
+    text: `Malerei Klecksolin
 Inhaber: Familie Exempel
 Werkstattgasse 8, 9999 Musterthal
 
@@ -159,13 +161,13 @@ Ausführung: nach Absprache, etwa zwei Wochen nach Ihrer Zusage.
 Diese Offerte ist drei Monate gültig.`
   },
   {
-    id: 'fr-water-bill', language: 'fr', sender: ['Services Industriels de Valmontel', 'Services Industriels Valmontel'], type: ['invoice'], date: '2026-07-02',
-    text: `Services Industriels de Valmontel
-Rue du Lavoir 7, 9980 Valmontel
+    id: 'fr-water-bill', language: 'fr', sender: ['Services Industriels de Valmorinet', 'Services Industriels Valmorinet'], type: ['invoice'], date: '2026-07-02',
+    text: `Services Industriels de Valmorinet
+Rue du Lavoir 7, 9980 Valmorinet
 
 Madame Claire Exemple
 Chemin des Tilleuls 15
-9980 Valmontel
+9980 Valmorinet
 
 Facture n° 55-20931
 Date de facture : 2 juillet 2026
@@ -181,8 +183,8 @@ Payable jusqu'au 1er août 2026.
 Votre consommation a augmenté de 12 % par rapport au trimestre précédent. Pensez à vérifier vos robinets.`
   },
   {
-    id: 'fr-home-insurance', language: 'fr', sender: ['Assurances du Lac Bleu', 'Lac Bleu'], type: ['policy', 'letter'], date: '2026-09-21',
-    text: `Assurances du Lac Bleu SA
+    id: 'fr-home-insurance', language: 'fr', sender: ['Assurances Lunavoile', 'Lunavoile'], type: ['policy', 'letter'], date: '2026-09-21',
+    text: `Assurances Lunavoile SA
 Service clientèle
 Case postale, 9981 Port-Exemple
 
@@ -190,7 +192,7 @@ Port-Exemple, le 21 septembre 2026
 
 Monsieur Luc Modèle
 Chemin des Tilleuls 9
-9980 Valmontel
+9980 Valmorinet
 
 Renouvellement de votre assurance ménage, police n° 800.412.7
 
@@ -207,11 +209,11 @@ Vous n'avez rien à faire. Si vous souhaitez résilier le contrat, votre lettre 
 Nous vous remercions de votre confiance.`
   },
   {
-    id: 'fr-dentist-reminder-ocr', language: 'fr', sender: ['Cabinet dentaire des Peupliers'], type: ['reminder'], date: '2026-02-11',
-    text: `Cab inet dentaire des Peupliers
-Cabinet dentaire des Peupl1ers, Avenue de la Gare l8, 9980 Valmontel
+    id: 'fr-dentist-reminder-ocr', language: 'fr', sender: ['Cabinet dentaire Molarive'], type: ['reminder'], date: '2026-02-11',
+    text: `Cab inet dentaire Molarive
+Cabinet dentaire Mo1arive, Avenue de la Gare l8, 9980 Valmorinet
 
-Va1montel, le 11 févr ier 2O26
+Va1morinet, le 11 févr ier 2O26
 
 PREM IER RAPPEL
 
@@ -230,13 +232,13 @@ payé entre-temps, veui11ez ne pas tenir compte de cette lettre.
 Le secrétar iat`
   },
   {
-    id: 'fr-lease', language: 'fr', sender: ['Régie Bellerive', 'Bellerive'], type: ['contract'], date: '2026-01-28',
+    id: 'fr-lease', language: 'fr', sender: ['Régie Tuilombre', 'Tuilombre'], type: ['contract'], date: '2026-01-28',
     text: `CONTRAT DE BAIL À LOYER
 
-Bailleur : Régie Bellerive Sàrl, Quai Neuf 2, 9981 Port-Exemple
+Bailleur : Régie Tuilombre Sàrl, Quai Neuf 2, 9981 Port-Exemple
 Locataire : Madame Claire Exemple
 
-1. Objet : appartement de 2,5 pièces au 3e étage, Chemin des Tilleuls 15, Valmontel, avec une cave.
+1. Objet : appartement de 2,5 pièces au 3e étage, Chemin des Tilleuls 15, Valmorinet, avec une cave.
 2. Début du bail : 1er avril 2026. Le bail est conclu pour une durée indéterminée.
 3. Loyer mensuel net CHF 1'180.00, acompte de charges CHF 140.00, total CHF 1'320.00, payable d'avance le premier de chaque mois.
 4. Garantie : trois mois de loyer net, soit CHF 3'540.00.
@@ -248,13 +250,13 @@ Fait en deux exemplaires à Port-Exemple, le 28 janvier 2026.
 Le bailleur                         La locataire`
   },
   {
-    id: 'it-phone-bill', language: 'it', sender: ['Telefonia Montechiaro'], type: ['invoice'], date: '2026-06-05',
-    text: `Telefonia Montechiaro SA
-Via della Posta 11, 9970 Montechiaro
+    id: 'it-phone-bill', language: 'it', sender: ['Telefonia Montequaderno'], type: ['invoice'], date: '2026-06-05',
+    text: `Telefonia Montequaderno SA
+Via della Posta 11, 9970 Montequaderno
 
 Egregio Signor Paolo Esempio
 Via dei Castagni 6
-9970 Montechiaro
+9970 Montequaderno
 
 Fattura n. TM-660218
 Data della fattura: 05.06.2026
@@ -271,11 +273,11 @@ Termine di pagamento: 05.07.2026
 Può pagare con la polizza di versamento allegata oppure con addebito diretto.`
   },
   {
-    id: 'it-tax-instalment', language: 'it', sender: ['Ufficio delle contribuzioni Montechiaro', 'Ufficio delle contribuzioni', 'Comune di Montechiaro', 'Comune di Montechiaro Ufficio delle contribuzioni'], type: ['tax', 'invoice'], date: '2026-03-10',
-    text: `Comune di Montechiaro
+    id: 'it-tax-instalment', language: 'it', sender: ['Ufficio delle contribuzioni Montequaderno', 'Ufficio delle contribuzioni', 'Comune di Montequaderno', 'Comune di Montequaderno Ufficio delle contribuzioni'], type: ['tax', 'invoice'], date: '2026-03-10',
+    text: `Comune di Montequaderno
 Ufficio delle contribuzioni
 
-Montechiaro, 10 marzo 2026
+Montequaderno, 10 marzo 2026
 
 Imposta comunale 2026: richiesta di acconto
 
@@ -296,9 +298,9 @@ Cordiali saluti
 Ufficio delle contribuzioni`
   },
   {
-    id: 'it-gym-contract', language: 'it', sender: ['Palestra Forza Viva', 'Forza Viva'], type: ['contract'], date: '2026-09-04',
-    text: `PALESTRA FORZA VIVA
-Via del Mulino 3, 9970 Montechiaro
+    id: 'it-gym-contract', language: 'it', sender: ['Palestra Forzarella', 'Forzarella'], type: ['contract'], date: '2026-09-04',
+    text: `PALESTRA FORZARELLA
+Via del Mulino 3, 9970 Montequaderno
 
 Contratto di abbonamento annuale
 
@@ -311,18 +313,18 @@ Tassa di iscrizione: CHF 50.00
 
 La disdetta deve arrivare per iscritto almeno due mesi prima della fine del contratto. In caso di malattia o infortunio l'abbonamento può essere sospeso con un certificato medico.
 
-Montechiaro, 04.09.2026
+Montequaderno, 04.09.2026
 
 Firma del cliente                 Firma della palestra`
   },
   {
-    id: 'en-internet-bill', language: 'en', sender: ['Larkfield Broadband'], type: ['invoice'], date: '2026-04-03',
-    text: `Larkfield Broadband Ltd
-Unit 4, Mill Yard, Larkfield XX1 1XX
+    id: 'en-internet-bill', language: 'en', sender: ['Larkfenby Broadband'], type: ['invoice'], date: '2026-04-03',
+    text: `Larkfenby Broadband Ltd
+Unit 4, Mill Yard, Larkfenby XX1 1XX
 
 Mr Tom Sample
 22 Orchard Row
-Larkfield XX1 2XX
+Larkfenby XX1 2XX
 
 Your bill for April 2026
 Bill number LB-7719034
@@ -339,15 +341,15 @@ We will collect this amount by Direct Debit on or after 17 April 2026.
 Your minimum term ends on 9 November 2026.`
   },
   {
-    id: 'en-car-insurance', language: 'en', sender: ['Harbourgate Motor Insurance', 'Harbourgate'], type: ['policy'], date: '2026-11-02',
-    text: `Harbourgate Motor Insurance
-PO Box 12, Harbourgate XX9 9XX
+    id: 'en-car-insurance', language: 'en', sender: ['Harbourquill Motor Insurance', 'Harbourquill'], type: ['policy'], date: '2026-11-02',
+    text: `Harbourquill Motor Insurance
+PO Box 12, Harbourquill XX9 9XX
 
 2 November 2026
 
 Ms Ellen Sample
 5 Chapel Lane
-Larkfield XX1 3XX
+Larkfenby XX1 3XX
 
 CERTIFICATE AND SCHEDULE OF MOTOR INSURANCE
 Policy number HG/331/80425
@@ -366,8 +368,8 @@ Annual premium including tax: £412.90
 Please check that all the details are correct and tell us about any changes within 14 days.`
   },
   {
-    id: 'en-library-reminder-vague', language: 'en', sender: ['Larkfield Community Library', 'Larkfield Library'], type: ['reminder'], date: null,
-    text: `LARKFIELD COMMUNITY LIBRARY
+    id: 'en-library-reminder-vague', language: 'en', sender: ['Larkfenby Community Library', 'Larkfenby Library'], type: ['reminder'], date: null,
+    text: `LARKFENBY COMMUNITY LIBRARY
 
 FINAL REMINDER - OVERDUE ITEMS
 
@@ -389,13 +391,13 @@ The Library Team`
 
   // Held back from here on.
   {
-    id: 'de-gas-bill-held', language: 'de', heldBack: true, sender: ['Stadtwerke Neuenfeld'], type: ['invoice'], date: '2026-02-04',
-    text: `Stadtwerke Neuenfeld GmbH
-Am Wasserturm 1, 00000 Neuenfeld
+    id: 'de-gas-bill-held', language: 'de', heldBack: true, sender: ['Stadtwerke Musterneufeld'], type: ['invoice'], date: '2026-02-04',
+    text: `Stadtwerke Musterneufeld GmbH
+Am Wasserturm 1, 00000 Musterneufeld
 
 Herrn Karl Exempel
 Gartenstraße 40
-00000 Neuenfeld
+00000 Musterneufeld
 
 Jahresabrechnung Erdgas 2025
 Rechnungs-Nr. 9002-55731
@@ -414,10 +416,10 @@ Den Betrag buchen wir am 20.02.2026 von Ihrem Konto ab.
 Ihr neuer monatlicher Abschlag ab März beträgt 105,00 EUR.`
   },
   {
-    id: 'de-employment-contract-held', language: 'de', heldBack: true, sender: ['Holzbau Tannrain', 'Tannrain'], type: ['contract'], date: '2026-06-22',
+    id: 'de-employment-contract-held', language: 'de', heldBack: true, sender: ['Holzbau Tannquist', 'Tannquist'], type: ['contract'], date: '2026-06-22',
     text: `Arbeitsvertrag
 
-zwischen Holzbau Tannrain AG, Sägeweg 2, 9998 Tannrain (Arbeitgeberin)
+zwischen Holzbau Tannquist AG, Sägeweg 2, 9998 Mustertann (Arbeitgeberin)
 und Jonas Muster, Lindenweg 3, 9999 Musterthal (Arbeitnehmer)
 
 Funktion: Zimmermann, Pensum 100 %
@@ -430,16 +432,16 @@ Kündigungsfrist nach der Probezeit: 2 Monate auf Monatsende
 
 Im Übrigen gelten das Gesetz und das Personalreglement, das der Arbeitnehmer erhalten hat.
 
-Tannrain, 22. Juni 2026
+Mustertann, 22. Juni 2026
 
 Die Arbeitgeberin                      Der Arbeitnehmer`
   },
   {
-    id: 'de-phone-reminder-ocr-held', language: 'de', heldBack: true, sender: ['Funknetz Alpina'], type: ['reminder'], date: '2026-09-23',
-    text: `Funknetz A1pina AG
-Funknetz Alpina AG, Kundenbuchhaltung, Postf ach, 9997 Seeblick
+    id: 'de-phone-reminder-ocr-held', language: 'de', heldBack: true, sender: ['Funknetz Alpquarz'], type: ['reminder'], date: '2026-09-23',
+    text: `Funknetz A1pquarz AG
+Funknetz Alpquarz AG, Kundenbuchhaltung, Postf ach, 9997 Musterseeblick
 
-Seeblick, 23. Sept ember 2O26
+Musterseeblick, 23. Sept ember 2O26
 
 Zahlungser innerung
 
@@ -460,12 +462,12 @@ Haben Sie schon bezah1t? Dann ist dieses Schreiben gegenstands1os.
 Ihr Kundend ienst`
   },
   {
-    id: 'fr-school-held', language: 'fr', heldBack: true, sender: ['École primaire du Verger', 'École du Verger'], type: ['letter'], date: '2026-08-31',
-    text: `École primaire du Verger
+    id: 'fr-school-held', language: 'fr', heldBack: true, sender: ['École primaire des Mirabelines', 'École des Mirabelines'], type: ['letter'], date: '2026-08-31',
+    text: `École primaire des Mirabelines
 Direction
-9980 Valmontel
+9980 Valmorinet
 
-Valmontel, le 31 août 2026
+Valmorinet, le 31 août 2026
 
 Réunion de parents et horaires de la cantine
 
@@ -481,8 +483,8 @@ Avec nos meilleures salutations
 La directrice`
   },
   {
-    id: 'fr-tax-held', language: 'fr', heldBack: true, sender: ['Administration fiscale de Valmontel', 'Administration fiscale', 'Commune de Valmontel', 'Commune de Valmontel Administration fiscale'], type: ['tax'], date: '2026-06-09',
-    text: `Commune de Valmontel
+    id: 'fr-tax-held', language: 'fr', heldBack: true, sender: ['Administration fiscale de Valmorinet', 'Administration fiscale', 'Commune de Valmorinet', 'Commune de Valmorinet Administration fiscale'], type: ['tax'], date: '2026-06-09',
+    text: `Commune de Valmorinet
 Administration fiscale
 
 Avis de taxation 2025
@@ -503,15 +505,15 @@ Solde en notre faveur                  CHF   402.35
 Le solde est payable jusqu'au 9 juillet 2026. Une réclamation écrite peut être déposée dans les 30 jours suivant la notification.`
   },
   {
-    id: 'it-building-insurance-held', language: 'it', heldBack: true, sender: ['Assicurazioni Tre Valli', 'Tre Valli'], type: ['policy', 'invoice'], date: '2026-12-01',
-    text: `Assicurazioni Tre Valli SA
+    id: 'it-building-insurance-held', language: 'it', heldBack: true, sender: ['Assicurazioni Trevallina', 'Trevallina'], type: ['policy', 'invoice'], date: '2026-12-01',
+    text: `Assicurazioni Trevallina SA
 Casella postale, 9971 Ponte Esempio
 
 Ponte Esempio, 1° dicembre 2026
 
 Gentile Signora Giulia Esempio
 Via dei Castagni 20
-9970 Montechiaro
+9970 Montequaderno
 
 Polizza stabili n. 27.440.118: premio 2027
 
@@ -528,9 +530,9 @@ La preghiamo di pagare l'importo entro il 31 dicembre 2026. In caso di vendita d
 Distinti saluti`
   },
   {
-    id: 'it-garage-vague-held', language: 'it', heldBack: true, sender: ['Autofficina Bellavista'], type: ['invoice', 'offer'], date: ['2026-05-08', null],
-    text: `Autofficina Be1lavista
-Autofficina Bellavista di Modello & figli, Via Cantonale 77, Montechiaro
+    id: 'it-garage-vague-held', language: 'it', heldBack: true, sender: ['Autofficina Bullonera'], type: ['invoice', 'offer'], date: ['2026-05-08', null],
+    text: `Autofficina Bu1lonera
+Autofficina Bullonera di Modello & figli, Via Cantonale 77, Montequaderno
 
 Ricevuta / conto provvis0rio
 
@@ -548,9 +550,9 @@ Importo defin itivo da confermare al ritiro.
 Pagamento in contanti o con carta.`
   },
   {
-    id: 'en-tuition-contract-held', language: 'en', heldBack: true, sender: ['Brightwater Music School', 'Brightwater'], type: ['contract', 'letter'], date: '2026-08-14',
-    text: `Brightwater Music School
-The Old Chapel, Brightwater XX4 4XX
+    id: 'en-tuition-contract-held', language: 'en', heldBack: true, sender: ['Brightquaver Music School', 'Brightquaver'], type: ['contract', 'letter'], date: '2026-08-14',
+    text: `Brightquaver Music School
+The Old Chapel, Brightquaver XX4 4XX
 
 Lesson agreement for the autumn term
 
