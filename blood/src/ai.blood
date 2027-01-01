@@ -34,14 +34,16 @@ pub fn of_conf(c: tagvico.conf.Conf) -> Model needs { tagvico.conf.Boot } fails 
     let m = match provider {
         "openai" => Model { provider, base: "https://api.openai.com/v1", key: c.get("OPENAI_API_KEY"), name: c.or("OPENAI_MODEL", "gpt-6-luna"), effort: "" }
         "openrouter" => Model { provider, base: c.or("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"), key: c.or("OPENROUTER_API_KEY", c.get("OPENAI_API_KEY")), name: c.or("OPENROUTER_MODEL", c.or("AI_MODEL", "openai/gpt-6-luna")), effort: "" }
-        "ollama" => Model { provider, base: "${tagvico.text.slashless(c.or("OLLAMA_API_URL", "http://localhost:11434"))}/v1", key: c.get("OLLAMA_API_KEY"), name: c.or("OLLAMA_MODEL", "llama3.2"), effort: "" }
+        "ollama" => Model { provider, base: "${tagvico.text.slashless(c.or("OLLAMA_API_URL", "http://localhost:11434"))}/v1", key: c.get("OLLAMA_API_KEY"), name: c.or("OLLAMA_MODEL", "qwen3.5:4b"), effort: "" }
         "ollama-cloud" => Model { provider, base: "${tagvico.text.slashless(c.or("OLLAMA_CLOUD_API_URL", "https://ollama.com"))}/v1", key: c.get("OLLAMA_CLOUD_API_KEY"), name: c.or("OLLAMA_CLOUD_MODEL", "gpt-oss:20b-cloud"), effort: "" }
-        "opencode" => Model { provider, base: c.or("OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1"), key: c.get("OPENCODE_API_KEY"), name: c.or("OPENCODE_MODEL", "deepseek-v4-flash"), effort: "" }
+        "opencode" => Model { provider, base: c.or("OPENCODE_BASE_URL", "https://opencode.ai/inference/go/openai/v1"), key: c.get("OPENCODE_API_KEY"), name: c.or("OPENCODE_MODEL", "glm-5.3-flash"), effort: "" }
         _ => Model { provider, base: c.or("COMPATIBLE_BASE_URL", c.get("CUSTOM_BASE_URL")), key: c.or("COMPATIBLE_API_KEY", c.get("CUSTOM_API_KEY")), name: c.or("COMPATIBLE_MODEL", c.get("CUSTOM_MODEL")), effort: "" }
     }
     m.base = tagvico.text.slashless(m.base)
+    // Models on Ollama think before every answer unless told not to, which takes minutes on a small
+    // machine. Filing does not need it; the current version turns it off as well.
     let effort = c.or("AI_REASONING_EFFORT", "auto")
-    if !(effort == "auto") { m.effort = effort }
+    if !(effort == "auto") { m.effort = effort } else if is_ollama(m.provider) { m.effort = "none" }
     if m.base.is_empty() { fail tagvico.Fault.bad("The AI provider has no address. Set it in Settings.") }
     if m.name.is_empty() { fail tagvico.Fault.bad("Choose an OpenAI-compatible model before processing documents") }
     m
@@ -210,7 +212,9 @@ pub fn unfence(raw: str) -> Option<std.json.Value> {
 
 /// Whether a document's preview goes along. Models on Ollama often read text only and refuse a
 /// request with an image, so they get the text alone, as in the current version.
-fn takes_picture(provider: str) -> bool { !(provider == "ollama" || provider == "ollama-cloud") }
+fn takes_picture(provider: str) -> bool { !is_ollama(provider) }
+
+fn is_ollama(provider: str) -> bool { provider == "ollama" || provider == "ollama-cloud" }
 
 fn picture(c: tagvico.conf.Conf, doc: i64) -> str needs { tagvico.net.Http, tagvico.conf.Boot } {
     let r = tagvico.net.send(tagvico.net.Call {
@@ -240,7 +244,10 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
     let parts: Vec<std.json.Value> = [tagvico.js.obj([("type", tagvico.js.text("text")), ("text", tagvico.js.text(text))])]
     let image = if takes_picture(m.provider) { picture(c, doc) } else { "" }
     if !image.is_empty() { parts.push(tagvico.js.obj([("type", tagvico.js.text("image_url")), ("image_url", tagvico.js.obj([("url", tagvico.js.text(image))]))])) }
-    let r = complete(m, [say("system", system), tagvico.js.obj([("role", tagvico.js.text("user")), ("content", tagvico.js.list(parts))])])?
+    // Small models sometimes do not find an end, and Ollama sets no limit itself. The current
+    // version sends the same one.
+    let limit: Vec<(str, std.json.Value)> = if is_ollama(m.provider) { [("max_tokens", tagvico.js.num(c.int("RESPONSE_TOKENS", 1000)))] } else { [] }
+    let r = complete(m, [say("system", system), tagvico.js.obj([("role", tagvico.js.text("user")), ("content", tagvico.js.list(parts))])], limit)?
     let raw = tagvico.js.s(message(r), "content")
     if raw.trim().is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
     let metrics = usage(r)

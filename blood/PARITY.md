@@ -21,7 +21,7 @@ pages.
 | Household profiles, roles, own Paperless tokens | works | both |
 | Chat with 13 tools, changes only after approval | works, answer arrives in one piece | both (2 of the tools) |
 | OpenAI-compatible endpoints | works | both |
-| OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services |
+| OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services; the request for Ollama was sent by hand to `qwen3.5:4b` |
 | Health, thumbnails, scripts with `x-api-key` | works | both (key: Blood by hand) |
 | One version at a time per data folder, with and without file locks | works | both, in both directions, and 120 starts at the same moment |
 | One Paperless per data folder: with another address everything stops until the owner answers | works | both, and one answer counts for both |

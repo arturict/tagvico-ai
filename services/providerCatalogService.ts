@@ -19,7 +19,7 @@ const PROVIDER_IDS = [
 /** What a new installation starts with. Saved choices always win. */
 const DEFAULT_MODELS = {
   openrouter: 'openai/gpt-6-luna',
-  ollama: 'llama3.2',
+  ollama: 'qwen3.5:4b',
   'ollama-cloud': 'gpt-oss:20b-cloud',
   // Served over Chat Completions with no data retention and without changing the
   // workspace's allowed regions (opencode.ai/v2/docs/console/go, 2026-12-31).

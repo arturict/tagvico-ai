@@ -157,6 +157,9 @@ so do not start it while the original still works.
   today. Plain HTTP in your own network works.
 - Blood calls its own cryptography and TLS unaudited. A crash inside the language stops the whole
   process; Docker starts it again.
+- **Ollama reads 4,096 tokens per request by default.** The current version asks for more when a
+  document needs it; this one cannot. Start Ollama with `OLLAMA_CONTEXT_LENGTH=16384` (needs more
+  memory), otherwise a part of a long request can be lost.
 
 ## Work on it
 

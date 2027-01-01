@@ -11,9 +11,9 @@ fn url(label: str, env: str, placeholder: str, old: str = "") -> Field { Field {
 pub fn all() -> Vec<Provider> {
     [
         Provider { id: "openrouter", name: "OpenRouter", description: "Cloud model routing with a live account catalog.", icon: "openrouter", model_env: "OPENROUTER_MODEL",
-            fields: [key("API key", "OPENROUTER_API_KEY", true), url("Base URL", "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")], suggested: ["openai/gpt-6-luna", "openai/gpt-5.4-mini", "openrouter/free"], manual: true },
+            fields: [key("API key", "OPENROUTER_API_KEY", true), url("Base URL", "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")], suggested: ["openai/gpt-6-luna", "openai/gpt-6.1-terra", "anthropic/claude-haiku-5.5", "mistralai/mistral-5-flash", "qwen/qwen4-35b-a3b", "openrouter/free"], manual: true },
         Provider { id: "openai", name: "OpenAI", description: "OpenAI with a live account model catalog.", icon: "openai", model_env: "OPENAI_MODEL",
-            fields: [key("API key", "OPENAI_API_KEY", true)], suggested: ["gpt-6-luna", "gpt-5.4-mini"], manual: true },
+            fields: [key("API key", "OPENAI_API_KEY", true)], suggested: ["gpt-6-luna", "gpt-6.1-terra"], manual: true },
         Provider { id: "compatible", name: "CLI Proxy / Compatible", description: "CLIProxyAPI, LiteLLM, vLLM and other OpenAI-compatible endpoints.", icon: "", model_env: "COMPATIBLE_MODEL",
             fields: [url("Base URL", "COMPATIBLE_BASE_URL", "http://localhost:8317/v1", "CUSTOM_BASE_URL"), key("API key (optional)", "COMPATIBLE_API_KEY", false, "CUSTOM_API_KEY")], suggested: [], manual: true },
         Provider { id: "ollama", name: "Ollama", description: "Local or remote Ollama through its OpenAI-compatible address.", icon: "ollama", model_env: "OLLAMA_MODEL",
@@ -21,7 +21,7 @@ pub fn all() -> Vec<Provider> {
         Provider { id: "ollama-cloud", name: "Ollama Cloud", description: "Ollama-hosted inference.", icon: "ollama", model_env: "OLLAMA_CLOUD_MODEL",
             fields: [url("Cloud URL", "OLLAMA_CLOUD_API_URL", "https://ollama.com"), key("API key", "OLLAMA_CLOUD_API_KEY", true)], suggested: [], manual: true },
         Provider { id: "opencode", name: "OpenCode Go", description: "OpenAI-compatible inference from OpenCode.", icon: "opencode", model_env: "OPENCODE_MODEL",
-            fields: [url("Base URL", "OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1"), key("API key", "OPENCODE_API_KEY", true)], suggested: [], manual: true },
+            fields: [url("Base URL", "OPENCODE_BASE_URL", "https://opencode.ai/inference/go/openai/v1"), key("API key", "OPENCODE_API_KEY", true)], suggested: ["glm-5.3-flash", "deepseek-v4.1-flash"], manual: true },
         Provider { id: "chatgpt", name: "ChatGPT", description: "", icon: "openai", model_env: "CHATGPT_MODEL", fields: [], suggested: [], manual: false },
         Provider { id: "copilot", name: "GitHub Copilot", description: "", icon: "github-copilot", model_env: "COPILOT_MODEL", fields: [], suggested: [], manual: false },
         Provider { id: "codex", name: "Codex", description: "", icon: "openai", model_env: "CODEX_MODEL", fields: [], suggested: [], manual: false },
