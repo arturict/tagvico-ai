@@ -339,6 +339,7 @@ test('a new bot token starts polling from offset 0 while a restart with the same
   const original = { ...config.telegram };
   const offsets = [];
   let firstPollOfRun = true;
+  let waiting = () => {};
   service.stopWatchingSettings = () => {};
   service.handleUpdate = async () => {};
   service.identifyBot = async () => {};
@@ -350,15 +351,18 @@ test('a new bot token starts polling from offset 0 while a restart with the same
       return [{ update_id: 900 }];
     }
     // Long poll: stay open until stop() aborts it.
-    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise((resolve) => {
+      signal.addEventListener('abort', resolve, { once: true });
+      waiting();
+    });
     throw new Error('aborted');
   };
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
   const restartWith = async (botToken) => {
     config.telegram.botToken = botToken;
     firstPollOfRun = true;
+    const secondPoll = new Promise((resolve) => { waiting = resolve; });
     service.start();
-    await settle();
+    await secondPoll;
     await service.stop();
   };
   try {
@@ -385,11 +389,14 @@ test('an upload waiting for OCR does not hold up questions, and messages of one 
   const service = serviceWithAllowedUser();
   service.users.set('456', { ...allowedUser, telegramId: '456' });
   const finished = [];
-  let finishUpload;
-  service.handleUpload = () => new Promise((resolve) => { finishUpload = () => { finished.push('upload'); resolve(); }; });
+  const gate = () => { let open; const opened = new Promise((resolve) => { open = resolve; }); return { open, opened }; };
+  const [ocr, slowAnswer, otherAnswered, secondAnswered] = [gate(), gate(), gate(), gate()];
+  service.handleUpload = async () => { await ocr.opened; finished.push('upload'); };
   service.handleQuestion = async (message) => {
-    if (message.text === 'slow') await new Promise((resolve) => setTimeout(resolve, 15));
+    if (message.text === 'slow') await slowAnswer.opened;
     finished.push(`${message.from.id}:${message.text}`);
+    if (message.text === 'other person') otherAnswered.open();
+    if (message.text === 'second') secondAnswered.open();
   };
   const message = (id, extra) => ({ update_id: 1, message: { message_id: 1, from: { id }, chat: { id, type: 'private' }, ...extra } });
   service.dispatch(message(123, { document: { file_id: 'file' } }));
@@ -397,9 +404,14 @@ test('an upload waiting for OCR does not hold up questions, and messages of one 
   service.dispatch(message(123, { text: 'second' }));
   service.dispatch(message(456, { text: 'other person' }));
   service.dispatch(message(789, { text: 'stranger' }));
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  finishUpload();
-  await Promise.all(service.lanes.values());
+  const lanes = [...service.lanes.values()];
+  assert.equal(lanes.length, 3, 'a stranger gets no lane');
+  // Each step waits for the one before. A message that is held up by another one never gets there.
+  await otherAnswered.opened;
+  slowAnswer.open();
+  await secondAnswered.opened;
+  ocr.open();
+  await Promise.all(lanes);
   assert.deepEqual(finished, ['456:other person', '123:slow', '123:second', 'upload']);
   assert.equal(service.lanes.size, 0);
 });
