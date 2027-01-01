@@ -6,7 +6,7 @@ import { cache } from 'react';
 import jwt from '../../../services/jwtCompat';
 import authSecret from '../../../services/authSecret';
 import { errorText } from '../../../services/safeError';
-import { assertSameConnection, bindPaperless, connectionId, connectionState } from '../../../services/paperlessConnection';
+import { assertSameConnection, assertStillConnected, bindPaperless, connectionId, connectionState } from '../../../services/paperlessConnection';
 import { CONNECTION_HEADER } from '../../../contracts/connection';
 import { getBackendConfigurationState } from './system';
 
@@ -75,7 +75,8 @@ export function readsRecords<Context = unknown>(handler: Handler<Context>): Hand
 /**
  * For every route that acts on such records, writes to Paperless or sends text
  * to a model. The request has to say for which connection it was made, in the
- * header or as `connection` in its JSON body.
+ * header or as `connection` in its JSON body. While a person has to say which
+ * Paperless this is, nothing of this happens.
  */
 export function changesRecords<Context = unknown>(handler: Handler<Context>): Handler<Context> {
   return async (request, context) => {
@@ -85,6 +86,7 @@ export function changesRecords<Context = unknown>(handler: Handler<Context>): Ha
       // The handler reads the body itself, and says what is wrong with it.
       const body = await readJsonBody<{ connection?: unknown } | null>(request.clone(), 2 * 1024 * 1024).catch(() => null);
       return await forConnection(async () => {
+        assertStillConnected();
         assertSameConnection(inHeader, body?.connection);
         return handler(request, context);
       });
