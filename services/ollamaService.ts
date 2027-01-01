@@ -130,7 +130,7 @@ class OllamaService {
             console.log(`[DEBUG] External API data: ${validatedExternalApiData ? 'included' : 'none'}`);
 
             // Call Ollama API
-            const response = await this._callOllamaAPI(prompt, systemPrompt, numCtx, this.documentAnalysisSchema);
+            const response = await this._callOllamaAPI(prompt, systemPrompt, numCtx, this._answerSchema(customPrompt));
 
             // Process response
             const parsedResponse = this._processOllamaResponse(response);
@@ -166,6 +166,19 @@ class OllamaService {
             console.error('Error truncating content:', errorMessage(error));
         }
         return content;
+    }
+
+    /**
+     * The schema for one document. Ollama writes the fields in the order of the
+     * schema. A small model that has just written "de" also writes the title and
+     * the tags in German; otherwise it often continues in the English of the
+     * prompt. Someone's own instructions may ask for another language, and a
+     * model that wrote "de" first ignores that, so they keep the old order.
+     */
+    _answerSchema(customPrompt: string | null = null): JsonSchema {
+        if (promptPolicyService.hasOwnInstructions(customPrompt)) return this.documentAnalysisSchema;
+        const { language, ...others } = this.documentAnalysisSchema.properties as JsonSchema;
+        return { ...this.documentAnalysisSchema, properties: { language, ...others } };
     }
 
     /** What the model has to know about the archive, followed by the document. */

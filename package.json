@@ -12,6 +12,7 @@
     "start:backend": "node dist/server.js",
     "start:web": "next start -p 3000",
     "auth:copilot": "node scripts/copilot-login.js",
+    "benchmark:filing": "node scripts/benchmark-filing.mjs",
     "benchmark:ollama": "node scripts/benchmark-ollama-models.mjs",
     "dev": "next dev -p 3000",
     "dev:backend": "pnpm run build:backend && nodemon --watch services --watch routes --watch models --watch config --watch server.ts --ext ts,json --exec \"pnpm run build:backend && node dist/server.js\"",

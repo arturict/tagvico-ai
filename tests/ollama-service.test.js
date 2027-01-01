@@ -43,3 +43,37 @@ test('Ollama token counts are preserved for history and review metrics', () => {
     totalTokens: 0
   });
 });
+
+// A small model that has written "de" first stays in German, even when a person asked for English.
+test('Ollama answers with the language first unless a person wrote instructions', async () => {
+  const originalClient = ollamaService.client;
+  const saved = { SYSTEM_PROMPT: process.env.SYSTEM_PROMPT, CUSTOM_PROMPT: process.env.CUSTOM_PROMPT };
+  delete process.env.SYSTEM_PROMPT;
+  delete process.env.CUSTOM_PROMPT;
+  const fields = [];
+  const client = {
+    post: async (_url, body) => {
+      fields.push(Object.keys(body.format.properties));
+      return { data: { response: '{"tags":[],"correspondent":null}' } };
+    }
+  };
+  ollamaService.refreshConfig();
+  ollamaService.client = client;
+  const firstField = async (requestPrompt) => {
+    await forModel(() => ollamaService.analyzeDocument('Rechnung', [], [], [], '1', requestPrompt));
+    return fields.at(-1)[0];
+  };
+  try {
+    assert.equal(await firstField(null), 'language');
+    assert.equal(await firstField('Titles in English.'), 'title');
+    for (const key of ['CUSTOM_PROMPT', 'SYSTEM_PROMPT']) {
+      process.env[key] = 'Titles in English.';
+      assert.equal(await firstField(null), 'title', key);
+      delete process.env[key];
+    }
+    assert.equal(new Set(fields.map((names) => [...names].sort().join())).size, 1, 'the same fields each time');
+  } finally {
+    ollamaService.client = originalClient;
+    for (const [key, value] of Object.entries(saved)) if (value !== undefined) process.env[key] = value;
+  }
+});

@@ -220,6 +220,20 @@ const SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},
     "required":["title","tags","correspondent","document_type","document_date","custom_fields","owner"],"additionalProperties":false}},
   "required":["title","correspondent","tags","document_type","document_date","language","confidence"]}"#
 
+/// The schema with the language as the first field, unless a person wrote their own instructions.
+/// Ollama writes the fields in this order. A small model that has just written "de" also writes the
+/// title and the tags in German, even when a person asked for another language.
+fn schema(own_instructions: bool) -> str {
+    if own_instructions { return SCHEMA }
+    let language = r#""language":{"type":"string"},"#
+    let title = r#""title":{"type":"string"},"#
+    SCHEMA.replace(language, "").replace(title, "$language$title")
+}
+
+fn has_own_instructions(c: tagvico.conf.Conf) -> bool needs { tagvico.conf.Boot } {
+    !c.get("SYSTEM_PROMPT").trim().is_empty() || !c.or("CUSTOM_PROMPT", c.get("TAGVICO_CUSTOM_PROMPT")).trim().is_empty()
+}
+
 /// The context for a request of `tokens`, in steps, because Ollama loads the model again whenever
 /// it changes. For the same reason a larger one that is still `loaded` is used again.
 fn window(tokens: i64, loaded: i64, limit: i64) -> i64 {
@@ -244,7 +258,7 @@ fn ask_ollama(c: tagvico.conf.Conf, m: Model, system: str, text: str) -> (str, s
     // Half an hour: without a graphics card a long document takes many minutes.
     let r = post(m, "${m.base[0..m.base.len() - 3]}/api/generate", tagvico.js.obj([
         ("model", tagvico.js.text(m.name)), ("system", tagvico.js.text(system)), ("prompt", tagvico.js.text(text)), ("stream", tagvico.js.yes(false)),
-        ("think", tagvico.js.yes(false)), ("format", tagvico.js.parse(SCHEMA) ?? tagvico.js.text("json")),
+        ("think", tagvico.js.yes(false)), ("format", tagvico.js.parse(schema(has_own_instructions(c))) ?? tagvico.js.text("json")),
         ("options", tagvico.js.obj([("num_ctx", tagvico.js.num(size)), ("num_predict", tagvico.js.num(answer))]))]), 1800000)?
     let p = tagvico.js.n(r, "prompt_eval_count")
     let a = tagvico.js.n(r, "eval_count")
@@ -303,7 +317,13 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
 test "gives Ollama a context that holds the request" {
     let cases: Vec<(i64, i64, i64)> = [(900, 0, 4096), (4096, 0, 4096), (4097, 0, 8192), (8193, 0, 16384), (900, 16384, 16384), (20000, 16384, 24576), (31000, 0, 32000)]
     for (tokens, loaded, want) in cases { assert window(tokens, loaded, 32000) == want }
-    assert tagvico.js.parse(SCHEMA).is_some()
+}
+
+test "asks Ollama for the language first, unless a person wrote instructions" {
+    for (own, first) in [(false, "language"), (true, "title")] {
+        let fields = tagvico.js.keys(tagvico.js.get(tagvico.js.parse(schema(own)) ?? .Null, "properties"))
+        assert fields.len() == 8 && fields[0] == first
+    }
 }
 
 test "reads fenced answers and holds unsure fields" {

@@ -27,6 +27,11 @@ function customInstructions(env: Environment = process.env): string {
   return clean(env.CUSTOM_PROMPT || env.TAGVICO_CUSTOM_PROMPT);
 }
 
+/** Whether a person wrote instructions, in the settings or for this one request. */
+function hasOwnInstructions(requestPrompt: unknown = '', env: Environment = process.env): boolean {
+  return Boolean(clean(env.SYSTEM_PROMPT) || customInstructions(env) || clean(requestPrompt));
+}
+
 function configuredPrompt(
   requestPrompt: unknown = '',
   env: Environment = process.env
@@ -47,5 +52,6 @@ export = {
   SAFETY_AND_QUALITY_CONTRACT,
   systemInstructions,
   customInstructions,
+  hasOwnInstructions,
   configuredPrompt
 };
