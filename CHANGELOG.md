@@ -94,6 +94,12 @@ Checked against the providers' own documentation and model lists on
   The Paperless tokens in the Telegram and Discord lists are retired too, so
   starting a bot does not bring them back. While the question is open, no
   Paperless token is checked, sent or saved.
+- After "a different Paperless", the page with the new API key also says what to
+  do when a workflow sends `{{doc_url}}`, and how to get another key when you
+  missed this one. It waits up to five minutes for a large database to be
+  copied instead of ten seconds.
+- The history says that the question about the Paperless address is still open,
+  instead of "Error loading history data".
 - **The bots follow a new Paperless address** without a restart of Tagvico.
 - **"Review first" applies at once.** The write mode is checked again before
   every automatic change, including new tags, correspondents and types. Results
@@ -151,6 +157,10 @@ Checked against the providers' own documentation and model lists on
   `/api-docs/openapi.json` returns JSON.
 - The first start no longer fails when the web process reads the new session
   secret while the backend is still writing it.
+- **A split data folder is reported at the start.** When only an `.env` file sets
+  `TAGVICO_DATA_DIR`, the server and the web pages can use two different folders.
+  The log now names both and says how to repair it. Tagvico moves nothing by
+  itself.
 - A failed request in a backend route no longer stops the whole server, and a
   port that is already in use ends the start with a clear error.
 - **Saving a document by hand no longer loses data.** An unknown tag was

@@ -200,7 +200,7 @@ async function createHarness() {
     const sessionId = actions.createSession(workspace.id, workspace.member_id, 'web');
     const context = { householdId: workspace.id, memberId: workspace.member_id, sessionId };
     return {
-      server, actions, agent, executor, context, workspace, documents, tags, writeEnv, url: `http://127.0.0.1:${address.port}/api`,
+      dataDir, server, actions, agent, executor, context, workspace, documents, tags, writeEnv, url: `http://127.0.0.1:${address.port}/api`,
       turn: async (history, generateText) => {
         const chunks = [];
         const result = await agent.runAdapterTurn({
@@ -227,9 +227,10 @@ async function withChatWorkspace(run) {
 }
 test.after(async () => {
   if (!sharedHarness) return;
-  const { server } = await sharedHarness;
+  const { dataDir, server } = await sharedHarness;
   await new Promise((resolve) => server.close(resolve));
   await require('../dist/models/document').closeDatabase();
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
 test('text-adapter turn reads real Paperless data, cites only returned documents and stores approvals durably', async () => {

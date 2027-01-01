@@ -75,35 +75,51 @@ function lockFolder(folder, log = console) {
 }
 
 /**
- * Every folder this version is about to keep data in, found by the function that also places the
- * database. Usually that is one. Without TAGVICO_DATA_DIR from the host, the two processes take it
- * from data/.env, and the web process from a .env beside the program first, so there can be more.
+ * Where this version is about to keep data, found by the function that also places the database.
+ * Usually that is one folder. Without TAGVICO_DATA_DIR from the host, the server takes it from
+ * data/.env and the web process from a .env beside the program, so there can be up to three.
  */
-function dataFolders() {
+function foldersInUse() {
   const { resolveDataDirectory } = require('../dist/services/dataDirectory');
-  const first = resolveDataDirectory();
-  if (process.env.TAGVICO_DATA_DIR?.trim()) return [first];
+  const settings = resolveDataDirectory();
+  const used = { settings, server: settings, web: settings };
+  if (process.env.TAGVICO_DATA_DIR?.trim()) return used;
   const host = { ...process.env };
   const folder = (value) => {
-    if (!value?.trim()) return [];
+    if (!value?.trim()) return settings;
     process.env.TAGVICO_DATA_DIR = value;
-    return [resolveDataDirectory()];
+    return resolveDataDirectory();
   };
-  const found = [first];
   try {
-    found.push(...folder(require('dotenv').parse(fs.readFileSync(path.join(first, '.env'))).TAGVICO_DATA_DIR));
+    used.server = folder(require('dotenv').parse(fs.readFileSync(path.join(settings, '.env'))).TAGVICO_DATA_DIR);
   } catch { /* nothing is saved yet */ }
   try {
     delete process.env.TAGVICO_DATA_DIR;
     createRequire(require.resolve('next/package.json'))('@next/env').loadEnvConfig(process.cwd(), false, { info() {}, error() {} }, true);
-    found.push(...folder(process.env.TAGVICO_DATA_DIR));
+    used.web = folder(process.env.TAGVICO_DATA_DIR);
   } catch { /* Next then reads no such file either */ }
   for (const name of Object.keys(process.env)) if (!(name in host)) delete process.env[name];
   Object.assign(process.env, host);
-  return [...new Set(found)];
+  return used;
+}
+const dataFolders = () => [...new Set(Object.values(foldersInUse()))];
+
+/**
+ * Says so when the two processes keep their data in different folders. Both may hold something by
+ * now, and only a person can tell which one counts, so Tagvico starts as before and moves nothing.
+ */
+function warnAboutSplit(log) {
+  const real = (folder) => { try { return fs.realpathSync(folder); } catch { return folder; } };
+  const { server, web } = foldersInUse();
+  if (real(server) === real(web)) return;
+  log.warn(`[START] Tagvico keeps its data in two folders: the server in ${server}, the web pages in ${web}. So one does not see what the other saved. The reason is TAGVICO_DATA_DIR in an .env file, where only one of them reads it. To repair this, stop Tagvico, copy both folders to a safe place, take that line out, and set TAGVICO_DATA_DIR for the container or the program to the folder whose documents.db you want to keep. The .env with your settings has to be in that folder too.`);
 }
 
 /** Locks all of them, and returns the descriptors that hold the locks. */
-const lockDataFolders = (log = console) => dataFolders().map((folder) => lockFolder(folder, log)).filter((fd) => fd !== null);
+function lockDataFolders(log = console) {
+  const locks = dataFolders().map((folder) => lockFolder(folder, log)).filter((fd) => fd !== null);
+  warnAboutSplit(log);
+  return locks;
+}
 
 module.exports = { dataFolders, lockDataFolders, lockFolder };

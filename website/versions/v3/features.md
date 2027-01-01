@@ -226,9 +226,13 @@ After **A different Paperless**, the Tagvico API key is replaced as well.
 Otherwise a workflow in the old Paperless could still announce document 12, and
 Tagvico would file document 12 of the new one. The new key is shown once. Enter
 it in the workflow of the new Paperless, or set your own in **Settings → People
-& security**. If `API_KEY` comes from the container environment, set a new one
+& security**. Do the same if you never saw the new key, for example because the
+connection broke. If `API_KEY` comes from the container environment, set a new one
 there and restart Tagvico; until then every request with the old key is refused.
 A saved public Paperless address is emptied too, unless it has the same host.
+Enter it again in **Settings → Paperless** if your workflow sends
+<code v-pre>{{ doc_url }}</code>; until then Tagvico answers such links with
+`409`.
 
 Setting the old address again also ends the question, and nothing is lost. If the
 database has lost the entry with the old address, the question says that it is

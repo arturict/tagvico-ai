@@ -47,6 +47,8 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
     try {
       const result = await fetchJson<ConnectionAnswered>('/api/paperless-connection', {
         method: 'POST',
+        // Copying a large database takes a while, and the answer may hold the new API key.
+        timeoutMs: 300_000,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ answer, stored: question.stored, address: question.configured, connection: question.connection })
       });
@@ -62,6 +64,7 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
     <p className="alert-title">Tagvico starts fresh with this Paperless</p>
     {fresh.apiKey ? <p>The old Tagvico API key is refused from now on, so that a workflow in the old Paperless changes nothing here. This is the new one. It is shown only now, so copy it if you use a Paperless workflow or another program: <code>{fresh.apiKey}</code></p> : null}
     {fresh.apiKeyNeeded ? <p>The old Tagvico API key is refused from now on, so that a workflow in the old Paperless changes nothing here. Tagvico could not replace it. If <code>API_KEY</code> is set in the container environment, set a new one there and restart Tagvico. Otherwise enter a new one in Settings under People &amp; security.</p> : null}
+    {fresh.apiKey || fresh.apiKeyNeeded ? <p>If your workflow sends <code>{'{{doc_url}}'}</code>, also enter the public address of this Paperless in Settings under Paperless again. Until then Tagvico refuses those links with error 409, unless they start with the address Tagvico itself uses.</p> : null}
     <p>The records so far are in <code>{fresh.copy}</code> in the data folder. To go back: stop Tagvico, delete <code>documents.db</code>, <code>documents.db-wal</code> and <code>documents.db-shm</code>, rename the copy to <code>documents.db</code>, set the old Paperless address and token and start Tagvico again. It then needs a new API key again.</p>
     <div className="connection-question-actions"><button className="btn btn-primary btn-32" type="button" onClick={() => window.location.reload()}>Continue</button></div>
   </section>;
@@ -78,6 +81,7 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
   if (outdated) return <section className="connection-question alert is-warning" role="alert">
     <p className="alert-title">This page is out of date</p>
     <p>The Paperless connection changed after it was loaded. Reload it before you go on.</p>
+    {confirming ? <p>If you chose “A different Paperless” here and did not see the new Tagvico API key, set another one in Settings under People &amp; security.</p> : null}
     <div className="connection-question-actions"><button className="btn btn-primary btn-32" type="button" onClick={() => window.location.reload()}>Reload</button></div>
   </section>;
 
@@ -99,7 +103,7 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
         <li>usage metrics (tokens per document)</li>
         <li>the Paperless token and user of every household member, also in the Telegram and Discord lists, who then enter them again</li>
       </ul>
-      <p>The Tagvico API key is replaced too, so that a workflow in the old Paperless cannot change anything in this one. You see the new key afterwards. A saved public Paperless address is emptied unless it has the same host as the new one.</p>
+      <p>The Tagvico API key is replaced too, so that a workflow in the old Paperless cannot change anything in this one. You see the new key afterwards, only once. If you miss it, set another one in Settings under People &amp; security. A saved public Paperless address is emptied unless it has the same host as the new one.</p>
       <p>Users, other settings and prompts stay. Check that the saved Paperless token is one of this Paperless.</p>
       <div className="connection-question-actions">
         <button className="btn btn-primary btn-32" type="button" disabled={busy} onClick={() => void send('different')}>{busy ? 'Saving the copy…' : 'Save a copy and start fresh'}</button>

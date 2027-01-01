@@ -285,6 +285,27 @@ test('does not start when .env belongs to somebody else', { skip: process.getuid
   assert.equal(id(home), container);
 });
 
+test('says in its own words which file it cannot read', { skip: process.getuid?.() === 0 }, async () => {
+  const state = { env: home.env(), speaks: 'node' };
+  const file = path.join(home.dir, '.env');
+  fs.chmodSync(file, 0o000);
+  const settings = await change(home, 'blood');
+  fs.chmodSync(file, 0o600);
+  assert.equal(settings.text, `${file} could not be read. Nothing was changed.\n`);
+  // Docker Compose says it first, unless the file goes away right after that.
+  const compose = path.join(home.dir, 'compose.yml');
+  fs.renameSync(compose, `${compose}.away`);
+  fs.writeFileSync(file, `COMPOSE_FILE=compose.yml\n`);
+  try {
+    const result = await change(home, 'blood', { broken: 'case "$*" in *"config -q"*) exit 0 ;; esac' });
+    assert.equal(result.text, "The Compose file compose.yml could not be read. Nothing was changed.\n");
+  } finally {
+    fs.renameSync(`${compose}.away`, compose);
+    fs.writeFileSync(file, state.env);
+  }
+  await asBefore(home, state, settings, /could not be read/);
+});
+
 test('two changes at the same time do not meet', async () => {
   const state = { env: home.env(), speaks: 'node' };
   const container = id(home);
