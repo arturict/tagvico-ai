@@ -309,10 +309,10 @@ test('ignores and un-ignores documents', async () => {
   assert.equal((await call('DELETE', `/api/ignored/${docs.reject}`)).status, 404);
 });
 
-const save = async (patch) => {
+const save = async (patch, expected = 200) => {
   const { data } = await call('GET', '/api/settings/v3');
   const saved = await call('PATCH', '/api/settings/v3', { revision: data.revision, patch });
-  assert.equal(saved.status, 200, saved.text);
+  assert.equal(saved.status, expected, saved.text);
   return saved;
 };
 
@@ -800,6 +800,15 @@ test('a page from before a change of the archive does nothing in the new one', a
     approval: (await call('GET', '/api/approvals')).data.approvals.find((entry) => entry.payload.name === 'FromBefore').id,
     action: (await call('GET', '/api/actions')).data.cases[0].id
   };
+  const withKey = (key, method, path, body, options) => call(method, path, body, { as: '', from: '', headers: { 'x-api-key': key }, ...options });
+  const history = '/api/history?draw=1&start=0&length=1';
+  const oldKey = 'contract-key-of-the-first-paperless-0001';
+  const before_ = await save({ security: { apiKey: oldKey } });
+  assert.deepEqual(before_.data.security.apiKey, { configured: true, retired: false, fromEnvironment: false });
+  const { data: kim } = await call('POST', '/api/household/members', { displayName: 'Kim', role: 'member' });
+  const kims = `/api/household/members/${kim.id}/paperless`;
+  const token = async () => ({ token: await paperlessToken() });
+  const hasToken = async () => (await call('GET', '/api/navigation/household')).data.members.find((member) => member.id === kim.id).paperlessConfigured;
   const first = connection;
   const from = [archive.writes.length, other.writes.length];
   const quiet = () => assert.deepEqual([...archive.writes.slice(from[0]), ...other.writes.slice(from[1])], []);
@@ -809,6 +818,15 @@ test('a page from before a change of the archive does nothing in the new one', a
       assert.equal(status, 409, `${why}: ${method} ${path} ${text}`);
     }
     quiet();
+  };
+  /** Neither asks Paperless nor saves anything. */
+  const noAccess = async (why) => {
+    const sent = [archive.seen.length, other.seen.length];
+    assert.equal((await call('PUT', kims, await token())).status, 409, why);
+    assert.equal((await call('PUT', kims, { paperlessUserId: 1 })).status, 409, why);
+    assert.equal((await call('GET', '/api/paperless/users')).status, 409, why);
+    assert.deepEqual([archive.seen.length, other.seen.length], sent, why);
+    assert.equal(await hasToken(), false, why);
   };
   const question = async () => {
     const { data } = await call('GET', '/api/paperless-connection');
@@ -821,6 +839,11 @@ test('a page from before a change of the archive does nothing in the new one', a
   const seen = await question();
   assert.deepEqual(seen, { stored: APP_PAPERLESS, address: OTHER_PAPERLESS, connection: first });
   await refused(old, first, 'while the question is open');
+  await noAccess('while the question is open');
+  assert.equal((await call('POST', '/api/paperless/test', {})).data.ok, true, 'the address can be tried');
+  assert.equal((await withKey(oldKey, 'POST', '/api/scan/now', {})).status, 409);
+  assert.equal((await answer({ answer: 'same', ...seen }, { from: none })).status, 409, 'the page is about another question than its answer');
+  assert.equal((await answer({ answer: 'yes', ...seen }, { from: none })).status, 409);
   for (const wrong of [{ stored: null }, { stored: undefined }, { stored: OTHER_PAPERLESS }, { address: APP_PAPERLESS }, { address: undefined }, { connection: none }, { connection: undefined }]) {
     assert.equal((await answer({ answer: 'same', ...seen, ...wrong })).status, 409, JSON.stringify(wrong));
   }
@@ -831,7 +854,7 @@ test('a page from before a change of the archive does nothing in the new one', a
 
   // The same Paperless under a new address: everything stays, but old pages do not count.
   const same = await answer({ answer: 'same', ...seen });
-  assert.deepEqual([same.status, same.data], [200, { status: 'ok', copy: null }]);
+  assert.deepEqual([same.status, same.data], [200, { status: 'ok', copy: null, apiKey: null, apiKeyNeeded: false }]);
   const { data: settled } = await call('GET', '/api/paperless-connection');
   assert.deepEqual([settled.status, settled.stored, settled.configured], ['ok', OTHER_PAPERLESS, OTHER_PAPERLESS]);
   assert.match(settled.connection, /^[0-9a-f]{32}$/);
@@ -839,6 +862,31 @@ test('a page from before a change of the archive does nothing in the new one', a
   assert.equal((await answer({ answer: 'different', ...seen })).status, 409, 'an answer that comes late');
   assert.ok((await call('GET', '/api/review-queue')).data.suggestions.some((row) => row.id === old.suggestion));
   await refused(old, first, 'after "same"');
+  // Nothing was retired, and programs that know nothing of connections go on.
+  assert.equal((await withKey(oldKey, 'GET', history)).status, 200);
+  assert.notEqual((await withKey(oldKey, 'POST', '/api/scan/now', {})).status, 401);
+  assert.notEqual((await call('POST', '/api/scan/now', {}, { from: '' })).status, 409);
+
+  // The address changes while Paperless is being asked: the answer is about the one before.
+  const aside = async (during, work) => {
+    let done;
+    other.during = (what) => { if (what === during) done ??= save({ paperless: { baseUrl: APP_PAPERLESS } }); return done; };
+    try { return await work(); } finally {
+      other.during = null;
+      assert.ok(done, `${during} was asked`);
+      await done;
+      await save({ paperless: { baseUrl: OTHER_PAPERLESS } });
+    }
+  };
+  for (const what of ['GET /documents/', 'GET /ui_settings/']) {
+    const late = await aside(what, async () => call('PUT', kims, await token()));
+    assert.equal(late.status, 409, `${what} ${late.text}`);
+    assert.equal(await hasToken(), false, what);
+  }
+  assert.equal((await aside('GET /users/', () => call('GET', '/api/paperless/users'))).status, 409);
+  assert.equal((await call('GET', '/api/paperless/users')).data.available, true);
+  assert.equal((await call('PUT', kims, await token())).status, 200);
+  assert.equal(await hasToken(), true);
 
   // A different one: a copy, and then nothing about documents is left.
   const people = (await call('GET', '/api/navigation/household')).data.members.length;
@@ -847,7 +895,10 @@ test('a page from before a change of the archive does nothing in the new one', a
   assert.equal(again.stored, OTHER_PAPERLESS);
   const twice = await Promise.all([answer({ answer: 'different', ...again }), answer({ answer: 'different', ...again })]);
   assert.deepEqual(twice.map(({ status }) => status).sort(), [200, 409], 'two answers at once count once');
-  assert.match(twice.find(({ status }) => status === 200).data.copy, /^documents\.db\.before-new-paperless-[\dTZ-]+\.bak$/);
+  const { copy, apiKey: newKey, apiKeyNeeded } = twice.find(({ status }) => status === 200).data;
+  assert.match(copy, /^documents\.db\.before-new-paperless-[\dTZ-]+\.bak$/);
+  assert.match(newKey, /^[0-9a-f]{64}$/);
+  assert.equal(apiKeyNeeded, false);
   assert.deepEqual((await call('GET', '/api/review-queue')).data.suggestions, []);
   assert.deepEqual((await call('GET', '/api/approvals')).data.approvals, []);
   assert.deepEqual((await call('GET', '/api/actions')).data.cases, []);
@@ -867,6 +918,31 @@ test('a page from before a change of the archive does nothing in the new one', a
   assert.ok(suggestions.every((row) => Number.isSafeInteger(row.id) && row.id !== old.suggestion && row.id > 1000), 'numbers are not given twice');
   assert.equal((await paperless(`/documents/${letter}/`)).title, 'archive-0001');
   await clearQueue();
+
+  // A workflow in the old Paperless still has the old key. It is refused, also with a session and for reading.
+  for (const options of [{}, { as: cookie }]) {
+    for (const [method, path, body] of [['GET', history], ['POST', '/api/scan/now', {}], ['POST', '/api/webhook/document', { document_id: docs.apply }]]) {
+      const { status, data } = await withKey(oldKey, method, path, body, options);
+      assert.equal(status, 401, `${method} ${path}`);
+      assert.match(data.error, /made for the Paperless that was connected before/);
+    }
+  }
+  const backTo = await save({ security: { apiKey: oldKey } }, 400);
+  assert.equal(backTo.data.field, 'security.apiKey', backTo.text);
+  assert.equal((await withKey(newKey, 'GET', history)).status, 200);
+  const scans = await withKey(newKey, 'POST', '/api/scan/now', {});
+  assert.ok(![401, 409].includes(scans.status), 'the new key needs no connection');
+  for (const path of ['/api/scan/now', '/api/webhook/document']) assert.equal((await call('POST', path, { document_id: 1 }, { from: '' })).status, 409, `a page has to say for which one it means ${path}`);
+  // Blood has no webhook. The current version takes only links to the connected Paperless.
+  for (const [url, status] of [[`${OTHER_PAPERLESS}/documents/${docs.apply}/`, 409], [`${APP_PAPERLESS}/documents/${docs.apply}/`, 202]]) {
+    const hook = await withKey(newKey, 'POST', '/api/webhook/document', { url });
+    assert.equal(hook.status, engine === 'blood' ? 501 : status, hook.text);
+  }
+  // The people enter their tokens again, and the same one works again then.
+  assert.equal(await hasToken(), false);
+  assert.equal((await call('PUT', kims, await token())).status, 200);
+  assert.equal(await hasToken(), true);
+  assert.equal((await call('DELETE', `/api/household/members/${kim.id}`)).status, 200);
 });
 
 /* ---------- leaving ---------- */

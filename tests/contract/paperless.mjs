@@ -55,6 +55,13 @@ export async function person(username) {
   const { results } = await paperless(`/users/?username__iexact=${username}`);
   return (results[0] || await paperless('/users/', { method: 'POST', body: { username, password: 'Not used by anybody 1', is_active: true } })).id;
 }
+/** Another Paperless user with all rights, and their own token. */
+export async function access(username) {
+  const id = await person(username);
+  await paperless(`/users/${id}/`, { method: 'PATCH', body: { is_superuser: true } });
+  const response = await fetch(`${URL_}/api/token/`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password: 'Not used by anybody 1' }) });
+  return (await response.json()).token;
+}
 export const newTag = (name, owner = null) => paperless('/tags/', { method: 'POST', body: { name, owner, matching_algorithm: 0 } });
 
 export async function tagNames() {

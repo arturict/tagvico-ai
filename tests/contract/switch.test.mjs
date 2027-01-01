@@ -2,7 +2,7 @@
 // Blood and back, only one of them gets the folder, and Blood writes to Paperless only while it
 // can prove its claim. See README.md here.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { startArchive } from './archive.mjs';
 import { FAKE_KEY, FAKE_MODEL, filing, startFakeAi } from './fake-ai.mjs';
-import { paperless, paperlessToken, reset, tagNames, upload } from './paperless.mjs';
+import { access, paperless, paperlessToken, reset, tagNames, upload } from './paperless.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 const BLOOD = process.env.CONTRACT_BLOOD_BIN || path.join(ROOT, 'blood/target/tagvico');
@@ -23,11 +23,13 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), 'tagvico-switch-'));
 const running = new Set();
 let ai;
 
-function start(kind, folder, port = PORT, extra = {}) {
+/** `folder` is what TAGVICO_DATA_DIR says, or null without it. */
+function start(kind, folder, port = PORT, extra = {}, cwd = ROOT) {
   const env = { ...process.env, ...extra, TAGVICO_DATA_DIR: folder, TAGVICO_AI_PORT: String(port), ALLOW_REMOTE_SETUP: 'yes', NODE_ENV: 'production', TAGVICO_TELEMETRY_ENDPOINT: '' };
+  if (folder === null) delete env.TAGVICO_DATA_DIR;
   const child = kind === 'blood'
-    ? spawn(BLOOD, [], { env: { ...env, TAGVICO_WEB_DIR: path.join(ROOT, 'blood/web') }, cwd: ROOT })
-    : spawn(process.execPath, ['scripts/start-production.js'], { env, cwd: ROOT });
+    ? spawn(BLOOD, [], { env: { ...env, TAGVICO_WEB_DIR: path.join(ROOT, 'blood/web') }, cwd })
+    : spawn(process.execPath, ['scripts/start-production.js'], { env, cwd });
   const app = { kind, folder, base: `http://localhost:${port}`, log: '', child, cookie: '', connection: '' };
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (part) => { app.log += part; });
   app.ended = new Promise((resolve) => child.once('exit', (code) => { running.delete(app); resolve(code); }));
@@ -53,10 +55,10 @@ async function until(what, seconds, check) {
   throw new Error(`Waited ${seconds} seconds for ${what}`);
 }
 const health = async (app) => (await fetch(`${app.base}/health`).catch(() => null))?.json().catch(() => null);
-async function up(kind, folder, port = PORT, extra = {}) {
+async function up(kind, folder, port = PORT, extra = {}, cwd = ROOT) {
   // Left over from a check that failed.
   await Promise.all([...running].filter((app) => app.base === `http://localhost:${port}`).map(stop));
-  const app = start(kind, folder, port, extra);
+  const app = start(kind, folder, port, extra, cwd);
   await until(`${kind} to start`, 60, async () => (await health(app))?.backend === 'healthy').catch((error) => { throw new Error(`${error.message}\n${app.log}`); });
   return app;
 }
@@ -239,6 +241,63 @@ test('only one version uses a data folder', async () => {
   }
 });
 
+/** A folder both versions can be started in, as if they were installed there. */
+function installed(name) {
+  const home = path.join(work, name);
+  fs.mkdirSync(path.join(home, 'data'), { recursive: true });
+  for (const part of ['dist', '.next', 'node_modules', 'scripts', 'public', 'views', 'package.json', 'next.config.mjs']) fs.symlinkSync(path.join(ROOT, part), path.join(home, part));
+  return home;
+}
+
+test('only one version uses a data folder, however it is written', async (t) => {
+  const home = installed('spelled');
+  const data = path.join(home, 'data');
+  fs.symlinkSync(data, path.join(work, 'a-link'));
+  const names = fs.readdirSync(home);
+  for (const [what, value] of Object.entries({
+    'a space at the end': `${data} `, 'spaces of other kinds': `\t${data}\u00a0`, 'a slash at the end': `${data}/`, 'a relative path': './elsewhere/../data',
+    'a symbolic link': path.join(work, 'a-link'), 'an empty value': '', 'no value': null
+  })) {
+    await t.test(what, async () => {
+      for (const [first, second] of [[['node', value], ['blood', data]], [['blood', data], ['node', value]], [['blood', value], ['node', data]]]) {
+        const app = await up(...first, PORT, {}, home);
+        await refused(start(...second, PORT + 5, {}, home), /data folder/);
+        assert.equal((await health(app)).backend, 'healthy', `${first[0]} goes on`);
+        await stop(app);
+      }
+    });
+  }
+  assert.deepEqual(fs.readdirSync(home), names, 'nobody made another folder');
+});
+
+test('the folder that data/.env or .env names for the database is not shared either', async () => {
+  const home = installed('moved');
+  const data = path.join(home, 'data');
+  const settings = path.join(data, '.env');
+  const moved = path.join(home, 'database');
+  fs.writeFileSync(settings, `TAGVICO_DATA_DIR=${moved}\n`);
+  let app = await up('node', null, PORT, {}, home);
+  assert.ok(fs.existsSync(path.join(moved, 'documents.db')), 'the current version follows it');
+  await refused(start('blood', moved, PORT + 5), /already uses this data folder/);
+  await stop(app);
+  // Blood does not, and says so instead of starting with another database.
+  await refused(start('blood', null, PORT + 5, {}, home), /names .*database, so the database of this installation is there/);
+  assert.ok(!fs.existsSync(path.join(data, 'documents.db')));
+  app = await up('blood', moved);
+  await refused(start('node', null, PORT + 5, {}, home), /is using this data folder/);
+  await stop(app);
+
+  fs.rmSync(settings);
+  const web = path.join(home, 'from-next');
+  fs.writeFileSync(path.join(home, '.env'), `TAGVICO_DATA_DIR=${web}\n`);
+  app = await up('node', null, PORT, {}, home);
+  for (const folder of [data, web]) await refused(start('blood', folder, PORT + 5), /already uses this data folder/);
+  await stop(app);
+  app = await up('blood', web);
+  await refused(start('node', null, PORT + 5, {}, home), /is using this data folder/);
+  await stop(app);
+});
+
 /** A folder with a `flock` that cannot lock, as on a system without locks. */
 function noLocks() {
   const bin = fs.mkdtempSync(path.join(work, 'bin-'));
@@ -368,6 +427,184 @@ test('a question about the Paperless is the same one in both versions, and one a
       await call(app, 'POST', '/api/history/9004/restore', {}, 409);
       await stop(app);
     });
+  }
+});
+
+/** The saved settings, read the way the current version reads them. */
+const saved = (folder) => JSON.parse(spawnSync(process.execPath, ['-e', 'process.stdout.write(JSON.stringify(require("dotenv").parse(require("node:fs").readFileSync(process.argv[1]))))', path.join(folder, '.env')], { cwd: ROOT, encoding: 'utf8' }).stdout);
+const write = (folder, values) => fs.appendFileSync(path.join(folder, '.env'), Object.entries(values).map(([name, value]) => `${name}='${value}'\n`).join(''));
+const retired = (folder) => database(folder, (db) => db.prepare('SELECT * FROM retired_credentials ORDER BY digest').all().map((row) => ({ ...row })));
+/** What a program gets with this API key. */
+async function withKey(app, key) {
+  const response = await fetch(`${app.base}/api/history?draw=1&start=0&length=1`, { headers: { 'x-api-key': key }, redirect: 'manual' });
+  return [response.status, /made for the Paperless that was connected before/.test(await response.text())];
+}
+const WORKS = [200, false];
+const REFUSED = [401, true];
+/** What a bot of the current version does when it starts: the token on its list becomes the one of the profile. */
+const botStarts = (folder, user) => {
+  const done = spawnSync(process.execPath, ['-e', `const user = ${JSON.stringify(user)}; require('./dist/services/channelSettingsService').linkMemberToken(user); process.stdout.write('\\n' + user.paperlessToken); process.exit()`], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, TAGVICO_DATA_DIR: folder } });
+  assert.equal(done.status, 0, done.stderr);
+};
+const profiles = async (app) => (await call(app, 'GET', '/api/navigation/household')).members;
+
+test('the lists of the bots follow a token that is changed in Blood', async () => {
+  const data = path.join(work, 'lists');
+  fs.cpSync(path.join(work, 'shared'), data, { recursive: true });
+  const robins = await access('contract-robin');
+  let app = await up('blood', data);
+  await signIn(app);
+  const robin = await call(app, 'POST', '/api/household/members', { displayName: 'Robin', role: 'adult' });
+  const owner = (await profiles(app)).find((member) => member.role === 'owner');
+  const household = database(data, (db) => db.prepare('SELECT id FROM households').get().id);
+  const entry = (id, member, token) => ({ telegramId: String(id), householdId: household, memberId: member, paperlessToken: token });
+  const list = () => JSON.parse(saved(data).TELEGRAM_USERS_JSON);
+  write(data, { TELEGRAM_USERS_JSON: JSON.stringify([entry(1, robin.id, 'an-old-copy'), entry(2, owner.id, 'another-old-copy'), { telegramId: '3', paperlessToken: 'by-hand' }]) });
+
+  await call(app, 'PUT', `/api/household/members/${robin.id}/paperless`, { token: robins });
+  assert.deepEqual(list().map((one) => one.paperlessToken), [robins, 'another-old-copy', 'by-hand']);
+  const { revision } = await call(app, 'GET', '/api/settings/v3');
+  await call(app, 'PATCH', '/api/settings/v3', { revision, patch: { paperless: { token: robins } } });
+  assert.deepEqual(list().map((one) => one.paperlessToken), [robins, robins, 'by-hand'], 'the owner acts with the token of the installation');
+  await call(app, 'PUT', `/api/household/members/${robin.id}/paperless`, { removeToken: true });
+  assert.deepEqual(list().map((one) => one.telegramId), ['2', '3'], 'without a token there is no bot for this person');
+  write(data, { DISCORD_USERS_JSON: JSON.stringify([{ ...entry(1, robin.id, robins), discordId: '4' }, { discordId: '5', token: 'by-hand' }]) });
+  await call(app, 'DELETE', `/api/household/members/${robin.id}`);
+  assert.deepEqual(JSON.parse(saved(data).DISCORD_USERS_JSON), [{ discordId: '5', token: 'by-hand' }]);
+  await stop(app);
+  app = await up('node', data);
+  await signIn(app);
+  assert.ok((await profiles(app)).every((member) => !member.paperlessConfigured));
+  await stop(app);
+});
+
+test('what was made for an earlier Paperless stays refused, whichever version comes next', async (t) => {
+  const way = await startArchive(0);
+  t.after(() => way.close());
+  const robins = await access('contract-robin');
+  for (const [kind, other] of [['node', 'blood'], ['blood', 'node']]) {
+    await t.test(`${kind} connects another one, ${other} goes on`, async () => {
+      const data = path.join(work, `retired-${kind}`);
+      fs.cpSync(path.join(work, 'shared'), data, { recursive: true });
+      const old = saved(data).API_KEY;
+      assert.match(old, /^.{32,}$/);
+      let app = await up(kind, data);
+      await signIn(app);
+      const robin = await call(app, 'POST', '/api/household/members', { displayName: 'Robin', role: 'adult' });
+      const own = `/api/household/members/${robin.id}/paperless`;
+      await call(app, 'PUT', own, { token: robins });
+      const household = database(data, (db) => db.prepare('SELECT id FROM households').get().id);
+      const user = { householdId: household, memberId: robin.id, paperlessToken: robins };
+      write(data, { TELEGRAM_USERS_JSON: JSON.stringify([{ telegramId: '1', ...user }]), DISCORD_USERS_JSON: JSON.stringify({ 222222222222222222: 'token-of-a-bot' }) });
+      fs.mkdirSync(path.join(data, 'thumb-cache/account'), { recursive: true });
+      fs.writeFileSync(path.join(data, 'thumb-cache/account/12.img'), 'an old document');
+      assert.deepEqual(await withKey(app, old), WORKS);
+
+      const { revision } = await call(app, 'GET', '/api/settings/v3');
+      await call(app, 'PATCH', '/api/settings/v3', { revision, patch: { paperless: { baseUrl: `http://localhost:${way.port}`, publicUrl: 'https://old.example' } } });
+      const { stored, configured: address, connection } = await call(app, 'GET', '/api/paperless-connection');
+      const { copy, apiKey, apiKeyNeeded } = await call(app, 'POST', '/api/paperless-connection', { answer: 'different', stored, address, connection });
+      assert.match(apiKey, /^[0-9a-f]{64}$/);
+      assert.equal(apiKeyNeeded, false);
+      app.connection = (await call(app, 'GET', '/api/paperless-connection')).connection;
+      await stop(app);
+
+      const text = fs.readFileSync(path.join(data, '.env'), 'utf8');
+      for (const gone of [old, robins, 'token-of-a-bot']) assert.ok(!text.includes(gone));
+      const now = saved(data);
+      assert.deepEqual([now.API_KEY, now.PAPERLESS_PUBLIC_URL], [apiKey, '']);
+      assert.deepEqual(JSON.parse(now.TELEGRAM_USERS_JSON), [{ telegramId: '1', householdId: household, memberId: robin.id }]);
+      assert.deepEqual(JSON.parse(now.DISCORD_USERS_JSON), [{ discordId: '222222222222222222' }]);
+      assert.ok(!fs.existsSync(path.join(data, 'thumb-cache')));
+      const list = retired(data);
+      assert.equal(list.length, 4, 'the key, both tokens and the time');
+      assert.ok(list.every((row) => Math.abs(row.retired_at - Date.now()) < 120_000 && /^([0-9a-f]{64}|switched)$/.test(row.digest)));
+
+      // There and back again. Somebody even enters the old values once more.
+      for (const next of [other, kind, other]) {
+        app = await up(next, data);
+        await signIn(app);
+        assert.deepEqual([await withKey(app, old), await withKey(app, apiKey)], [REFUSED, WORKS], next);
+        assert.deepEqual((await profiles(app)).filter((member) => member.paperlessConfigured), []);
+        const view = await call(app, 'GET', '/api/settings/v3');
+        assert.deepEqual(view.security.apiKey, { configured: true, retired: false, fromEnvironment: false });
+        await call(app, 'PATCH', '/api/settings/v3', { revision: view.revision, patch: { security: { apiKey: old } } }, 400);
+        await call(app, 'POST', '/api/scan/now', {}, 200).catch((error) => { if (next === 'node' || !/503/.test(error.message)) throw error; });
+        await stop(app);
+        botStarts(data, { ...user });
+        assert.equal(database(data, (db) => db.prepare('SELECT COUNT(*) AS n FROM household_members WHERE paperless_token_encrypted IS NOT NULL').get().n), 0, 'a bot does not bring it back');
+        assert.deepEqual(retired(data), list, `${next} changes nothing about it`);
+        // With the key from the container, which Tagvico cannot replace.
+        app = await up(next, data, PORT, { API_KEY: old, TELEGRAM_USERS_JSON: JSON.stringify([user]) });
+        await signIn(app);
+        assert.deepEqual(await withKey(app, old), REFUSED);
+        assert.deepEqual((await call(app, 'GET', '/api/settings/v3')).security.apiKey, { configured: true, retired: true, fromEnvironment: true });
+        await stop(app);
+      }
+      assert.ok(!fs.readFileSync(path.join(data, '.env'), 'utf8').includes(old));
+
+      // Entered again for the new Paperless, which accepts it, the token works again for both.
+      app = await up(other, data);
+      await signIn(app);
+      await call(app, 'PUT', own, { token: robins });
+      await stop(app);
+      assert.equal(JSON.parse(saved(data).TELEGRAM_USERS_JSON)[0].paperlessToken, robins);
+      assert.equal(retired(data).length, 3);
+      app = await up(kind, data);
+      await signIn(app);
+      assert.ok((await profiles(app)).find((member) => member.id === robin.id).paperlessConfigured);
+      const action = await call(app, 'POST', '/api/actions', { title: 'Still possible' });
+      assert.ok(action.id);
+
+      // The next different one, while the key comes from the container.
+      await stop(app);
+      app = await up(other, data, PORT, { API_KEY: old.replace(/^./, 'x'), PAPERLESS_API_URL: `${PAPERLESS}/api` });
+      await signIn(app);
+      const again = await call(app, 'GET', '/api/paperless-connection');
+      assert.equal(again.status, 'changed');
+      const reply = await call(app, 'POST', '/api/paperless-connection', { answer: 'different', stored: again.stored, address: again.configured, connection: again.connection });
+      assert.deepEqual([reply.apiKey, reply.apiKeyNeeded], [null, true]);
+      assert.deepEqual(await withKey(app, old.replace(/^./, 'x')), REFUSED);
+      await stop(app);
+      // The saved one counts again without the container's, and the other Paperless knew it too.
+      app = await up(kind, data, PORT, { PAPERLESS_API_URL: `${PAPERLESS}/api` });
+      assert.deepEqual(await withKey(app, apiKey), REFUSED);
+      await stop(app);
+
+      // The first copy is put back, with the settings of the Paperless that is connected now.
+      const back = path.join(work, `put-back-${kind}`);
+      fs.mkdirSync(back);
+      fs.copyFileSync(path.join(data, copy), path.join(back, 'documents.db'));
+      fs.copyFileSync(path.join(data, '.jwt-secret'), path.join(back, '.jwt-secret'));
+      fs.writeFileSync(path.join(back, '.env'), fs.readFileSync(path.join(data, '.env'), 'utf8').replace(/^(API_KEY|PAPERLESS_API_URL|TELEGRAM_USERS_JSON|DISCORD_USERS_JSON)=.*\n/gm, ''));
+      write(back, { API_KEY: 'key-of-the-paperless-they-leave-0001', PAPERLESS_API_URL: `${PAPERLESS}/api`, TELEGRAM_USERS_JSON: JSON.stringify([user, { telegramId: '9', paperlessToken: 'token-of-the-one-they-leave' }]) });
+      assert.equal(retired(back).find((row) => row.digest === 'restored-copy')?.digest, 'restored-copy');
+      app = await up(other, back);
+      await signIn(app);
+      assert.deepEqual(await withKey(app, 'key-of-the-paperless-they-leave-0001'), REFUSED);
+      assert.ok((await profiles(app)).find((member) => member.id === robin.id).paperlessConfigured, 'the people have their own tokens again');
+      await stop(app);
+      assert.deepEqual(retired(back).filter((row) => row.digest.length < 64).map((row) => row.digest), ['switched']);
+      assert.equal(retired(back).length, 3, 'the key and the one token nobody here has');
+    });
+  }
+});
+
+test('a connection that is no clear id counts for nobody', async () => {
+  const data = path.join(work, 'odd');
+  fs.cpSync(path.join(work, 'shared'), data, { recursive: true });
+  const [{ connection }] = identity(data);
+  for (const odd of ['c', connection.toUpperCase().replace(/^./, 'A'), `${connection}0`, `${connection.slice(1)} `, `${connection}\0x`]) {
+    database(data, (db) => db.prepare('UPDATE paperless_identity SET connection = ?').run(odd));
+    for (const kind of ['node', 'blood']) {
+      const app = await up(kind, data);
+      await call(app, 'POST', '/api/auth/login', OWNER);
+      const state = await call(app, 'GET', '/api/paperless-connection');
+      assert.equal(state.status, 'unreadable', `${kind} ${JSON.stringify(odd)}`);
+      const { status } = await fetch(`${app.base}/api/actions`, { headers: { cookie: app.cookie } });
+      assert.equal(status, 503, kind);
+      await stop(app);
+    }
   }
 });
 
