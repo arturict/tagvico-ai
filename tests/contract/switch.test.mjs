@@ -452,7 +452,7 @@ test('the lists of the bots follow a token that is changed in Blood', async () =
   const data = path.join(work, 'lists');
   fs.cpSync(path.join(work, 'shared'), data, { recursive: true });
   const robins = await access('contract-robin');
-  let app = await up('blood', data);
+  const app = await up('blood', data);
   await signIn(app);
   const robin = await call(app, 'POST', '/api/household/members', { displayName: 'Robin', role: 'adult' });
   const owner = (await call(app, 'GET', '/api/navigation/household')).members.find((member) => member.role === 'owner');

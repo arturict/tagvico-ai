@@ -313,7 +313,7 @@ test('finds the data folder the way both versions do, however it is written', as
   // The settings in the volume send the current version's database somewhere else.
   docker('exec', '-u', '0', id(spelled), 'sh', '-c', 'echo TAGVICO_DATA_DIR=/app/elsewhere >> /app/data/.env');
   const env = spelled.env();
-  fs.writeFileSync(path.join(spelled.dir, 'compose.yml'), fs.readFileSync(path.join(spelled.dir, 'compose.yml'), 'utf8').replace(/\n      TAGVICO_DATA_DIR.*/, ''));
+  fs.writeFileSync(path.join(spelled.dir, 'compose.yml'), fs.readFileSync(path.join(spelled.dir, 'compose.yml'), 'utf8').replace(/\n {6}TAGVICO_DATA_DIR.*/, ''));
   spelled.compose('up', '-d');
   await until('the current version', () => speaks(spelled) === 'node');
   await asBefore(spelled, { env, speaks: 'node' }, await change(spelled, 'blood', { patience: 30 }), /names \/app\/elsewhere[\s\S]*Going back to the current version[\s\S]*runs again/);
