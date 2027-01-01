@@ -388,7 +388,7 @@ Activity supports single and bulk rescan, exact restoration of the first metadat
 2. Update the image tag in `docker-compose.yml` to the new **immutable version tag** shown on the releases page, for example `ghcr.io/arturict/tagvico-ai:3.6.0`. Avoid `:latest` in production: it makes rollback ambiguous and can pull a breaking change unexpectedly.
 3. `docker compose pull && docker compose up -d`.
 
-Upgrading to 3.6: if you use Ollama and never saved a model, run `ollama pull qwen3.5:4b` first. Own programs that change documents through the API need one more header. See [Upgrading to 3.6](website/versions/v3/upgrading.md#upgrading-to-3-6).
+Upgrading to 3.6: if you use Ollama and never saved a model, run `ollama pull qwen3.5:4b` first. Own programs that change documents through the API need one more header. See [Upgrading to 3.6](website/versions/v3/upgrading.md#upgrading-to-36).
 
 Upgrading to 3.5: the bundled `docker-compose.yml` now passes the `TELEGRAM_*` and `DISCORD_*` variables through empty instead of `no`, `yes` and `[]`, so **Settings → Channels** can save them. Values you set yourself in Compose or `.env` still win. Telegram and Discord moved from Automation to the Channels tab, and the former Home dashboard is **Overview** in the account menu. See [Upgrading to 3.5](website/versions/v3/upgrading.md#upgrading-to-3-5).
 
