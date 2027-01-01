@@ -2,6 +2,7 @@ import axios from 'axios';
 import { describeRefusedHost } from './connectionHint';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
 import { assertMaySend, boundToken, readableDocuments } from './paperlessConnection';
+import { assertUsablePaperlessToken } from './retiredCredentials';
 import { errorText as errorMessage } from './safeError';
 
 type AxiosClient = ReturnType<typeof axios.create>;
@@ -143,6 +144,7 @@ export function createPaperlessClient(baseURL: string, token: string, timeout: n
     assertKnownWrite(request);
     askForTags(request);
     const memberToken = boundToken();
+    assertUsablePaperlessToken(memberToken || token);
     if (memberToken) request.headers.set('Authorization', `Token ${memberToken}`);
     return request;
   });

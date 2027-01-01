@@ -400,6 +400,8 @@ export const OUTDATED_BUTTON = 'This button is too old. Tagvico may be connected
 export const failureReply = (error: unknown, otherwise: string): string =>
   (error as Error | null)?.name === 'ConnectionChangedError' ? errorMessage(error) : otherwise;
 
+export const MEANT_FOR_ANOTHER_PAPERLESS = 'You sent this before Tagvico was connected to another Paperless, so I did nothing with it. Send it again if it is meant for the Paperless that is connected now.';
+
 /** Run the shared search, follow-up resolution, answer, and action-target flow. */
 export const answerDocumentQuestion = (
   ai: CompanionTextGenerator,

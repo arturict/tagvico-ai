@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation';
 import { pinnedConnection } from '@/lib/client/api-fetch';
 import { fetchJson } from '@/lib/client/fetch-json';
 import { keepIfUnchanged } from '@/lib/utils';
+import type { ConnectionAnswered } from '@root/services/connectionQuestion';
 import type { ConnectionState } from '@root/services/paperlessConnection';
 
 type Answer = 'same' | 'different';
@@ -20,7 +21,7 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [copy, setCopy] = useState('');
+  const [fresh, setFresh] = useState<ConnectionAnswered | null>(null);
   const pathname = usePathname();
 
   useEffect(() => {
@@ -44,12 +45,12 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
     setBusy(true);
     setError('');
     try {
-      const result = await fetchJson<{ copy: string | null }>('/api/paperless-connection', {
+      const result = await fetchJson<ConnectionAnswered>('/api/paperless-connection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ answer, stored: question.stored, address: question.configured, connection: question.connection })
       });
-      if (result.copy) setCopy(result.copy); else window.location.reload();
+      if (result.copy) setFresh(result); else window.location.reload();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'The answer could not be saved.');
     } finally {
@@ -57,9 +58,11 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
     }
   };
 
-  if (copy) return <section className="connection-question alert" role="status">
+  if (fresh) return <section className="connection-question alert" role="status">
     <p className="alert-title">Tagvico starts fresh with this Paperless</p>
-    <p>The records so far are in <code>{copy}</code> in the data folder. To go back: stop Tagvico, delete <code>documents.db</code>, <code>documents.db-wal</code> and <code>documents.db-shm</code>, rename the copy to <code>documents.db</code>, set the old Paperless address and start Tagvico again.</p>
+    {fresh.apiKey ? <p>The old Tagvico API key is refused from now on, so that a workflow in the old Paperless changes nothing here. This is the new one. It is shown only now, so copy it if you use a Paperless workflow or another program: <code>{fresh.apiKey}</code></p> : null}
+    {fresh.apiKeyNeeded ? <p>The old Tagvico API key is refused from now on, so that a workflow in the old Paperless changes nothing here. Tagvico could not replace it. If <code>API_KEY</code> is set in the container environment, set a new one there and restart Tagvico. Otherwise enter a new one in Settings under People &amp; security.</p> : null}
+    <p>The records so far are in <code>{fresh.copy}</code> in the data folder. To go back: stop Tagvico, delete <code>documents.db</code>, <code>documents.db-wal</code> and <code>documents.db-shm</code>, rename the copy to <code>documents.db</code>, set the old Paperless address and token and start Tagvico again. It then needs a new API key again.</p>
     <div className="connection-question-actions"><button className="btn btn-primary btn-32" type="button" onClick={() => window.location.reload()}>Continue</button></div>
   </section>;
 
@@ -94,9 +97,10 @@ export function ConnectionQuestion({ initial, canAnswer }: { initial: Connection
         <li>the queues for OCR, failed documents and new scans</li>
         <li>actions, approvals and all chats</li>
         <li>usage metrics (tokens per document)</li>
-        <li>the Paperless token and user of every household member, who then enter them again</li>
+        <li>the Paperless token and user of every household member, also in the Telegram and Discord lists, who then enter them again</li>
       </ul>
-      <p>Users, settings and prompts stay.</p>
+      <p>The Tagvico API key is replaced too, so that a workflow in the old Paperless cannot change anything in this one. You see the new key afterwards. A saved public Paperless address is emptied unless it has the same host as the new one.</p>
+      <p>Users, other settings and prompts stay. Check that the saved Paperless token is one of this Paperless.</p>
       <div className="connection-question-actions">
         <button className="btn btn-primary btn-32" type="button" disabled={busy} onClick={() => void send('different')}>{busy ? 'Saving the copy…' : 'Save a copy and start fresh'}</button>
         <button className="btn btn-secondary btn-32" type="button" disabled={busy} onClick={() => setConfirming(false)}>Back</button>

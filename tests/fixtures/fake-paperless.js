@@ -37,6 +37,7 @@ function customFieldError(field, value) {
  * @param {object} [options]
  * @param {number} [options.latencyMs] Delay before every answer.
  * @param {string} [options.token] The only accepted API token.
+ * @param {(method: string, url: URL) => unknown} [options.before] Runs before every answer.
  */
 async function startFakePaperless(options = {}) {
   const token = options.token || 'fake-paperless-token';
@@ -186,7 +187,8 @@ async function startFakePaperless(options = {}) {
     const url = new URL(request.url, `http://${request.headers.host}`);
     let body = {};
     try { body = text ? JSON.parse(text) : {}; } catch { /* multipart uploads are not modelled */ }
-    requests.push({ method: request.method, path: url.pathname, search: url.search, body });
+    requests.push({ method: request.method, path: url.pathname, search: url.search, body, authorization: request.headers.authorization });
+    await options.before?.(request.method, url);
     if (options.latencyMs) await new Promise((resolve) => setTimeout(resolve, options.latencyMs));
     const fault = faults.find((entry) => entry.times > 0 && entry.match(request.method, url));
     let result;

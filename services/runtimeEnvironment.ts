@@ -20,6 +20,9 @@ function savedEnvironment(): Record<string, string> {
   }
 }
 
+/** What is saved in Settings, also when a value from Docker or the host wins over it. */
+export const savedEnvironmentValue = (name: string): string => String(savedEnvironment()[name] ?? '').trim();
+
 /**
  * A setting as it applies at this moment, or undefined when it is not set.
  * A value from Docker or the host wins, then the one saved in Settings.

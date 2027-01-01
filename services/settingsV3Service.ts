@@ -10,6 +10,7 @@ import {
 } from './managedAiSelection';
 import channelSettingsService from './channelSettingsService';
 import providerDiscoveryService from './providerDiscoveryService';
+import { isRetiredApiKey } from './retiredCredentials';
 import setupService from './setupService';
 import { getWriteMode } from './writeMode';
 
@@ -314,7 +315,11 @@ async function getSettings() {
     },
     security: {
       externalApiEnabled: yes(effective.EXTERNAL_API_ENABLED),
-      apiKey: { configured: Boolean(effective.API_KEY) },
+      apiKey: {
+        configured: Boolean(effective.API_KEY),
+        retired: isRetiredApiKey(effective.API_KEY),
+        fromEnvironment: setupService.injectedEnvironmentValue('API_KEY') !== undefined
+      },
       externalApiUrl: publicUrl(effective.EXTERNAL_API_URL),
       externalApiMethod: ['POST', 'PUT'].includes(String(effective.EXTERNAL_API_METHOD || '').toUpperCase())
         ? String(effective.EXTERNAL_API_METHOD).toUpperCase()
@@ -479,7 +484,11 @@ function applySectionPatch(parsed: SettingsV3Patch, effective: Environment): Rec
   }
   if (payload.security) {
     if (payload.security.externalApiEnabled !== undefined) patch.EXTERNAL_API_ENABLED = flag(payload.security.externalApiEnabled);
-    if (payload.security.apiKey?.trim()) patch.API_KEY = payload.security.apiKey.trim();
+    const apiKey = payload.security.apiKey?.trim();
+    if (apiKey && isRetiredApiKey(apiKey)) {
+      throw new SettingsValidationError('This key was made for a Paperless that was connected before. Choose a new one.', 'security.apiKey');
+    }
+    if (apiKey) patch.API_KEY = apiKey;
     if (payload.security.externalApiUrl !== undefined) patch.EXTERNAL_API_URL = payload.security.externalApiUrl;
     if (payload.security.externalApiMethod !== undefined) patch.EXTERNAL_API_METHOD = payload.security.externalApiMethod;
     if (payload.security.externalApiTimeout !== undefined) patch.EXTERNAL_API_TIMEOUT = String(payload.security.externalApiTimeout);

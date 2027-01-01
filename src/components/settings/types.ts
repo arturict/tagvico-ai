@@ -131,7 +131,8 @@ export type SettingsResponse = {
   };
   security: {
     externalApiEnabled: boolean;
-    apiKey: { configured: boolean };
+    /** `retired`: made for an earlier Paperless and refused. */
+    apiKey: { configured: boolean; retired: boolean; fromEnvironment: boolean };
     externalApiUrl: string;
     externalApiMethod: 'GET' | 'POST' | 'PUT';
     externalApiTimeout: number;

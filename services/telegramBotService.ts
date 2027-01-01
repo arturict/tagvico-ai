@@ -2,7 +2,8 @@ import axios from 'axios';
 import crypto from 'node:crypto';
 import { TelegramPaperlessClient, TelegramPaperlessDocument } from './telegramPaperlessClient';
 import { bindPaperless } from './paperlessConnection';
-import { encryptSecret } from './secretBox';
+import { linkMemberToken } from './channelSettingsService';
+import { sentBeforeSwitch } from './retiredCredentials';
 import {
   safeText,
   normalizedUrl,
@@ -18,6 +19,7 @@ import {
   documentButton,
   OUTDATED_BUTTON,
   failureReply,
+  MEANT_FOR_ANOTHER_PAPERLESS,
   buildActionApprovalPayload,
   fileUpload,
   createUserRateLimiter,
@@ -54,6 +56,8 @@ interface TelegramFile {
 
 interface TelegramMessage {
   message_id: number;
+  /** Seconds since 1970. */
+  date?: number;
   from?: { id: number; language_code?: string };
   chat: { id: number; type: string };
   text?: string;
@@ -268,7 +272,7 @@ class TelegramBotService {
         delete user.householdId; delete user.memberId;
         continue;
       }
-      actionCenter.setPaperlessToken(user.householdId, user.memberId, encryptSecret(user.paperlessToken));
+      linkMemberToken(user);
     }
     const tokenHash = crypto.createHash('sha256').update(this.botToken).digest('hex');
     if (tokenHash !== this.offsetTokenHash) {
@@ -394,14 +398,15 @@ class TelegramBotService {
 
   /**
    * Handles messages in order per person, but does not let an upload that waits
-   * for OCR hold up questions, approvals or other people.
+   * for OCR hold up questions, approvals or other people. A message is meant for
+   * the Paperless that is connected when it arrives, not when its turn comes.
    */
   private dispatch(update: TelegramUpdate): void {
     const sender = update.message?.from?.id ?? update.callback_query?.from.id;
     if (!this.userFor(sender)) return;
     const kind = update.callback_query ? 'button' : update.message?.document || update.message?.photo?.length ? 'upload' : 'chat';
     const lane = `${sender}:${kind}`;
-    const work = (this.lanes.get(lane) || Promise.resolve()).then(() => bindPaperless({}, () => this.handleUpdate(update))).catch(async (error) => {
+    const work = bindPaperless({}, () => (this.lanes.get(lane) || Promise.resolve()).then(() => this.handleUpdate(update))).catch(async (error) => {
       console.warn(`[Telegram] Update failed: ${this.safeError(error)}`);
       const chat = (update.message || update.callback_query?.message)?.chat;
       if (chat?.type === 'private') await this.sendText(chat.id, failureReply(error, 'I could not complete that request. Check the Tagvico logs for the provider or Paperless error.')).catch(() => {});
@@ -418,6 +423,10 @@ class TelegramBotService {
     const user = this.userFor(message.from?.id);
     if (!user) return;
     if (message.text?.startsWith('/')) return this.handleCommand(message, user);
+    if (sentBeforeSwitch(Number(message.date) * 1000)) {
+      await this.sendText(message.chat.id, MEANT_FOR_ANOTHER_PAPERLESS);
+      return;
+    }
     if (message.document || message.photo?.length) return this.handleUpload(message, user);
     if (message.text?.trim()) return this.handleQuestion(message, user);
   }

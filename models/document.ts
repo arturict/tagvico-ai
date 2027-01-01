@@ -457,7 +457,9 @@ function initializeSchema() {
  */
 function createPaperlessIdentity() {
   const { currentArchive, newConnection } = require('../services/paperlessConnection');
+  const { prepareRetiredCredentials } = require('../services/retiredCredentials');
   db.transaction(() => {
+    prepareRetiredCredentials(db);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paperless_identity'").get()) return;
     db.exec(`CREATE TABLE paperless_identity (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -519,6 +521,15 @@ function guardPaperlessTables() {
           (SELECT address FROM paperless_identity WHERE id = 1), (SELECT connection FROM paperless_identity WHERE id = 1));
       END`);
     }
+  }
+  // A person belongs to this Tagvico, but their Paperless account to one Paperless. Clearing it is always fine.
+  for (const change of ['INSERT', 'UPDATE']) {
+    const changed = (column: string) => `(NEW.${column} IS NOT NULL${change === 'UPDATE' ? ` AND NEW.${column} IS NOT OLD.${column}` : ''})`;
+    db.exec(`CREATE TEMP TRIGGER guard_household_members_${change.toLowerCase()} BEFORE ${change} ON main.household_members
+      WHEN ${changed('paperless_token_encrypted')} OR ${changed('paperless_user_id')} BEGIN
+        SELECT tagvico_may_store(
+          (SELECT address FROM paperless_identity WHERE id = 1), (SELECT connection FROM paperless_identity WHERE id = 1));
+      END`);
   }
 }
 

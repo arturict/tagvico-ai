@@ -54,8 +54,10 @@ async function startApp({ settings = {}, reply, prepare } = {}) {
     ...settings
   };
   const envPath = path.join(dataDirectory, '.env');
+  /** What is saved right now. The app changes it too. */
+  const savedSettings = () => fs.existsSync(envPath) ? require('dotenv').parse(fs.readFileSync(envPath)) : {};
   const saveSettings = (changes = {}) => {
-    Object.assign(saved, changes);
+    Object.assign(saved, savedSettings(), changes);
     fs.writeFileSync(envPath, Object.entries(saved).map(([key, value]) => `${key}='${value}'\n`).join(''));
   };
   saveSettings();
@@ -140,13 +142,15 @@ async function startApp({ settings = {}, reply, prepare } = {}) {
     dataDirectory,
     apiKey: saved.API_KEY,
     call,
+    cookie,
     connection,
     saveSettings,
+    savedSettings,
     /** A request of a program with the API key, straight to the backend. */
-    async api(route, body, method = body === undefined ? 'GET' : 'POST', from = connection()) {
+    async api(route, body, method = body === undefined ? 'GET' : 'POST', from = connection(), key = savedSettings().API_KEY) {
       const response = await fetch(`${backendUrl}${route}`, {
         method,
-        headers: { 'x-api-key': saved.API_KEY, 'content-type': 'application/json', ...connectionHeader(from) },
+        headers: { 'x-api-key': key, 'content-type': 'application/json', ...connectionHeader(from) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
       });
       return { status: response.status, json: await response.json().catch(() => null), connection: response.headers.get('x-tagvico-connection') };

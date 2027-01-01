@@ -962,8 +962,12 @@ function OwnerSettingsWorkspace({
             label="Tagvico API key"
             type="password"
             value=""
-            description="At least 32 characters."
-            configured={settings.security.apiKey.configured}
+            description={!settings.security.apiKey.retired ? 'At least 32 characters.'
+              : settings.security.apiKey.fromEnvironment
+                ? 'The key was made for an earlier Paperless, so it is refused. It comes from the container environment: set a new API_KEY there and restart Tagvico.'
+                : 'The key was made for an earlier Paperless, so it is refused. Enter a new one of at least 32 characters, also in the Paperless workflow.'}
+            disabled={settings.security.apiKey.retired && settings.security.apiKey.fromEnvironment}
+            configured={settings.security.apiKey.configured && !settings.security.apiKey.retired}
             error={errorFor('security.apiKey')}
             onCommit={(apiKey) => applyPatch({ security: { apiKey } })}
           />

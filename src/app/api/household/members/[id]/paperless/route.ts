@@ -3,6 +3,7 @@ import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 import channelSettingsService from '@root/services/channelSettingsService';
 import householdMembersService from '@root/services/householdMembersService';
 import paperlessIdentityService from '@root/services/paperlessIdentityService';
+import { useTokenAgain } from '@root/services/retiredCredentials';
 import { encryptSecret } from '@root/services/secretBox';
 import { getEffectiveProviderEnvironment } from '@root/services/settingsV3Service';
 import { settingsErrorResponse } from '../../../../settings/error-response';
@@ -58,6 +59,7 @@ export const PUT = changesRecords(async (request: Request, { params }: { params:
     }
 
     actionCenter.setPaperlessToken(workspace.householdId, id, encryptedToken, parsedUserId);
+    if (cleanToken) useTokenAgain(cleanToken);
     if (encryptedToken !== undefined) {
       await channelSettingsService.refreshMemberCredentials(workspace.householdId, id);
     }

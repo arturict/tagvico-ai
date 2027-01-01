@@ -55,6 +55,7 @@ import {
   documentButton,
   OUTDATED_BUTTON,
   failureReply,
+  MEANT_FOR_ANOTHER_PAPERLESS,
   buildActionApprovalPayload,
   fileUpload,
   createUserRateLimiter,
@@ -69,7 +70,8 @@ import {
 } from './companionBotInternals';
 import { bindPaperless } from './paperlessConnection';
 import { TelegramPaperlessClient } from './telegramPaperlessClient';
-import { encryptSecret } from './secretBox';
+import { linkMemberToken } from './channelSettingsService';
+import { sentBeforeSwitch } from './retiredCredentials';
 
 const config = require('../config/config');
 const AIServiceFactory = require('./aiServiceFactory');
@@ -318,11 +320,7 @@ class DiscordBotService {
         delete user.memberId;
         continue;
       }
-      actionCenter.setPaperlessToken(
-        user.householdId,
-        user.memberId,
-        encryptSecret(user.paperlessToken)
-      );
+      linkMemberToken(user);
     }
 
     // Create client with minimum required intents.
@@ -490,6 +488,7 @@ class DiscordBotService {
     // In DMs: always allowed for allowlisted users
     if (inDm) {
       if (!user) return; // silently ignore unknown users
+      if (await this.wasForAnotherPaperless(message)) return;
       await this.handleDmMessage(message, user);
       return;
     }
@@ -499,11 +498,19 @@ class DiscordBotService {
     if (inHome) {
       if (!user) return;
       if (!(await this.isBotAddressed(message))) return;
+      if (await this.wasForAnotherPaperless(message)) return;
       await this.handleHomeChannelMessage(message, user);
       return;
     }
 
     // All other channels: silently ignore
+  }
+
+  /** Discord delivers messages later when the connection was away. */
+  private async wasForAnotherPaperless(message: Message): Promise<boolean> {
+    if (!sentBeforeSwitch(Number(message.createdTimestamp))) return false;
+    await this.sendText(message.channel, MEANT_FOR_ANOTHER_PAPERLESS);
+    return true;
   }
 
   /** Returns true when the bot was explicitly @mentioned. */

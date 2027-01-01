@@ -184,7 +184,7 @@ test('"the same Paperless" keeps every record and carries on', async (t) => {
   app.database((db) => db.prepare("UPDATE review_suggestions SET status = 'applying' WHERE id = ?").run(waiting.id));
   switchPaperless();
   const answered = await answer(app, 'same', other.url);
-  assert.deepEqual([answered.status, answered.json], [200, { status: 'ok', copy: null }]);
+  assert.deepEqual([answered.status, answered.json], [200, { status: 'ok', copy: null, apiKey: null, apiKeyNeeded: false }]);
   await noticed();
   assert.deepEqual(RECORDS.map((table) => count(app, table)), before);
   assert.equal((await app.api(`/review/${waiting.id}/apply`, {})).status, 200, 'a review that was cut off is free again');
@@ -222,6 +222,7 @@ test('"a different Paperless" starts empty after a checked copy, and the way bac
   } });
   assert.deepEqual(RECORDS.map((table) => count(app, table)), before);
   assert.equal((await app.call('/api/paperless-connection')).json.status, 'ok');
+  app.saveSettings({ API_KEY: 'a-new-key-for-the-first-archive' });
   assert.equal((await app.api(`/review/${waiting.id}/apply`, {}, 'POST', oldPage)).status, 409, 'a page from before the change does not come back to life');
   assert.equal((await app.api(`/review/${waiting.id}/apply`, {})).status, 200);
 });

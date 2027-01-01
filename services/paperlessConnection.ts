@@ -100,7 +100,7 @@ const unreadable = () => new ConnectionChangedError(
 /** A connection id nobody had before. */
 export const newConnection = (): string => randomBytes(16).toString('hex');
 
-const isConnection = (value: unknown): value is string => typeof value === 'string' && value !== '';
+const isConnection = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 
 /**
  * Which Paperless the records belong to, compared with the configured one. The

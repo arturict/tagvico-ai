@@ -66,6 +66,8 @@ const providerRegistry = require('../services/providerRegistry');
 const { getDefaultModel, OPENCODE_BASE_URL } = providerCatalogService;
 const documentPipeline = require('../services/documentPipeline');
 const { isValidApiKey } = require('../services/apiKey');
+const { isRetiredApiKey, lastSwitch } = require('../services/retiredCredentials');
+const { runtimeEnvironmentValue } = require('../services/runtimeEnvironment');
 const dashboardMetrics = require('../services/dashboardMetrics');
 const reviewService = require('../services/reviewService');
 const reviewProgressService = require('../services/reviewProgressService');
@@ -270,6 +272,8 @@ async function recoverCompletedSetup(): Promise<boolean> {
   return setupService.isConfigured();
 }
 
+const RETIRED_API_KEY = 'This API key was made for the Paperless that was connected before, so it is refused. Use the key that was shown after the change, or set a new one in Settings under People & security.';
+
 // Combined middleware to check authentication and setup
 router.use(async (req: Req, res: Res, next: Next) => {
   const token = req.cookies.jwt || firstString(req.headers.authorization)?.split(' ')[1];
@@ -297,6 +301,8 @@ router.use(async (req: Req, res: Res, next: Next) => {
   // API key authentication
   if (isValidApiKey(apiKey)) {
     req.user = { apiKey: true };
+  } else if (isRetiredApiKey(apiKey)) {
+    return res.status(401).json({ error: RETIRED_API_KEY });
   } else {
     // Fallback to JWT authentication
     // Programs calling the API need an error, not the login page.
@@ -347,7 +353,10 @@ const WORKS_WITHOUT_PAPERLESS = /^\/(login|logout|setup|settings|api\/(paperless
 
 // Changes that name no record and carry no document text, so they mean the same
 // for every Paperless. They keep working for programs that do not know about
-// connections. (The webhook names a document, but Paperless itself sends it.)
+// connections. The webhook names a document, but Paperless itself sends it. The
+// key that it sends was made for this Paperless, because another one gets a new
+// key. A password says nothing like that, so after such a change only the key
+// works without a connection.
 const NAMES_NO_RECORD = /^\/(api\/(webhook\/document|scan\/now|reconciliation\/run|reset-all-documents|settings\/clear-tag-cache|tag-groups)|chat\/message|manual\/playground)\/?$/;
 
 /**
@@ -360,8 +369,10 @@ router.use((req: Req, res: Res, next: Next) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || WORKS_WITHOUT_PAPERLESS.test(req.path)) return next();
   try {
     assertStillConnected();
+    // Asked again now that the request is bound: the key may have been retired in between.
+    if (req.user?.apiKey && isRetiredApiKey(req.headers['x-api-key'])) throw new PublicError(RETIRED_API_KEY, 401);
     const said = [req.get(CONNECTION_HEADER), req.body?.connection];
-    if (said.some(Boolean) || !NAMES_NO_RECORD.test(req.path)) assertSameConnection(...said);
+    if (said.some(Boolean) || !NAMES_NO_RECORD.test(req.path) || (!req.user?.apiKey && lastSwitch() !== null)) assertSameConnection(...said);
   } catch (error) { return sendPaperlessError(res, error); }
   next();
 });
@@ -2508,6 +2519,25 @@ function webhookDocumentId(body: Record<string, unknown>): number | null {
 }
 
 /**
+ * A link names its Paperless. Its own address and the one Tagvico uses often
+ * differ, so this only counts after somebody connected a different Paperless.
+ */
+function assertOwnLink(url: unknown): void {
+  const addressOf = (text: string) => {
+    try {
+      const { protocol, host, pathname } = new URL(text);
+      return /^https?:$/.test(protocol) ? `${host}${pathname.replace(/\/documents\/.*$/, '').replace(/\/+$/, '')}` : null;
+    } catch { return null; }
+  };
+  const address = addressOf(String(url || ''));
+  if (address === null || lastSwitch() === null) return;
+  const own = [currentArchive(), runtimeEnvironmentValue('PAPERLESS_PUBLIC_URL')].map(addressOf);
+  if (!own.includes(address)) {
+    throw new PublicError(`This document is in ${address}, but Tagvico is connected to ${own[0]}. If both are the same Paperless, enter its public address in Settings, Paperless.`, 409);
+  }
+}
+
+/**
  * @swagger
  * /api/webhook/document:
  *   post:
@@ -2563,11 +2593,15 @@ function webhookDocumentId(body: Record<string, unknown>): number | null {
  *       400:
  *         description: The request names no document
  *       401:
- *         description: Invalid or missing API key
+ *         description: |
+ *           Invalid or missing API key. After a person connected a different
+ *           Paperless, the key from before is refused.
  *       404:
  *         description: Paperless has no document with this id
  *       409:
- *         description: Setup is not complete
+ *         description: |
+ *           Setup is not complete, or a person has to say first which Paperless
+ *           is connected, or the url is not one of the connected Paperless
  *       502:
  *         description: Paperless cannot be reached
  */
@@ -2579,6 +2613,7 @@ router.post('/api/webhook/document', async (req: Req, res: Res) => {
   }
   if (!await setupService.isConfigured()) return res.status(409).json({ error: 'Setup is not complete' });
   try {
+    assertOwnLink(body.url);
     const document = await paperlessService.getDocument(documentId);
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
     const queuePosition = documentPipeline.enqueueWebhookDocument({ id: documentId, title: document.title }, prompt || null);

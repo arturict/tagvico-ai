@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import * as actionCenter from '../models/actionCenter';
 import { assertMayProcess, hasIgnoreTags } from './filingRules';
 import { decryptSecret } from './secretBox';
-import { bindPaperless, currentConnection } from './paperlessConnection';
+import { bindPaperless, connectionId, currentConnection } from './paperlessConnection';
 import { createPaperlessClient } from './paperlessHttp';
 import { changeDocument, createNamed, deleteEntry, findByName, writeChanges } from './paperlessWrite';
 import { errorText as errorMessage, PublicError } from './safeError';
@@ -59,7 +59,7 @@ async function ensureSchema(client: PaperlessClient) {
 
 let schemaCache: { key: string; value: Promise<Awaited<ReturnType<typeof ensureSchema>>> } | null = null;
 function schemaFor(householdId: string, memberId: string | null) {
-  const key = currentConnection().url;
+  const key = `${connectionId()}|${currentConnection().url}`;
   if (!schemaCache || schemaCache.key !== key) {
     const value = ensureSchema(schemaClientFor(householdId, memberId));
     schemaCache = { key, value };

@@ -1,6 +1,6 @@
 // services/paperlessService.js
 import axios from 'axios';
-import { archiveOf, boundToken, currentConnection } from './paperlessConnection';
+import { archiveOf, boundToken, connectionId, currentConnection } from './paperlessConnection';
 import { createPaperlessClient, paperlessErrorMessage } from './paperlessHttp';
 import { changeDocument, type ChangeOptions, createNamed, deleteEntry, findByName, preferred } from './paperlessWrite';
 import { errorText as errorMessage, PublicError } from './safeError';
@@ -66,7 +66,7 @@ class PaperlessService {
   /** Makes sure the client belongs to the connection that is saved right now. */
   initialize() {
     const { url, token } = currentConnection();
-    const connection = `${archiveOf(url)}|${token}`;
+    const connection = `${connectionId()}|${archiveOf(url)}|${token}`;
     if ((this.client as AxiosClient | null) && (this.connection === null || this.connection === connection)) return;
     this.reset();
     if (!url || !token) return;
