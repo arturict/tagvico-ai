@@ -88,6 +88,13 @@ Checked against the providers' own documentation and model lists on
   a checked copy of the database first, and the records about documents, the
   chats and the Paperless tokens of household members start empty. A page or a
   message from before the change can no longer act on the new Paperless.
+- **A workflow of the old Paperless cannot change the new one.** After "a
+  different Paperless" the Tagvico API key is refused and replaced. The new one
+  is shown once; a key from the container environment has to be changed there.
+  The Paperless tokens in the Telegram and Discord lists are retired too, so
+  starting a bot does not bring them back. While the question is open, no
+  Paperless token is checked, sent or saved.
+- **The bots follow a new Paperless address** without a restart of Tagvico.
 - **"Review first" applies at once.** The write mode is checked again before
   every automatic change, including new tags, correspondents and types. Results
   that were on their way wait for approval instead.

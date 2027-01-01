@@ -219,7 +219,16 @@ page asks the owner one question:
   values, suggestions, tag merges and tag exceptions, the record of which tags
   the AI set, ignored documents, the queues for OCR, failures and new scans,
   actions, approvals, chats and usage metrics. Household members enter their
-  Paperless token again. Users, settings and prompts stay.
+  Paperless token again, also those who use the Telegram or Discord bot. Users,
+  other settings and prompts stay.
+
+After **A different Paperless**, the Tagvico API key is replaced as well.
+Otherwise a workflow in the old Paperless could still announce document 12, and
+Tagvico would file document 12 of the new one. The new key is shown once. Enter
+it in the workflow of the new Paperless, or set your own in **Settings → People
+& security**. If `API_KEY` comes from the container environment, set a new one
+there and restart Tagvico; until then every request with the old key is refused.
+A saved public Paperless address is emptied too, unless it has the same host.
 
 Setting the old address again also ends the question, and nothing is lost. If the
 database has lost the entry with the old address, the question says that it is
@@ -235,10 +244,15 @@ To go back after choosing a different Paperless:
 2. In the data folder, delete `documents.db`, `documents.db-wal` and
    `documents.db-shm`.
 3. Rename `documents.db.before-new-paperless-….bak` to `documents.db`.
-4. Set the old Paperless address and start Tagvico.
+4. Set the old Paperless address and token and start Tagvico.
+5. Set a new Tagvico API key if you use one. The key you had for the other
+   Paperless is refused now.
 
 The copy holds everything the database held. Delete it when you no longer need
 it.
+
+After restoring an old backup of the data folder, check the Paperless address
+before you start Tagvico. The backup may be older than your last answer.
 
 ### History, restoration, and retry control
 
