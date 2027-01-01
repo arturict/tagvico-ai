@@ -1,15 +1,16 @@
-// services/customFieldsService.js
+// services/customFieldsService.ts
 //
-// Discovers and validates the custom fields defined in the connected
-// Paperless-ngx instance. The list is exposed to the LLM via the system
-// prompt (so the model knows which fields exist and what types they have)
-// and used locally to drop values that don't match the declared type
-// before we issue a PATCH.
+// Discovers the custom fields defined in the connected Paperless-ngx instance.
+// The list goes into the AI prompt, so the model knows which fields exist and
+// what they hold, and is used to turn the model's text into the exact form
+// Paperless accepts. Paperless rejects a whole update when one custom field has
+// the wrong form, so a value that cannot be converted is left out.
 
-import axios from 'axios';
-import { PAPERLESS_ACCEPT } from './paperlessApi';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const config = require('../config/config');
+import { boundToken, currentConnection } from './paperlessConnection';
+import { createPaperlessClient } from './paperlessHttp';
+import { errorText as errorMessage } from './safeError';
+
+const { parseMoney, parseLocalizedDate, parseNumber } = require('./ocrNormalizer');
 
 interface RawCustomField {
   id?: string | number;
@@ -24,13 +25,19 @@ interface CustomField {
   type: string;
   allowed_values?: string[];
   currency?: string;
+  /** Select fields store the id of an option, not its label. */
+  options?: Array<{ id: string; label: string }>;
 }
 interface ModelFieldValue { field_name?: unknown; name?: unknown; value?: unknown }
-interface DroppedField { field: string; reason: string }
+interface StoredField { field: number | string; value: unknown }
+type Converted = { value: unknown } | { reason: string };
 
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_TEXT_LENGTH = 128;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const VALID_DATA_TYPES = new Set([
   'string',
+  'longtext',
   'integer',
   'float',
   'boolean',
@@ -48,17 +55,6 @@ let cache: { fetchedAt: number; url: string | null; token: string | null; fields
   fields: []
 };
 
-function buildClient(paperlessUrl: string, token: string) {
-  return axios.create({
-    baseURL: paperlessUrl,
-    headers: {
-      Authorization: `Token ${token}`,
-      Accept: PAPERLESS_ACCEPT,
-      'Content-Type': 'application/json'
-    }
-  });
-}
-
 function normalizeField(raw: unknown): CustomField | null {
   if (!raw || typeof raw !== 'object') return null;
 
@@ -73,11 +69,13 @@ function normalizeField(raw: unknown): CustomField | null {
     type: normalizedType
   };
 
-  // Paperless exposes extra_data.select_options for `select` fields.
-  if (normalizedType === 'select' && field.extra_data && Array.isArray(field.extra_data.select_options)) {
-    out.allowed_values = field.extra_data.select_options.map((opt: unknown) => String(opt));
-  } else if (Array.isArray(field.extra_data?.select_options)) {
-    out.allowed_values = field.extra_data.select_options.map((opt: unknown) => String(opt));
+  // Since API version 7 an option is { id, label }; before that it was a string.
+  if (Array.isArray(field.extra_data?.select_options)) {
+    out.options = field.extra_data.select_options.map((option) => {
+      const { id, label } = (option || {}) as { id?: unknown; label?: unknown };
+      return typeof option === 'object' ? { id: String(id), label: String(label) } : { id: String(option), label: String(option) };
+    });
+    out.allowed_values = out.options.map((option) => option.label);
   }
 
   // Currency hint for monetary fields — used by the test cases and by
@@ -99,13 +97,13 @@ function normalizeField(raw: unknown): CustomField | null {
  * @returns {Promise<Array<{id, name, type, allowed_values?, currency?}>>}
  */
 async function listFields(paperlessUrl?: string, token?: string): Promise<CustomField[]> {
-  const url = paperlessUrl || config.paperless?.apiUrl;
-  const tk = token || config.paperless?.apiToken;
+  const connection = currentConnection();
+  const url = paperlessUrl || connection.url;
+  const tk = token || boundToken() || connection.token;
   if (!url || !tk) return [];
 
   const now = Date.now();
   if (
-    cache.fields.length > 0 &&
     cache.url === url &&
     cache.token === tk &&
     now - cache.fetchedAt < CACHE_TTL_MS
@@ -113,23 +111,21 @@ async function listFields(paperlessUrl?: string, token?: string): Promise<Custom
     return cache.fields;
   }
 
-  const client = buildClient(url, tk);
+  const client = createPaperlessClient(url, tk, REQUEST_TIMEOUT_MS);
   const collected: CustomField[] = [];
-  let next: string | null = '/custom_fields/';
   try {
-    while (next) {
-      const response: { data?: { results?: unknown[]; next?: string | null } } = await client.get(next);
-      const results = response?.data?.results;
-      if (!Array.isArray(results)) break;
-      for (const raw of results) {
+    for (let page = 1; ; page += 1) {
+      const { data } = await client.get('/custom_fields/', { params: { page, page_size: 250 } });
+      if (!Array.isArray(data?.results)) throw new Error('unexpected answer');
+      for (const raw of data.results) {
         const normalized = normalizeField(raw);
         if (normalized) collected.push(normalized);
       }
-      next = response?.data?.next || null;
+      if (!data.next) break;
     }
   } catch (error) {
-    console.warn('[WARN] Failed to list custom fields:', error instanceof Error ? error.message : String(error));
-    return cache.fields;
+    console.warn('[WARN] Failed to list custom fields:', errorMessage(error));
+    return cache.url === url && cache.token === tk ? cache.fields : [];
   }
 
   cache = {
@@ -172,149 +168,144 @@ function formatForPrompt(fields: CustomField[]): string {
   return JSON.stringify({ custom_fields: minimal }, null, 2);
 }
 
+const TRUE_WORDS = new Set(['true', 'yes', 'ja', 'oui', 'si', 'sì']);
+const FALSE_WORDS = new Set(['false', 'no', 'nein', 'non']);
+
 /**
- * Validate a single value against the declared type of a field. Returns
- * `null` when the value is valid, or a human-readable reason otherwise.
- *
- * @param {object} field - A normalized field (from listFields).
- * @param {*} value - The value the model produced.
- * @returns {string|null}
+ * Convert a value the model produced into what Paperless stores for this field
+ * type, or say why that is not possible. The reason never contains the value,
+ * because it is written to the log.
  */
-function validateValue(field: CustomField | undefined, value: unknown): string | null {
-  if (!field) return 'unknown field';
-  if (value === undefined) return 'missing value';
-  if (value === null) return null; // null is the universal "clear" sentinel
+function toPaperlessValue(field: CustomField | undefined, value: unknown): Converted {
+  if (!field) return { reason: 'unknown field' };
+  if (value === undefined) return { reason: 'missing value' };
+  if (value === null) return { value: null };
+  const text = typeof value === 'object' ? '' : String(value).trim();
 
-  const type = field.type;
-  switch (type) {
-    case 'string':
-      // Any string is acceptable.
-      if (typeof value === 'string') return null;
-      if (typeof value === 'number' || typeof value === 'boolean') return null;
-      return `expected string, got ${typeof value}`;
-
-    case 'integer': {
-      if (typeof value === 'number' && Number.isInteger(value)) return null;
-      if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return null;
-      return `expected integer, got ${JSON.stringify(value)}`;
-    }
+  switch (field.type) {
+    case 'integer':
+      return /^-?\d+$/.test(text) && Math.abs(Number(text)) <= 2_147_483_647
+        ? { value: Number(text) }
+        : { reason: 'expected a whole number' };
 
     case 'float': {
-      if (typeof value === 'number' && Number.isFinite(value)) return null;
-      if (typeof value === 'string') {
-        const normalized = value.trim().replace(',', '.');
-        if (normalized !== '' && !Number.isNaN(Number(normalized))) return null;
-      }
-      return `expected float, got ${JSON.stringify(value)}`;
+      // A number type or a plain decimal says what it is; "1,234" does not.
+      const [, sign, digits] = /^([-+]?)(.+)$/.exec(text) || [];
+      const plain = typeof value === 'number' || /^\d+(\.\d+)?$/.test(digits) ? Number(digits) : null;
+      const number = plain ?? parseNumber(digits || '') ?? (/^0,\d+$/.test(digits) ? Number(digits.replace(',', '.')) : null);
+      return number !== null && Number.isFinite(number) ? { value: sign === '-' ? -number : number } : { reason: 'expected one number that can be read in only one way' };
     }
 
     case 'monetary': {
-      if (typeof value === 'number' && Number.isFinite(value)) return null;
-      if (typeof value === 'string') {
-        // Accept "12.34", "12,34" (European), "CHF 1'234.50" (Swiss),
-        // and similar thousand-separated forms. Strip currency code
-        // letters and apostrophes used as thousand separators before
-        // normalising the decimal mark.
-        const cleaned = value
-          .replace(/[A-Za-z]/g, '')
-          .replace(/[\s']/g, '')
-          .replace(',', '.');
-        if (cleaned !== '' && !Number.isNaN(Number(cleaned))) return null;
-      }
-      return `expected monetary, got ${JSON.stringify(value)}`;
+      const money = parseMoney(typeof value === 'number' ? value : text);
+      return money ? { value: `${money.currency}${money.amount.toFixed(2)}` } : { reason: 'expected one amount, with a known currency or none, that can be read in only one way' };
     }
 
     case 'boolean': {
-      if (typeof value === 'boolean') return null;
-      if (typeof value === 'string') {
-        const normalized = value.trim().toLowerCase();
-        if (['true', 'false'].includes(normalized)) return null;
-      }
-      return `expected boolean ("true"/"false"), got ${JSON.stringify(value)}`;
+      const word = text.toLowerCase();
+      if (TRUE_WORDS.has(word)) return { value: true };
+      return FALSE_WORDS.has(word) ? { value: false } : { reason: 'expected true or false' };
     }
 
     case 'date': {
-      if (typeof value !== 'string') return `expected date string, got ${typeof value}`;
-      if (!Number.isNaN(Date.parse(value))) return null;
-      return `expected ISO date, got ${JSON.stringify(value)}`;
+      const date = parseLocalizedDate(text);
+      return date ? { value: date } : { reason: 'expected one complete date that can be read in only one way' };
     }
 
-    case 'url': {
-      if (typeof value !== 'string') return `expected url string, got ${typeof value}`;
-      try {
-        // new URL rejects bare strings like "not a url".
-        new URL(value);
-        return null;
-      } catch {
-        return `expected url, got ${JSON.stringify(value)}`;
-      }
-    }
+    case 'url':
+      return URL.canParse(text) ? { value: text } : { reason: 'expected a web address' };
 
     case 'select': {
-      if (typeof value !== 'string') return `expected select label, got ${typeof value}`;
-      if (!Array.isArray(field.allowed_values) || field.allowed_values.length === 0) return null;
-      if (field.allowed_values.includes(value)) return null;
-      return `select value ${JSON.stringify(value)} not in allowed_values`;
+      const wanted = text.toLowerCase();
+      const option = (field.options || []).find(({ id, label }) => label.toLowerCase() === wanted || id === text);
+      return option ? { value: option.id } : { reason: 'not one of the options of this field' };
     }
 
     case 'documentlink': {
-      // Paperless document links are integers (or strings of digits).
-      if (typeof value === 'number' && Number.isInteger(value)) return null;
-      if (typeof value === 'string' && /^\d+$/.test(value.trim())) return null;
-      return `expected document id, got ${JSON.stringify(value)}`;
+      const parts = Array.isArray(value) ? value.map(String) : text.split(',');
+      const ids = parts.map((part) => part.trim());
+      return ids.length && ids.every((id) => /^[1-9]\d*$/.test(id))
+        ? { value: ids.map(Number) }
+        : { reason: 'expected document ids' };
     }
 
+    case 'longtext':
+      return text ? { value: text } : { reason: 'expected text' };
+
     default:
-      return null;
+      if (!text) return { reason: 'expected text' };
+      return text.length <= MAX_TEXT_LENGTH ? { value: text } : { reason: `longer than ${MAX_TEXT_LENGTH} characters` };
   }
+}
+
+/** The suggested values that say something, each with its field name. */
+function filledIn(suggested: unknown): Array<{ key: string; name: string; value: unknown }> {
+  return Object.entries(suggested && typeof suggested === 'object' ? suggested : {}).flatMap(([key, raw]) => {
+    if (!raw || typeof raw !== 'object') return [];
+    const { field_name, name, value } = raw as ModelFieldValue;
+    // Models leave fields they found nothing for empty. That is not a request
+    // to clear a value somebody entered.
+    if (value === null || value === undefined || String(value).trim() === '') return [];
+    return [{ key, name: String(field_name || name || key).trim(), value }];
+  });
 }
 
 /**
- * Filter and validate a model-supplied `custom_fields` object so the
- * resulting payload can be safely PATCHed to Paperless. Invalid entries
- * are dropped and logged (without ever including the document body).
- *
- * @param {Array<object>} fields - From listFields().
- * @param {object} modelOutput - { field_name: { field_name, value } | { name, value } }
- * @returns {{ valid: object, dropped: Array<{ field: string, reason: string }> }}
+ * Parts the suggested values into those that fit their field and, as text for a
+ * person, those that do not. Fields Paperless does not have stay out of both.
  */
-function sanitize(fields: CustomField[], modelOutput: unknown): { valid: Record<string, unknown>; dropped: DroppedField[] } {
-  const valid: Record<string, unknown> = {};
-  const dropped: DroppedField[] = [];
-  if (!modelOutput || typeof modelOutput !== 'object') {
-    return { valid, dropped };
+async function checkSuggestions(suggested: unknown): Promise<{ usable: Record<string, unknown>; unusable: string[] }> {
+  const known = new Map((await listFields()).map((field) => [field.name.toLowerCase(), field]));
+  const usable: Record<string, unknown> = {};
+  const unusable: string[] = [];
+  for (const { key, name, value } of filledIn(suggested)) {
+    const field = known.get(name.toLowerCase());
+    const converted = field ? toPaperlessValue(field, value) : null;
+    if (converted && 'reason' in converted) unusable.push(`${field?.name}: ${String(value).slice(0, 200)} (${converted.reason})`);
+    // An unknown name may be a field added since the list was read.
+    else usable[key] = { field_name: name, value };
   }
-  const byName = new Map();
-  for (const f of fields || []) {
-    if (f && f.name) byName.set(String(f.name).toLowerCase(), f);
-  }
+  return { usable, unusable };
+}
 
-  for (const [key, raw] of Object.entries(modelOutput)) {
-    if (!raw || typeof raw !== 'object') continue;
-    const value = raw as ModelFieldValue;
-    const name = String(value.field_name || value.name || key).toLowerCase();
-    const field = byName.get(name);
-    if (!field) {
-      dropped.push({ field: name, reason: 'unknown field' });
+interface SuggestedField extends StoredField { key: string; name: string; suggested: unknown }
+
+/** The suggested values that fit their field, in the form Paperless stores them. */
+async function convertSuggestions(suggested: unknown, findField: (name: string) => Promise<unknown>): Promise<SuggestedField[]> {
+  const fields = new Map((await listFields()).map((field) => [field.name.toLowerCase(), field]));
+  const converted: SuggestedField[] = [];
+  for (const { key, name, value } of filledIn(suggested)) {
+    const field = fields.get(name.toLowerCase()) || normalizeField(await findField(name));
+    const result = toPaperlessValue(field || undefined, value);
+    if ('reason' in result || !field?.id) {
+      console.warn(`[WARN] ${field?.name ? `Custom field "${field.name}"` : 'A suggested custom field'} left out: ${'reason' in result ? result.reason : 'unknown field'}`);
       continue;
     }
-    const reason = validateValue(field, value.value);
-    if (reason) {
-      // Logging only field name + reason, never the value or document body.
-      console.warn(`[WARN] Custom field "${field.name}" value rejected: ${reason}`);
-      dropped.push({ field: field.name, reason });
-      continue;
-    }
-    valid[field.name] = value.value;
+    converted.push({ key, name, suggested: value, field: field.id, value: result.value });
   }
+  return converted;
+}
 
-  return { valid, dropped };
+/**
+ * The complete custom-field list for a Paperless update: the new values, then
+ * every other value the document has. Paperless replaces the whole list, so
+ * leaving out an existing value would delete it.
+ */
+function mergeValues(values: StoredField[], existing: StoredField[] = []): StoredField[] {
+  const merged = new Map(values.map(({ field, value }) => [Number(field), { field, value }]));
+  for (const current of existing) {
+    if (!merged.has(Number(current.field))) merged.set(Number(current.field), current);
+  }
+  return [...merged.values()];
 }
 
 module.exports = {
+  checkSuggestions,
   listFields,
   invalidate,
   formatForPrompt,
-  validateValue,
-  sanitize
+  normalizeField,
+  toPaperlessValue,
+  convertSuggestions,
+  mergeValues
 };

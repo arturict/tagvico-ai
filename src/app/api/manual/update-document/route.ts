@@ -4,7 +4,8 @@ import {
   apiError,
   ApiError,
   readJsonBody,
-  requireApiUser
+  requireApiUser,
+  changesRecords
 } from '@/lib/server/auth';
 import { manualBackendRequest } from '@/lib/server/manual-backend';
 import { workspaceFor } from '@/lib/server/workspace';
@@ -16,12 +17,13 @@ type UpdateBody = {
   documentType?: unknown;
   title?: unknown;
   ownerId?: unknown;
+  connection?: unknown;
 };
 
-const optionalText = (value: unknown, maxLength: number) =>
-  typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
+const text = (value: unknown, maxLength: number) =>
+  typeof value === 'string' ? value.trim().slice(0, maxLength) : undefined;
 
-export async function POST(request: Request) {
+export const POST = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -37,23 +39,25 @@ export async function POST(request: Request) {
     if (ownerId !== null && (!Number.isSafeInteger(ownerId) || ownerId <= 0)) {
       throw new ApiError(400, 'Owner must be a valid Paperless user id.');
     }
-    const tags = Array.isArray(body.tags)
-      ? body.tags.map(String).map((tag) => tag.trim()).filter(Boolean).slice(0, 500)
-      : [];
+    if (body.tags !== undefined && !Array.isArray(body.tags)) throw new ApiError(400, 'Tags must be a list of names.');
+    const tags = body.tags?.map((tag) => String(tag).trim()).filter(Boolean).slice(0, 500);
 
+    // JSON leaves out what is undefined: a field the page did not send stays
+    // as it is in Paperless, and only an empty text clears one.
     return await manualBackendRequest(request, '/manual/updateDocument', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         documentId,
         tags,
-        correspondent: optionalText(body.correspondent, 500),
-        documentType: optionalText(body.documentType, 500),
-        title: optionalText(body.title, 1000),
-        ownerId
+        correspondent: text(body.correspondent, 500),
+        documentType: text(body.documentType, 500),
+        title: text(body.title, 1000),
+        ownerId: ownerId ?? undefined,
+        connection: text(body.connection, 64)
       })
     }, 60_000);
   } catch (error) {
     return apiError(error);
   }
-}
+});

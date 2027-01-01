@@ -1,11 +1,13 @@
+// Before anything can log: no credential or document text reaches the log.
+require('./services/safeError').guardConsole();
 const express = require('express');
+import { errorText as errorMessage, PublicError } from './services/safeError';
 const cron = require('node-cron');
 const path = require('path');
+const { readFileSync } = require('fs');
 const fs = require('fs').promises;
 const { resolveDataDirectory } = require('./services/dataDirectory');
 const config = require('./config/config');
-const paperlessService = require('./services/paperlessService');
-const AIServiceFactory = require('./services/aiServiceFactory');
 const documentModel = require('./models/document');
 const setupService = require('./services/setupService');
 const setupRoutes = require('./routes/setup');
@@ -13,12 +15,10 @@ const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const Logger = require('./services/loggerService');
 const swaggerUi = require('swagger-ui-express');
-const swaggerSpec = require('./swagger');
 const historyService = require('./services/historyService');
-const { buildUpdateData } = require('./services/documentUpdateService');
-const { compareMetadata } = require('./services/metadataDiff');
 const { resolveEnv } = require('./services/configHelpers');
 const scanScheduler = require('./services/scanScheduler');
+const { runScan } = require('./services/documentPipeline');
 type HttpRequest = Record<string, unknown>;
 type NextFunction = () => void;
 interface HttpResponse {
@@ -29,65 +29,45 @@ interface HttpResponse {
   status(code: number): HttpResponse;
   json(body: unknown): HttpResponse;
 }
-interface DocumentRecord { id: number; title: string; created?: string; owner?: number }
-interface AnalysisRecord {
-  error?: unknown;
-  document: {
-    held_for_review?: string[];
-    tags?: unknown;
-    title?: string;
-    document_date?: string;
-    document_type?: string;
-    custom_fields?: Record<string, { field_name?: string; value?: string }>;
-    correspondent?: string;
-    language?: string;
-  };
-  metrics?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
-}
-interface UpdateData {
-  tags?: number[];
-  title?: string;
-  created?: string;
-  document_type?: number;
-  custom_fields?: unknown[];
-  correspondent?: number;
-  language?: string;
-  owner?: number;
-}
-interface NamedResource { name: string }
-type OriginalData = Record<string, unknown>;
-interface ScanControl { running: boolean; stopRequested: boolean; startedAt: string | null; source: string | null }
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+const swaggerSpec = JSON.parse(readFileSync(path.join(__dirname, 'openapi.json'), 'utf8'));
 const { isAuthenticated } = require('./routes/auth');
 const { createRateLimiter } = require('./services/rateLimiter');
-const tagGroupService = require('./services/tagGroupService');
-const reviewService = require('./services/reviewService');
 const { blockLegacyPublicImages, removeLegacyPublicThumbnailCache } = require('./services/staticPathSecurity');
 const telemetryService = require('./services/telemetryService');
 const telegramBotService = require('./services/telegramBotService');
-const discordBotService = require('./services/discordBotService');
+const settingsRuntimeSync = require('./services/settingsRuntimeSync');
 const actionSyncService = require('./services/actionSyncService');
 
-const htmlLogger = new Logger({
+// Each logger also copies everything written to the console into its file.
+new Logger({
   logFile: 'logs.html',
   format: 'html',
   timestamp: true,
   maxFileSize: 1024 * 1024 * 10
 });
 
-const txtLogger = new Logger({
+new Logger({
   logFile: 'logs.txt',
   format: 'txt',
   timestamp: true,
   maxFileSize: 1024 * 1024 * 10
 });
 
-const app = express();
-let runningTask = false;
-const globalState = global as typeof global & { __tagvicoScanControl?: ScanControl };
-const scanControl = globalState.__tagvicoScanControl || { running: false, stopRequested: false, startedAt: null, source: null };
-globalState.__tagvicoScanControl = scanControl;
+// discord.js is large, so the bot is loaded when it is first switched on. After
+// that it follows the settings by itself.
+let discordBotService: { start(): void; stop(): Promise<void> } | null = null;
+function startDiscordBot() {
+  if (discordBotService || config.discord?.enabled !== 'yes') return;
+  try {
+    const service: { start(): void; stop(): Promise<void> } = require('./services/discordBotService');
+    discordBotService = service;
+    service.start();
+  } catch (error) {
+    console.warn('[Discord] Bot startup error (server continues):', errorMessage(error));
+  }
+}
 
+const app = express();
 
 const allowedOrigins = String(process.env.CORS_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const corsOptions = {
@@ -239,254 +219,12 @@ async function initializeDataDirectory() {
   }
 }
 
-// Save OpenAPI specification to file
-async function saveOpenApiSpec() {
-  const openApiDir = path.join(process.cwd(), 'OPENAPI');
-  const openApiPath = path.join(openApiDir, 'openapi.json');
-  try {
-    // Ensure the directory exists
-    try {
-      await fs.access(openApiDir);
-    } catch {
-      console.log('Creating OPENAPI directory...');
-      await fs.mkdir(openApiDir, { recursive: true });
-    }
-    
-    // Write the specification to file
-    await fs.writeFile(openApiPath, JSON.stringify(swaggerSpec, null, 2));
-    console.log(`OpenAPI specification saved to ${openApiPath}`);
-    return true;
-  } catch (error) {
-    console.error('Failed to save OpenAPI specification:', error);
-    return false;
-  }
-}
-
-// Document processing functions
-async function processDocument(doc: DocumentRecord, existingTags: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], ownUserId: number | null) {
-  const isProcessed = await documentModel.isDocumentProcessed(doc.id);
-  if (isProcessed) return null;
-  if (await documentModel.isDocumentFailed(doc.id)) return null;
-  if (await documentModel.isDocumentIgnored(doc.id)) return null;
-  // A queued review remains authoritative even if Automatic mode is enabled later.
-  // Do not pay for inference again or write around the human review decision.
-  if (await reviewService.hasActiveSuggestion(doc.id)) return null;
-  const reviewMode = reviewService.isReviewModeEnabled();
-  // Reserve before making the paid model request. A pending/staging review row
-  // is an explicit marker that this document has already been analyzed.
-  const reviewReservation = reviewMode
-    ? await reviewService.reserveSuggestion(doc, 'automatic')
-    : null;
-  if (reviewMode && !reviewReservation) return null;
-
-  await documentModel.setProcessingStatus(doc.id, doc.title, 'processing');
-  try {
-    // Check if the Document can be edited
-    const documentEditable = await paperlessService.getPermissionOfDocument(doc.id);
-    if (!documentEditable) {
-      console.log(`[DEBUG] Document belongs to: ${documentEditable}, skipping analysis`);
-      console.log(`[DEBUG] Document ${doc.id} not editable by Tagvico AI user, skipping analysis`);
-      if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, 'document is not editable');
-      return null;
-    }
-    console.log(`[DEBUG] Document ${doc.id} rights for AI User - processed`);
-
-    let [content, originalData] = await Promise.all([
-      paperlessService.getDocumentContent(doc.id),
-      paperlessService.getDocument(doc.id)
-    ]);
-
-    if (!content || content.length < config.minContentLength) {
-      console.log(`[DEBUG] Document ${doc.id} has insufficient OCR content`);
-      if (config.ocr?.enabled === 'yes') {
-        await documentModel.addToOcrQueue(doc.id, doc.title, 'short_content');
-      } else {
-        await documentModel.addFailedDocument(doc.id, doc.title, 'short_content_ocr_disabled', 'ocr');
-      }
-      await documentModel.setProcessingStatus(doc.id, doc.title, 'failed');
-      if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, 'insufficient OCR content');
-      return null;
-    }
-
-    if (content.length > 50000) content = content.substring(0, 50000);
-
-    const aiService = AIServiceFactory.getService();
-    const policy = tagGroupService.getConfig();
-    const promptTags = policy.enabled ? policy.vocabulary : existingTags;
-    const analysis = await aiService.analyzeDocument(content, promptTags, existingCorrespondentList, existingDocumentTypesList, doc.id);
-    console.log('Response from AI service:', analysis);
-    if (analysis.error) throw new Error(`[ERROR] Document analysis failed: ${analysis.error}`);
-
-    if (reviewReservation) {
-      const suggestion = await reviewService.stageSuggestion(reviewReservation.id, {
-        doc,
-        analysis,
-        originalData,
-        content
-      });
-      if (!suggestion) throw new Error('Review reservation could not be staged');
-      await documentModel.setProcessingStatus(doc.id, doc.title, 'complete');
-      return { reviewSuggestion: suggestion };
-    }
-
-    await documentModel.setProcessingStatus(doc.id, doc.title, 'complete');
-    return { analysis, originalData, content };
-  } catch (error) {
-    if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, errorMessage(error));
-    throw error;
-  }
-}
-
-async function saveDocumentChanges(docId: number, updateData: UpdateData, analysis: AnalysisRecord, originalData: OriginalData) {
-  await documentModel.saveOriginalSnapshot(docId, originalData);
-  const before = await paperlessService.getDocument(docId);
-  const after = await paperlessService.updateDocument(docId, { ...updateData });
-  if (!after) throw new Error(`Paperless-ngx rejected the metadata update for document ${docId}`);
-  const metrics = {
-    promptTokens: analysis.metrics?.promptTokens || 0,
-    completionTokens: analysis.metrics?.completionTokens || 0,
-    totalTokens: analysis.metrics?.totalTokens || 0
-  };
-  const historySaved = historyService.addToHistory(
-    docId,
-    Array.isArray(after.tags) ? after.tags : updateData.tags || [],
-    after.title || updateData.title || null,
-    analysis.document.correspondent || null,
-    compareMetadata(before || {}, after || {}),
-    {
-      eventType: 'processed',
-      source: 'automatic',
-      metadata: after,
-      metrics
-    }
-  );
-  if (!historySaved) throw new Error(`Could not persist history for document ${docId}`);
-  const metricsSaved = await documentModel.addOpenAIMetrics(
-    docId,
-    metrics.promptTokens,
-    metrics.completionTokens,
-    metrics.totalTokens
-  );
-  if (!metricsSaved) throw new Error(`Could not persist token metrics for document ${docId}`);
-  await documentModel.addProcessedDocument(docId, after.title || updateData.title);
-}
-
-async function processAndSaveDocument(doc: DocumentRecord, existingTagNames: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], ownUserId: number | null) {
-  for (let attempt = 1; attempt <= config.maxRetries; attempt += 1) {
-    try {
-      const result = await processDocument(doc, existingTagNames, existingCorrespondentList, existingDocumentTypesList, ownUserId);
-      if (!result) {
-        await documentModel.completeRescanRequest(doc.id);
-        return;
-      }
-      if (result.reviewSuggestion) {
-        await documentModel.completeRescanRequest(doc.id);
-        return;
-      }
-      const { analysis, originalData, content } = result;
-      const updateData = await buildUpdateData(analysis, doc, content);
-      await saveDocumentChanges(doc.id, updateData, analysis, originalData);
-      await documentModel.completeRescanRequest(doc.id);
-      return;
-    } catch (error) {
-      console.error(`[ERROR] processing document ${doc.id} (attempt ${attempt}/${config.maxRetries}):`, error);
-      if (attempt === config.maxRetries) {
-        const message = error instanceof Error ? error.message : String(error);
-        await documentModel.addFailedDocument(doc.id, doc.title, 'ai_failed', 'ai', message);
-        await documentModel.setProcessingStatus(doc.id, doc.title, 'failed');
-        await documentModel.completeRescanRequest(doc.id);
-      }
-    }
-  }
-}
-
-async function includeRequestedRescans(documents: DocumentRecord[]) {
-  const merged = new Map(documents.map((document) => [Number(document.id), document]));
-  const requests = await documentModel.getPendingRescanRequests(500);
-  for (const request of requests) {
-    const documentId = Number(request.document_id);
-    if (!Number.isInteger(documentId) || merged.has(documentId)) continue;
-    try {
-      const document = await paperlessService.getDocument(documentId);
-      if (document?.id) merged.set(documentId, document);
-      else await documentModel.completeRescanRequest(documentId);
-    } catch (error) {
-      console.warn(`[WARN] Could not load requested rescan document ${documentId}:`, errorMessage(error));
-      await documentModel.completeRescanRequest(documentId);
-    }
-  }
-  return [...merged.values()];
-}
-
-async function processDocumentCollection(documents: DocumentRecord[], existingTagNames: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], ownUserId: number | null) {
-  const args: [string[], string[], string[], number | null] = [existingTagNames, existingCorrespondentList, existingDocumentTypesList, ownUserId];
-  if (config.processingMode === 'batch') {
-    await Promise.all(documents.map((doc) => processAndSaveDocument(doc, ...args)));
-    return;
-  }
-  for (const doc of documents) {
-    if (scanControl.stopRequested) break;
-    await processAndSaveDocument(doc, ...args);
-  }
-}
-
 // Main scanning functions
-async function scanInitial() {
+async function scanDocuments(source: 'scheduler' | 'startup') {
   try {
-    const isConfigured = await setupService.isConfigured();
-    if (!isConfigured) {
-      console.log('[ERROR] Setup not completed. Skipping document scan.');
-      return;
-    }
+    if (!await runScan(source)) console.log('[DEBUG] A document scan is already running');
   } catch (error) {
-    console.error('[ERROR] during initial document scan:', error);
-    return;
-  }
-  // The startup scan takes the same lock as scheduled and manual scans, so it
-  // can be stopped and never works on the same documents as another scan.
-  await scanDocuments('startup');
-}
-
-async function scanDocuments(source = 'scheduler') {
-  if (runningTask || scanControl.running) {
-    console.log('[DEBUG] Task already running');
-    return;
-  }
-
-  runningTask = true;
-  scanControl.running = true;
-  scanControl.stopRequested = false;
-  scanControl.startedAt = new Date().toISOString();
-  scanControl.source = source;
-  try {
-    let [existingTags, documents, ownUserId, existingCorrespondentList, existingDocumentTypes] = await Promise.all([
-      paperlessService.getTags(),
-      paperlessService.getAllDocuments(),
-      paperlessService.getOwnUserID(),
-      paperlessService.listCorrespondentsNames(),
-      paperlessService.listDocumentTypesNames()
-    ]);
-
-    //get existing correspondent list
-    existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedResource) => correspondent.name);
-    
-    //get existing document types list
-    let existingDocumentTypesList = existingDocumentTypes.map((docType: NamedResource) => docType.name);
-    
-    // Extract tag names from tag objects
-    const existingTagNames = existingTags.map((tag: NamedResource) => tag.name);
-
-    documents = await includeRequestedRescans(documents);
-    await processDocumentCollection(documents, existingTagNames, existingCorrespondentList, existingDocumentTypesList, ownUserId);
-  } catch (error) {
-    console.error('[ERROR]  during document scan:', error);
-  } finally {
-    runningTask = false;
-    scanControl.running = false;
-    scanControl.stopRequested = false;
-    scanControl.startedAt = null;
-    scanControl.source = null;
-    console.log('[INFO] Task completed');
+    console.error('[ERROR] during document scan:', errorMessage(error));
   }
 }
 
@@ -584,62 +322,54 @@ app.get('/health', async (_req: HttpRequest, res: HttpResponse) => {
 
 // Error handler
 app.use((err: Error, _req: HttpRequest, res: HttpResponse, _next: NextFunction) => {
-  console.error(err.stack);
+  console.error('[ERROR] in a request:', err);
+  if (err instanceof PublicError) return void res.status(err.status || 500).json({ error: err.message });
   res.status(500).send('Something broke!');
 });
 
-// Start scanning
+// Schedules are registered even before first-run setup is complete and while
+// Paperless is away. Each run checks that setup is done, so nothing needs a
+// restart later.
+function registerSchedules() {
+  const whenConfigured = (name: string, run: () => Promise<void>) => async () => {
+    try {
+      if (await setupService.isConfigured()) await run();
+    } catch (error) {
+      console.error(`[${name}] Failed:`, errorMessage(error));
+    }
+  };
+
+  scanScheduler.register(whenConfigured('SCAN', () => scanDocuments('scheduler')), () => setupService.reloadRuntimeConfig());
+
+  if (config.reconciliationEnabled === 'yes') {
+    cron.schedule(config.reconciliationInterval, whenConfigured('RECONCILIATION', async () => {
+      const result = await require('./services/reconciliationService').run();
+      if (result.removed) console.log(`[RECONCILIATION] Removed ${result.removed} stale local document(s)`);
+    }));
+  }
+
+  const actionSyncInterval = process.env.ACTION_SYNC_INTERVAL || '*/10 * * * *';
+  if (cron.validate(actionSyncInterval)) {
+    cron.schedule(actionSyncInterval, whenConfigured('ACTION SYNC', async () => {
+      const result = await actionSyncService.reconcileAllCases();
+      if (result.changed || result.failed) console.log(`[ACTION SYNC] checked=${result.checked} changed=${result.changed} failed=${result.failed}`);
+    }));
+  } else {
+    console.warn(`[ACTION SYNC] Ignoring invalid ACTION_SYNC_INTERVAL: ${actionSyncInterval}`);
+  }
+}
+
 async function startScanning() {
   try {
-    // Register the watcher even before first-run setup is complete. Scheduled
-    // callbacks remain inert until setup closes, while later Settings writes
-    // can enable or change the scan schedule without restarting the process.
-    scanScheduler.register(async () => {
-      if (!await setupService.isConfigured()) return;
-      await scanDocuments();
-    }, () => setupService.reloadRuntimeConfig());
-
-    const isConfigured = await setupService.isConfigured();
-    if (!isConfigured) {
+    registerSchedules();
+    if (!await setupService.isConfigured()) {
       console.log('Setup not completed. Open /setup on the published Tagvico address, for example http://localhost:8080/setup with the documented Compose file.');
       return;
     }
-
-    const userId = await paperlessService.getOwnUserID();
-    if (!userId) {
-      console.error('Failed to get own user ID. Abort scanning.');
-      return;
-    }
-
     console.log('Configured scan interval:', config.scanInterval);
-    console.log(`Starting initial scan at ${new Date().toISOString()}`);
-    if(config.disableAutomaticProcessing != 'yes') {
-      await scanInitial();
-    }
-    if (config.reconciliationEnabled === 'yes') {
-      const reconciliationService = require('./services/reconciliationService');
-      cron.schedule(config.reconciliationInterval, async () => {
-        try {
-          const result = await reconciliationService.run();
-          if (result.removed) console.log(`[RECONCILIATION] Removed ${result.removed} stale local document(s)`);
-        } catch (error) {
-          console.error('[RECONCILIATION] Failed:', errorMessage(error));
-        }
-      });
-    }
-    const actionSyncInterval = process.env.ACTION_SYNC_INTERVAL || '*/10 * * * *';
-    if (cron.validate(actionSyncInterval)) {
-      cron.schedule(actionSyncInterval, async () => {
-        try {
-          const result = await actionSyncService.reconcileAllCases();
-          if (result.changed || result.failed) console.log(`[ACTION SYNC] checked=${result.checked} changed=${result.changed} failed=${result.failed}`);
-        } catch (error) { console.warn('[ACTION SYNC] Failed:', errorMessage(error)); }
-      });
-    } else {
-      console.warn(`[ACTION SYNC] Ignoring invalid ACTION_SYNC_INTERVAL: ${actionSyncInterval}`);
-    }
+    if (config.disableAutomaticProcessing !== 'yes') await scanDocuments('startup');
   } catch (error) {
-    console.error('[ERROR] in startScanning:', error);
+    console.error('[ERROR] in startScanning:', errorMessage(error));
   }
 }
 
@@ -672,7 +402,7 @@ async function gracefulShutdown(signal: NodeJS.Signals) {
   try {
     await Promise.all([
       telegramBotService.stop(),
-      discordBotService.stop(),
+      discordBotService?.stop(),
     ]);
     console.log('[DEBUG] Closing database...');
     await documentModel.closeDatabase();
@@ -699,18 +429,15 @@ async function startServer() {
     await initializeDataDirectory();
     // Idempotent schema migration for the history.diff JSON column.
     historyService.migrate();
-    const recoveredReviews = await documentModel.recoverApplyingReviewSuggestions();
-    if (recoveredReviews) console.log(`[REVIEW] Recovered ${recoveredReviews} interrupted suggestion(s)`);
-    const ocrService = require('./services/ocrService');
-    const recovered = await ocrService.recoverInterruptedJobs();
-    if (recovered) console.log(`[OCR] Recovered ${recovered} interrupted job(s)`);
-    await saveOpenApiSpec(); // Save OpenAPI specification on startup
+    const { reviews, ocrJobs } = documentModel.recoverInterruptedWork();
+    if (reviews) console.log(`[REVIEW] Recovered ${reviews} interrupted suggestion(s)`);
+    if (ocrJobs) console.log(`[OCR] Recovered ${ocrJobs} interrupted job(s)`);
     // Warm the dynamic model-pricing catalog (models.dev) in the background so
     // the dashboard cost estimate uses live prices. Non-blocking and offline-safe.
     try {
       require('./services/pricingCatalog').warmUp();
     } catch (error) {
-      console.warn('[WARNING] Could not warm model pricing catalog:', error instanceof Error ? error.message : String(error));
+      console.warn('[WARNING] Could not warm model pricing catalog:', errorMessage(error));
     }
     app.listen(port, (error?: Error) => {
       // Express 5 reports listen errors such as a used port here.
@@ -721,9 +448,8 @@ async function startServer() {
       console.log(`Server running on port ${port}`);
       telemetryService.start();
       telegramBotService.start();
-      try { discordBotService.start(); } catch (error) {
-        console.warn('[Discord] Bot startup error (server continues):', error instanceof Error ? error.message : String(error));
-      }
+      startDiscordBot();
+      settingsRuntimeSync.onSettingsChange(startDiscordBot);
       startScanning();
     });
   } catch (error) {

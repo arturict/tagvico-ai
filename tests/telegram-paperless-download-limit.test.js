@@ -1,8 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { createServer } = require('node:http');
 
 const { TelegramPaperlessClient } = require('../dist/services/telegramPaperlessClient');
+
+// The client only talks to the Paperless Tagvico is connected to.
+process.env.TAGVICO_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'download-limit-'));
+test.after(async () => {
+  await require('../dist/models/document').closeDatabase();
+  fs.rmSync(process.env.TAGVICO_DATA_DIR, { recursive: true, force: true });
+});
 
 test('Paperless download limit aborts a chunked response before metadata lookup', async () => {
   const responseBytes = 51 * 1024 * 1024;
@@ -43,6 +53,7 @@ test('Paperless download limit aborts a chunked response before metadata lookup'
   try {
     const address = server.address();
     assert.ok(address && typeof address === 'object');
+    process.env.PAPERLESS_API_URL = `http://127.0.0.1:${address.port}/api`;
     const client = new TelegramPaperlessClient(
       `http://127.0.0.1:${address.port}/api`,
       'local-test-token'

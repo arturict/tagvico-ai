@@ -7,7 +7,7 @@ const parseUrl = require('parseurl');
 
 function decodeAndNormalizePath(rawUrl: unknown): string | null {
   const requestTarget = String(rawUrl || '');
-  let rawPath = '';
+  let rawPath: string;
 
   try {
     // Use the exact parser Express uses so unusual absolute-form request

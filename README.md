@@ -256,17 +256,17 @@ Provider-specific setup and troubleshooting live in [`docs/providers/`](docs/pro
 
 ### Model selection
 
-For routine filing, Tagvico recommends `openai/gpt-5.4-mini` through OpenRouter
-or `gpt-5.4-mini` through OpenAI direct. Use `gpt-5.4-nano` for clean,
-high-volume documents when cost matters more than edge cases. OpenRouter also
-offers `openrouter/free` for a low-stakes trial, but its free-model routing is
-intentionally not the reliability default.
+For routine filing, Tagvico recommends GPT-6 Luna: `openai/gpt-6-luna` through
+OpenRouter or `gpt-6-luna` through OpenAI direct, at $0.10/$0.50 per 1M
+input/output tokens. If it gets some of your documents wrong, try
+`gpt-6.1-terra` ($1/$5). OpenRouter also offers `openrouter/free` for a
+low-stakes trial, but the model behind it changes, so it is not a reliable
+default. Checked on 2026-12-31; see [Model providers](docs/providers/README.md)
+for every provider and its source.
 
-For the Luna tier, use `gpt-6-luna` (OpenAI direct) or `openai/gpt-6-luna`
-(OpenRouter); it is generally available and lists at $0.10/$0.50 per 1M
-input/output tokens. `gpt-5.6-luna` still works for accounts that select it.
-ChatGPT plan and Codex accounts see Luna only when their account's model list
-reports it.
+A model you already chose stays selected. When its provider has retired it, or
+has announced a date for that, Settings and the scan result name a replacement;
+Tagvico never switches models by itself.
 
 ## Environment contract
 

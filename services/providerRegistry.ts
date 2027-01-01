@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { gatewayHeaders } from './gatewayHeaders';
 import type {
   ModelDescriptor,
   ProviderFieldDescriptor,
@@ -17,8 +18,10 @@ type RuntimeAdapter =
   | 'native-ollama'
   | 'typesafe-systemone';
 type DiscoveryKind = 'openai' | 'ollama' | 'chatgpt' | 'codex' | 'copilot' | 'static';
-const MAX_DISCOVERY_RESPONSE_BYTES = 1024 * 1024;
-const MAX_DISCOVERY_MODELS = 500;
+// OpenRouter's catalog was 998,562 bytes with 491 models on 2026-12-31.
+const MAX_DISCOVERY_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_DISCOVERY_MODELS = 2_000;
+export const OPENCODE_BASE_URL = 'https://opencode.ai/inference/go/openai/v1';
 
 interface ProviderDefinition {
   id: ProviderInstanceId;
@@ -120,9 +123,12 @@ const definitions = [
       }
     ],
     suggestedModels: [
-      { id: 'openai/gpt-6-luna', name: 'GPT-6 Luna', description: 'Recommended default; availability is verified against your live catalog.' },
-      { id: 'openai/gpt-5.4-mini', name: 'GPT-5.4 Mini', description: 'Curated balanced suggestion; availability is verified against your live catalog.' },
-      { id: 'openrouter/free', name: 'OpenRouter Free router', description: 'Curated trial suggestion with variable availability.' }
+      { id: 'openai/gpt-6-luna', name: 'GPT-6 Luna', description: 'Recommended default: cheap, fast and accurate for filing and chat.' },
+      { id: 'openai/gpt-6.1-terra', name: 'GPT-6.1 Terra', description: 'For documents Luna gets wrong; ten times the price.' },
+      { id: 'anthropic/claude-haiku-5.5', name: 'Claude Haiku 5.5', description: 'Anthropic model at the price of Luna.' },
+      { id: 'mistralai/mistral-5-flash', name: 'Mistral 5 Flash', description: 'Low-cost model from a European company.' },
+      { id: 'qwen/qwen4-35b-a3b', name: 'Qwen4 35B', description: 'Open-weight model at the lowest price in this list.' },
+      { id: 'openrouter/free', name: 'OpenRouter Free router', description: 'Rotates among free models. For trials only.' }
     ],
     manualModelInput: true
   },
@@ -183,7 +189,7 @@ const definitions = [
   {
     id: 'opencode',
     name: 'OpenCode Go',
-    description: 'OpenAI-compatible inference through Vercel AI SDK.',
+    description: 'Subscription with a fixed price for open and small models. OpenCode designs it for coding agents; check its terms before you file documents with it.',
     icon: {
       path: '/provider-icons/opencode.svg',
       source: 'https://svgl.app/library/opencode-dark.svg'
@@ -199,12 +205,15 @@ const definitions = [
     }).strict(),
     fields: [
       {
-        ...url('baseUrl', 'Base URL', 'OPENCODE_BASE_URL', true, 'https://opencode.ai/zen/go/v1'),
-        placeholder: 'https://opencode.ai/zen/go/v1'
+        ...url('baseUrl', 'Base URL', 'OPENCODE_BASE_URL', true, OPENCODE_BASE_URL),
+        placeholder: OPENCODE_BASE_URL
       },
       secret('apiKey', 'API key', 'OPENCODE_API_KEY', true)
     ],
-    suggestedModels: [],
+    suggestedModels: [
+      { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', description: 'Default: low price, no data retention, available without changing the workspace regions.' },
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: 'Largest allowance; needs the "Global" region in the OpenCode privacy settings.' }
+    ],
     manualModelInput: true
   },
   {
@@ -269,8 +278,8 @@ const definitions = [
     configurationSchema: z.object({ apiKey: optionalString }).strict(),
     fields: [secret('apiKey', 'API key', 'OPENAI_API_KEY', true)],
     suggestedModels: [
-      { id: 'gpt-6-luna', name: 'GPT-6 Luna', description: 'Recommended default, not proof of account availability.' },
-      { id: 'gpt-5.4-mini', name: 'GPT-5.4 Mini', description: 'Curated fallback preference, not proof of account availability.' }
+      { id: 'gpt-6-luna', name: 'GPT-6 Luna', description: 'Recommended default: cheap, fast and accurate for filing and chat.' },
+      { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', description: 'For documents Luna gets wrong; ten times the price.' }
     ],
     manualModelInput: true
   },
@@ -362,8 +371,11 @@ function getProviderDefinitions(): ProviderDefinition[] {
   return [...definitions];
 }
 
+/** The model saved for a provider. An empty value counts as not saved, so an older key still applies. */
 function getConfiguredModel(definition: ProviderDefinition, env: Environment): string {
-  return environmentValue(env, definition.modelEnvironmentKey, definition.legacyModelEnvironmentKeys);
+  return [definition.modelEnvironmentKey, ...(definition.legacyModelEnvironmentKeys || [])]
+    .map((key) => String(env[key] || '').trim())
+    .find(Boolean) || '';
 }
 
 function normalizeReasoningOptions(
@@ -420,7 +432,7 @@ function baseUrlFor(definition: ProviderDefinition, env: Environment): string {
   if (definition.id === 'openrouter') return 'https://openrouter.ai/api/v1';
   if (definition.id === 'ollama') return 'http://localhost:11434';
   if (definition.id === 'ollama-cloud') return 'https://ollama.com';
-  if (definition.id === 'opencode') return 'https://opencode.ai/zen/go/v1';
+  if (definition.id === 'opencode') return OPENCODE_BASE_URL;
   if (definition.id === 'openai') return 'https://api.openai.com/v1';
   if (definition.id === 'typesafe') return 'https://api.typesafe.ai/v1';
   return '';
@@ -482,8 +494,9 @@ async function fetchJson(
     cache: 'no-store'
   });
   if (!response.ok) {
-    const hint = await readBoundedResponse(response, 4096).catch(() => '');
-    throw new Error(`Model discovery returned HTTP ${response.status}${hint ? `: ${hint.slice(0, 180)}` : ''}`);
+    // The body can repeat the request with its key, so only the status is passed on.
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Model discovery returned HTTP ${response.status}`);
   }
   const body = await readBoundedResponse(response);
   try {
@@ -493,24 +506,54 @@ async function fetchJson(
   }
 }
 
+type CatalogEntry = {
+  id?: unknown;
+  model?: unknown;
+  name?: unknown;
+  display_name?: unknown;
+  is_default?: unknown;
+  context_length?: unknown;
+  /** OpenCode Go: "chat", "decision" or "embedding". */
+  type?: unknown;
+  limit?: { context?: unknown };
+  capabilities?: { reasoning?: { effort?: unknown } };
+  /** OpenCode Go: the APIs a model answers on, by name. */
+  api?: unknown;
+  /** OpenRouter: image, audio and embedding models have no "text" output. */
+  architecture?: { output_modalities?: unknown };
+};
+
+/** Leaves out catalog entries that say they cannot answer a Chat Completions request. */
+function answersChat(entry: CatalogEntry): boolean {
+  if (typeof entry.type === 'string' && ['decision', 'embedding', 'image', 'audio', 'rerank'].includes(entry.type)) return false;
+  if (entry.api && typeof entry.api === 'object' && !('chat-completions' in entry.api)) return false;
+  const outputs = entry.architecture?.output_modalities;
+  return !Array.isArray(outputs) || !outputs.length || outputs.includes('text');
+}
+
 async function discoverOpenAIModels(definition: ProviderDefinition, env: Environment): Promise<ModelDescriptor[]> {
   const baseUrl = baseUrlFor(definition, env);
   if (!baseUrl) throw new Error('Configure a base URL before loading models.');
   const apiKey = secretFor(definition, env);
-  const payload = await fetchJson(`${baseUrl}/models`, apiKey ? { Authorization: `Bearer ${apiKey}` } : {});
+  const payload = await fetchJson(`${baseUrl}/models`, {
+    ...gatewayHeaders(baseUrl),
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {})
+  });
   const source = payload && typeof payload === 'object'
     ? (payload as { data?: unknown[]; models?: unknown[] })
     : {};
   const entries = Array.isArray(source.data) ? source.data : Array.isArray(source.models) ? source.models : [];
   return normalizeModels(entries.map((entry) => {
-    const candidate = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+    const candidate = entry && typeof entry === 'object' ? entry as CatalogEntry : {};
     const id = String(candidate.id || candidate.model || '');
+    const contextWindow = Number(candidate.context_length || candidate.limit?.context);
+    const efforts = candidate.capabilities?.reasoning?.effort;
     return {
-      id,
+      id: answersChat(candidate) ? id : '',
       name: String(candidate.name || candidate.display_name || id),
       isDefault: Boolean(candidate.is_default),
-      options: [],
-      ...(Number(candidate.context_length) > 0 ? { contextWindow: Number(candidate.context_length) } : {})
+      options: normalizeReasoningOptions(Array.isArray(efforts) ? efforts.map(String) : []),
+      ...(contextWindow > 0 ? { contextWindow } : {})
     };
   }));
 }
@@ -605,4 +648,4 @@ const providerRegistry = {
 };
 
 export default providerRegistry;
-module.exports = providerRegistry;
+module.exports = Object.assign(providerRegistry, { OPENCODE_BASE_URL });

@@ -4,7 +4,8 @@ import {
   apiError,
   ApiError,
   readJsonBody,
-  requireApiUser
+  requireApiUser,
+  changesRecords
 } from '@/lib/server/auth';
 import { manualBackendRequest } from '@/lib/server/manual-backend';
 import { workspaceFor } from '@/lib/server/workspace';
@@ -13,9 +14,10 @@ type AnalyzeBody = {
   content?: unknown;
   existingTags?: unknown;
   id?: unknown;
+  connection?: unknown;
 };
 
-export async function POST(request: Request) {
+export const POST = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -32,9 +34,9 @@ export async function POST(request: Request) {
     return await manualBackendRequest(request, '/manual/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, id, existingTags })
+      body: JSON.stringify({ content, id, existingTags, connection: body.connection })
     }, 120_000);
   } catch (error) {
     return apiError(error);
   }
-}
+});

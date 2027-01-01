@@ -64,8 +64,11 @@ networks:
 In setup, the Paperless base URL is then the Paperless service name and its
 container port, usually `http://webserver:8000` (the service name in the
 official Paperless Compose files) or `http://paperless-ngx:8000`. **Scan for
-Paperless** finds it on the shared network. This keeps Paperless private and
-does not change your Paperless stack.
+Paperless** finds it on the shared network. This keeps Paperless private.
+
+Paperless-ngx 3 only answers to host names it knows once `PAPERLESS_URL` is
+set. If the connection test reports a refused host name, add the service name
+to `PAPERLESS_ALLOWED_HOSTS` in the Paperless stack.
 
 If Paperless is not in Docker, or runs on another machine, use an address of
 that machine that the Tagvico container can reach, such as its LAN address.
@@ -164,6 +167,38 @@ and a short report.
 Use **Review first**, enable only a small controlled tag vocabulary, and test
 with synthetic or non-sensitive documents before allowing automatic writes.
 :::
+
+## File new documents right away (optional)
+
+Without a schedule or webhook, Tagvico files documents when you select **Scan
+now**. A Paperless workflow can announce every new document instead, so that its
+suggestion waits for you a moment after the scan:
+
+1. In Tagvico, open **Settings → People & security** and set a **Tagvico API
+   key** of at least 32 characters.
+2. In Paperless, open **Workflows** and add one with the trigger **Document
+   Added** and the action **Webhook**.
+3. Enter `http://tagvico-ai:3000/api/webhook/document` as the URL, with the name
+   or address under which the Paperless container reaches Tagvico.
+4. Turn on **Send webhook payload as JSON** and **Use parameters for webhook
+   body**, and add the parameter `document_id` with the value <code v-pre>{{ doc_id }}</code>.
+   For a Paperless version without that placeholder, use `url` with
+   <code v-pre>{{ doc_url }}</code>; it needs `PAPERLESS_URL` to be set in Paperless.
+5. Add the header `x-api-key` with your Tagvico API key.
+
+Tagvico answers at once and works through the documents one after another, by
+the same rules as a scan: in **Review first** nothing is written without your
+approval. An optional `prompt` parameter replaces the filing instructions for
+that document. After a restart, select **Scan now** once to pick up documents that
+were still waiting.
+
+If Paperless reports an error, its log shows the answer: `401` means a wrong or
+missing key, or one from before you connected a different Paperless, `404` that the Paperless account used by Tagvico cannot see the
+document, and `409` that Tagvico's setup is not finished, that a changed
+Paperless address waits for your answer in Tagvico, or, after you connected a
+different Paperless, that the `url` is not one of the connected one. Then enter
+its public address in **Settings → Paperless**. A connection error can
+also come from `PAPERLESS_WEBHOOKS_ALLOW_INTERNAL_REQUESTS=false` in Paperless.
 
 ## Optional Telegram bot
 

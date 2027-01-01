@@ -1,4 +1,5 @@
 const {
+  OPENCODE_BASE_URL,
   getDefaultModel,
   getEffectiveModel,
   normalizeOpenAIModel,
@@ -65,7 +66,7 @@ function parseBooleanFlag(value: Scalar, fallback = 'no'): string {
     return value ? 'yes' : 'no';
   }
 
-  const normalized = String(value).toLowerCase();
+  const normalized = String(value).trim().toLowerCase();
   return ['yes', 'true', '1', 'on'].includes(normalized) ? 'yes' : 'no';
 }
 
@@ -83,10 +84,10 @@ function buildUiConfig(env: Environment = process.env, version = '') {
     AI_MODEL: env.AI_MODEL || effectiveModel,
     OPENAI_API_KEY: '',
     OPENAI_API_KEY_CONFIGURED: Boolean(env.OPENAI_API_KEY),
-    OPENAI_MODEL: normalizeOpenAIModel(env.OPENAI_MODEL || getDefaultModel('openai'), env),
+    OPENAI_MODEL: normalizeOpenAIModel(env.OPENAI_MODEL || getDefaultModel('openai')),
     ANTHROPIC_API_KEY: '',
     ANTHROPIC_API_KEY_CONFIGURED: Boolean(env.ANTHROPIC_API_KEY),
-    ANTHROPIC_MODEL: env.ANTHROPIC_MODEL || getDefaultModel('anthropic'),
+    ANTHROPIC_MODEL: env.ANTHROPIC_MODEL || '',
     CHATGPT_MODEL: env.CHATGPT_MODEL || getDefaultModel('chatgpt'),
     CODEX_MODEL: env.CODEX_MODEL || getDefaultModel('codex'),
     AI_PROCESSING_MODE: env.AI_PROCESSING_MODE || 'standard',
@@ -103,7 +104,7 @@ function buildUiConfig(env: Environment = process.env, version = '') {
     OLLAMA_CLOUD_MODEL: env.OLLAMA_CLOUD_MODEL || getDefaultModel('ollama-cloud'),
     OPENCODE_API_KEY: '',
     OPENCODE_API_KEY_CONFIGURED: Boolean(env.OPENCODE_API_KEY),
-    OPENCODE_BASE_URL: env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
+    OPENCODE_BASE_URL: env.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
     OPENCODE_MODEL: env.OPENCODE_MODEL || getDefaultModel('opencode'),
     COPILOT_GITHUB_TOKEN: '',
     COPILOT_GITHUB_TOKEN_CONFIGURED: Boolean(env.COPILOT_GITHUB_TOKEN),
@@ -186,7 +187,7 @@ function normalizeProviderPayload(payload: ConfigLike = {}) {
     getDefaultModel(provider);
 
   if (provider === 'openai') {
-    selectedModel = normalizeOpenAIModel(selectedModel, payload);
+    selectedModel = normalizeOpenAIModel(selectedModel);
   }
 
   return {
@@ -198,7 +199,7 @@ function normalizeProviderPayload(payload: ConfigLike = {}) {
     ollamaApiKey: payload.ollamaApiKey || payload.OLLAMA_API_KEY || '',
     ollamaCloudUrl: payload.ollamaCloudUrl || payload.OLLAMA_CLOUD_API_URL || 'https://ollama.com',
     ollamaCloudApiKey: payload.ollamaCloudApiKey || payload.OLLAMA_CLOUD_API_KEY || '',
-    opencodeBaseUrl: payload.opencodeBaseUrl || payload.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
+    opencodeBaseUrl: payload.opencodeBaseUrl || payload.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
     opencodeApiKey: payload.opencodeApiKey || payload.OPENCODE_API_KEY || '',
     copilotGitHubToken: payload.copilotGitHubToken || payload.COPILOT_GITHUB_TOKEN || payload.GITHUB_TOKEN || '',
     compatibleBaseUrl: payload.compatibleBaseUrl || payload.COMPATIBLE_BASE_URL || payload.customBaseUrl || payload.CUSTOM_BASE_URL || '',

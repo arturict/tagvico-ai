@@ -1,27 +1,29 @@
-const {
-    calculateTokens,
-    calculateTotalPromptTokens,
-    truncateToTokenLimit,
-    writePromptToFile
-} = require('./serviceUtils');
 const axios = require('axios');
 const config = require('../config/config');
-const os = require('os');
-const OpenAI = require('openai');
 const RestrictionPromptService = require('./restrictionPromptService');
 const tagGroupService = require('./tagGroupService');
 const promptPolicyService = require('./promptPolicyService');
+const { answerContract, existingNames, knownCustomFields } = require('./filingPrompt');
 const { normalizeProvider } = require('./providerCatalogService');
-const { loadThumbnail } = require('./thumbnailHelper');
+const { filingAnswer } = require('./filingAnswer');
+const { modelPost } = require('./modelGate');
+const { analysisFailure, providerError, UNREADABLE_ANSWER } = require('./providerFailure');
+const { PublicError, errorText: errorMessage } = require('./safeError');
+const confidenceGuard = require('./confidenceGuard');
+type ArchiveNames = import('./filingPrompt').ArchiveNames;
 type AnalysisOptions = { externalApiData?: unknown };
 type JsonSchema = Record<string, unknown>;
-type NamedValue = string | { name: string };
 type OllamaResponseData = {
-    response?: string | { tags?: unknown; correspondent?: unknown; title?: unknown; document_date?: unknown; document_type?: unknown; language?: unknown; custom_fields?: unknown };
+    response?: string | { tags?: unknown; correspondent?: unknown; title?: unknown; document_date?: unknown; document_type?: unknown; language?: unknown; custom_fields?: unknown; confidence?: unknown };
     prompt_eval_count?: number;
     eval_count?: number;
 };
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+// Room for the answer: the filing JSON with custom fields.
+const RESPONSE_TOKENS = 1024;
+const MINIMUM_CONTEXT = 4096;
+const CONTEXT_STEP = 8192;
+// Ollama unloads an idle model after five minutes by default.
+const MODEL_LOADED_MS = 5 * 60 * 1000;
 
 /**
  * Service for document analysis using Ollama
@@ -32,7 +34,7 @@ class OllamaService {
     apiKey: string;
     client: ReturnType<typeof axios.create>;
     documentAnalysisSchema: JsonSchema;
-    playgroundSchema: JsonSchema;
+    loadedContext = { size: 0, usedAt: 0 };
     /**
      * Initialize the Ollama service
      */
@@ -59,26 +61,10 @@ class OllamaService {
                 custom_fields: {
                     type: "object",
                     additionalProperties: true
-                }
-            },
-            required: ["title", "correspondent", "tags", "document_type", "document_date", "language"]
-        };
-
-        // Schema for playground analysis (simpler version)
-        this.playgroundSchema = {
-            type: "object",
-            properties: {
-                title: { type: "string" },
-                correspondent: { type: "string" },
-                tags: {
-                    type: "array",
-                    items: { type: "string" }
                 },
-                document_type: { type: "string" },
-                document_date: { type: "string" },
-                language: { type: "string" }
+                confidence: confidenceGuard.CONFIDENCE_SCHEMA
             },
-            required: ["title", "correspondent", "tags", "document_type", "document_date", "language"]
+            required: ["title", "correspondent", "tags", "document_type", "document_date", "language", "confidence"]
         };
     }
 
@@ -88,6 +74,7 @@ class OllamaService {
         this.apiUrl = runtimeConfig.apiUrl.replace(/\/+$/, '');
         this.model = runtimeConfig.model;
         this.apiKey = runtimeConfig.apiKey || '';
+        this.loadedContext = { size: 0, usedAt: 0 };
         this.client = axios.create({
             timeout: 1800000,
             headers: this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : undefined
@@ -117,11 +104,8 @@ class OllamaService {
             // Truncate content if needed
             content = this._truncateContent(content);
 
-            // Cache thumbnail
-            await this._handleThumbnailCaching(id);
-
             // Get external API data if available and validate it
-            let externalApiData = options.externalApiData ?? null;
+            const externalApiData = options.externalApiData ?? null;
             let validatedExternalApiData = null;
 
             if (externalApiData !== null && externalApiData !== undefined) {
@@ -134,46 +118,13 @@ class OllamaService {
                 }
             }
 
-            // Build prompt
-            let prompt;
-            if (!customPrompt) {
-                prompt = this._buildPrompt(content, existingTags, existingCorrespondentList, existingDocumentTypesList, options);
-            } else {
-                // Parse CUSTOM_FIELDS for custom prompt
-                let customFieldsObj;
-                try {
-                    customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-                } catch (error) {
-                    console.error('Failed to parse CUSTOM_FIELDS:', error);
-                    customFieldsObj = { custom_fields: [] };
-                }
+            const names = { tags: existingTags, correspondents: existingCorrespondentList, documentTypes: existingDocumentTypesList };
+            const prompt = await this._buildPrompt(content, names, validatedExternalApiData, customPrompt);
+            const systemPrompt = confidenceGuard.appendConfidencePrompt(
+                RestrictionPromptService.replacePlaceholders(this._generateSystemPrompt(), names.tags, names.correspondents)
+            );
 
-                const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-                customFieldsObj.custom_fields.forEach((field: { value: string }, index: number) => {
-                    customFieldsTemplate[index] = {
-                        field_name: field.value,
-                        value: "Fill in the value based on your analysis"
-                    };
-                });
-
-                const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-                    .split('\n')
-                    .map(line => '    ' + line)
-                    .join('\n');
-
-                prompt = customPrompt + '\n\n' + config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr) + "\n\n" + tagGroupService.promptContract() + "\n\n" + JSON.stringify(content);
-                console.log('[DEBUG] Ollama Service started with custom prompt');
-            }
-
-            // Generate custom fields for the prompt
-            const customFieldsStr = this._generateCustomFieldsTemplate();
-
-            // Generate system prompt
-            const systemPrompt = this._generateSystemPrompt(customFieldsStr);
-
-            // Calculate context window size
-            const promptTokenCount = this._calculatePromptTokenCount(prompt);
-            const numCtx = this._calculateNumCtx(promptTokenCount, 1024);
+            const numCtx = this._calculateNumCtx(this._calculatePromptTokenCount(prompt + systemPrompt), RESPONSE_TOKENS);
 
             console.log(`[DEBUG] Use existing data: ${config.useExistingData}, Restrictions applied based on useExistingData setting`);
             console.log(`[DEBUG] External API data: ${validatedExternalApiData ? 'included' : 'none'}`);
@@ -185,58 +136,7 @@ class OllamaService {
             const parsedResponse = this._processOllamaResponse(response);
 
             // Check for missing data
-            if (parsedResponse.tags.length === 0 && parsedResponse.correspondent === null) {
-                console.warn('No tags or correspondent found in response from Ollama for Document. Please review your prompt or switch to OpenAI for better results.');
-            }
-
-            // Log the prompt and response
-            await this._logPromptAndResponse(prompt, parsedResponse);
-
-            // Return results in consistent format
-            return {
-                document: parsedResponse,
-                metrics: this._metricsFromOllamaResponse(response),
-                truncated: false
-            };
-        } catch (error) {
-            console.error('Error analyzing document with Ollama:', error);
-            return {
-                document: { tags: [], correspondent: null },
-                metrics: null,
-                error: errorMessage(error)
-            };
-        }
-    }
-
-    /**
-     * Analyze a document in playground mode
-     * @param {string} content - Document content
-     * @param {string} prompt - User-provided prompt
-     * @returns {Object} Analysis results
-     */
-    async analyzePlayground(content: string, prompt: string) {
-        try {
-            this.refreshConfig();
-            // Calculate context window size
-            const promptTokenCount = await calculateTokens(prompt);
-            const numCtx = this._calculateNumCtx(promptTokenCount, 1024);
-
-            // Generate playground system prompt (simpler than full analysis)
-            const systemPrompt = this._generatePlaygroundSystemPrompt();
-
-            // Call Ollama API
-            const response = await this._callOllamaAPI(
-                prompt + "\n\n" + JSON.stringify(content),
-                systemPrompt,
-                numCtx,
-                this.playgroundSchema
-            );
-
-            // Process response
-            const parsedResponse = this._processOllamaResponse(response);
-
-            // Check for missing data
-            if (parsedResponse.tags.length === 0 && parsedResponse.correspondent === null) {
+            if (!(parsedResponse.tags as unknown[]).length && !parsedResponse.correspondent) {
                 console.warn('No tags or correspondent found in response from Ollama for Document. Please review your prompt or switch to OpenAI for better results.');
             }
 
@@ -247,12 +147,7 @@ class OllamaService {
                 truncated: false
             };
         } catch (error) {
-            console.error('Error analyzing document with Ollama:', error);
-            return {
-                document: { tags: [], correspondent: null },
-                metrics: null,
-                error: errorMessage(error)
-            };
+            return analysisFailure(error);
         }
     }
 
@@ -268,126 +163,23 @@ class OllamaService {
                 return content.substring(0, Number(process.env.CONTENT_MAX_LENGTH));
             }
         } catch (error) {
-            console.error('Error truncating content:', error);
+            console.error('Error truncating content:', errorMessage(error));
         }
         return content;
     }
 
-    /**
-     * Build prompt from content and existing data
-     * @param {string} content - Document content
-     * @param {Array} existingTags - List of existing tags
-     * @param {Array} existingCorrespondent - List of existing correspondents
-     * @param {Array} existingDocumentTypes - List of existing document types
-     * @returns {string} Formatted prompt
-     */
-    _buildPrompt(content: string, existingTags: string[] = [], existingCorrespondent: NamedValue[] = [], existingDocumentTypes: NamedValue[] = [], options: AnalysisOptions = {}) {
-        let systemPrompt;
-        let promptTags = '';
-
-        // Validate that existingCorrespondent is an array and handle if it's not
-        const correspondentList = Array.isArray(existingCorrespondent)
-            ? existingCorrespondent
-            : [];
-
-        // Parse CUSTOM_FIELDS from environment variable
-        let customFieldsObj;
-        try {
-            customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-        } catch (error) {
-            console.error('Failed to parse CUSTOM_FIELDS:', error);
-            customFieldsObj = { custom_fields: [] };
-        }
-
-        // Generate custom fields template for the prompt
-        const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-        customFieldsObj.custom_fields.forEach((field: { value: string }, index: number) => {
-            customFieldsTemplate[index] = {
-                field_name: field.value,
-                value: "Fill in the value based on your analysis"
-            };
-        });
-
-        // Convert template to string for replacement and wrap in custom_fields
-        const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-            .split('\n')
-            .map(line => '    ' + line)  // Add proper indentation
-            .join('\n');
-
-        // Get system prompt based on configuration
-        if (config.useExistingData === 'yes' && config.restrictToExistingTags === 'no' && config.restrictToExistingCorrespondents === 'no') {
-            // Format existing tags
-            const existingTagsList = existingTags.join(', ');
-
-            // Format existing correspondents - handle both array of objects and array of strings
-            const existingCorrespondentList = correspondentList
-                .filter(Boolean)  // Remove any null/undefined entries
-                .map(correspondent => {
-                    if (typeof correspondent === 'string') return correspondent;
-                    return correspondent?.name || '';
-                })
-                .filter(name => name.length > 0)  // Remove empty strings
-                .join(', ');
-
-            // Format existing document types - handle both array of objects and array of strings
-            const existingDocumentTypesList = existingDocumentTypes
-                .filter(Boolean)  // Remove any null/undefined entries
-                .map(docType => {
-                    if (typeof docType === 'string') return docType;
-                    return docType?.name || '';
-                })
-                .filter(name => name.length > 0)  // Remove empty strings
-                .join(', ');
-
-            systemPrompt = `
-            Pre-existing tags: ${existingTagsList}\n\n
-            Pre-existing correspondents: ${existingCorrespondentList}\n\n
-            Pre-existing document types: ${existingDocumentTypesList}\n\n
-            ` + config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-            promptTags = '';
-        } else {
-            systemPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-            promptTags = '';
-        }
-
-        // Get validated external API data if available
-        let validatedExternalApiData = null;
-        if (options.externalApiData !== null && options.externalApiData !== undefined) {
-            try {
-                validatedExternalApiData = this._validateAndTruncateExternalApiData(options.externalApiData);
-                console.log('[DEBUG] External API data validated and included');
-            } catch (error) {
-                console.warn('[WARNING] External API data validation failed:', errorMessage(error));
-                validatedExternalApiData = null;
-            }
-        }
-
-        // Process placeholder replacements in system prompt
-        systemPrompt = RestrictionPromptService.processRestrictionsInPrompt(
-            systemPrompt,
-            existingTags,
-            correspondentList,
-            existingDocumentTypes,
-            config
-        );
-
-        // Include validated external API data if available
-        if (validatedExternalApiData !== null && validatedExternalApiData !== undefined) {
-            systemPrompt += `\n\nAdditional context from external API:\n${validatedExternalApiData}`;
-        }
-
-        if (process.env.USE_PROMPT_TAGS === 'yes') {
-            promptTags = process.env.PROMPT_TAGS || '';
-            systemPrompt = `
-            Take these tags and try to match one or more to the document content.\n\n
-            ` + config.specialPromptPreDefinedTags;
-        }
-        if (tagGroupService.promptContract() && !systemPrompt.includes('CONTROLLED TAGGING:')) systemPrompt += `\n\n${tagGroupService.promptContract()}`;
-
-        return `${systemPrompt}
-        ${JSON.stringify(content)}
-        `;
+    /** What the model has to know about the archive, followed by the document. */
+    async _buildPrompt(content: string, names: ArchiveNames, externalApiData: string | null = null, customPrompt: string | null = null) {
+        const contract = tagGroupService.promptContract();
+        const parts = config.usePromptTags === 'yes'
+            ? [`Take these tags and try to match one or more to the document content.\n\n${config.specialPromptPreDefinedTags}`]
+            : [
+                existingNames(names),
+                (await knownCustomFields()).prompt,
+                answerContract(),
+                externalApiData && `Additional context from external API:\n${externalApiData}`
+            ];
+        return [customPrompt, ...parts, contract, JSON.stringify(content)].filter(Boolean).join('\n\n');
     }
 
     /**
@@ -420,134 +212,44 @@ class OllamaService {
     }
 
     /**
-     * Generate custom fields template for prompts
-     * @returns {string} Custom fields template as a string
-     */
-    _generateCustomFieldsTemplate() {
-        let customFieldsObj;
-        try {
-            customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-        } catch (error) {
-            console.error('Failed to parse CUSTOM_FIELDS:', error);
-            customFieldsObj = { custom_fields: [] };
-        }
-
-        // Generate custom fields template for the prompt
-        const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-        customFieldsObj.custom_fields.forEach((field: { value: string }, index: number) => {
-            customFieldsTemplate[index] = {
-                field_name: field.value,
-                value: "Fill in the value based on your analysis"
-            };
-        });
-
-        // Convert template to string for replacement and wrap in custom_fields
-        return '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-            .split('\n')
-            .map(line => '    ' + line)  // Add proper indentation
-            .join('\n');
-    }
-
-    /**
      * Generate system prompt for document analysis
-     * @param {string} customFieldsStr - Custom fields as a string
      * @returns {string} System prompt
      */
-    _generateSystemPrompt(customFieldsStr: string) {
-        let systemPromptTemplate = `${promptPolicyService.configuredPrompt()}
+    _generateSystemPrompt() {
+        return `${promptPolicyService.configuredPrompt()}
 
             YOU MUSTNOT: Ask for additional information or clarification, or ask questions about the document, or ask for additional context.
             YOU MUSTNOT: Return a response without the desired JSON format.
-            YOU MUST: Return the result EXCLUSIVELY as a JSON object. The Tags, Title and Document_Type MUST be in the language that is used in the document.:
-            IMPORTANT: The custom_fields are optional and can be left out if not needed, only try to fill out the values if you find a matching information in the document.
-            Do not change the value of field_name, only fill out the values. If the field is about money only add the number without currency and always use a . for decimal places.
-            {
-                "title": "xxxxx",
-                "correspondent": "xxxxxxxx",
-                "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
-                "document_type": "Invoice/Contract/...",
-                "document_date": "YYYY-MM-DD",
-                "language": "en/de/es/...",
-                %CUSTOMFIELDS%
-            }
+            YOU MUST: Use exactly this format.
+            ${answerContract()}
             ALWAYS USE THE INFORMATION TO FILL OUT THE JSON OBJECT. DO NOT ASK BACK QUESTIONS.
             ${tagGroupService.promptContract()}
         `;
-
-        return systemPromptTemplate.replace('%CUSTOMFIELDS%', customFieldsStr);
     }
 
     /**
-     * Generate system prompt for playground analysis
-     * @returns {string} System prompt
-     */
-    _generatePlaygroundSystemPrompt() {
-        return `
-            You are a document analyzer. Your task is to analyze documents and extract relevant information. You do not ask back questions. 
-            YOU MUSTNOT: Ask for additional information or clarification, or ask questions about the document, or ask for additional context.
-            YOU MUSTNOT: Return a response without the desired JSON format.
-            YOU MUST: Analyze the document content and extract the following information into this structured JSON format and only this format!:         {
-            "title": "xxxxx",
-            "correspondent": "xxxxxxxx",
-            "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
-            "document_type": "Invoice/Contract/...",
-            "document_date": "YYYY-MM-DD",
-            "language": "en/de/es/..."
-            }
-            ALWAYS USE THE INFORMATION TO FILL OUT THE JSON OBJECT. DO NOT ASK BACK QUESTIONS.
-        `;
-    }
-
-    /**
-     * Calculate prompt token count
-     * @param {string} prompt - Prompt text
-     * @returns {number} Estimated token count
+     * Estimate the tokens of a prompt. English averages about four characters
+     * per token, German and OCR text about three. Too small an estimate makes
+     * Ollama cut the start of the prompt without telling.
      */
     _calculatePromptTokenCount(prompt: string) {
-        return Math.ceil(prompt.length / 4);
+        return Math.ceil(prompt.length / 3);
     }
 
     /**
-     * Calculate context window size for Ollama
-     * @param {number} promptTokenCount - Token count for prompt
-     * @param {number} expectedResponseTokens - Expected response token count
-     * @returns {number} Context window size
+     * Context window for a request. Ollama loads the model again whenever this
+     * number changes, which an exact number per document would cause for almost
+     * every document. So it grows in steps, and a larger window that is still
+     * loaded is used again for a smaller document.
      */
     _calculateNumCtx(promptTokenCount: number, expectedResponseTokens: number) {
-        const totalTokenUsage = promptTokenCount + expectedResponseTokens;
-        const maxCtxLimit = Number(config.tokenLimit);
-
-        const numCtx = Math.min(totalTokenUsage, maxCtxLimit);
-
-        console.log('Prompt Token Count:', promptTokenCount);
-        console.log('Expected Response Tokens:', expectedResponseTokens);
-        console.log('Dynamic calculated num_ctx:', numCtx);
-
-        return numCtx;
-    }
-
-    /**
-     * Get available system memory
-     * @returns {Object} Object with totalMemoryMB and freeMemoryMB
-     */
-    async _getAvailableMemory() {
-        const totalMemory = os.totalmem();
-        const freeMemory = os.freemem();
-        const totalMemoryMB = (totalMemory / (1024 * 1024)).toFixed(0);
-        const freeMemoryMB = (freeMemory / (1024 * 1024)).toFixed(0);
-        return { totalMemoryMB, freeMemoryMB };
-    }
-
-    /**
-     * Handle thumbnail caching for documents
-     * @param {string} id - Document ID
-     */
-    async _handleThumbnailCaching(id: string) {
-        if (!id) return;
-
-        const { thumbnailAvailable } = await loadThumbnail(id);
-        if (!thumbnailAvailable) console.warn('Thumbnail nicht gefunden');
+        const needed = promptTokenCount + expectedResponseTokens;
+        const limit = Number(config.tokenLimit) || Infinity;
+        const step = needed <= MINIMUM_CONTEXT ? MINIMUM_CONTEXT : Math.ceil(needed / CONTEXT_STEP) * CONTEXT_STEP;
+        const loaded = Date.now() - this.loadedContext.usedAt < MODEL_LOADED_MS ? this.loadedContext.size : 0;
+        const size = Math.min(Math.max(step, loaded), limit);
+        this.loadedContext = { size, usedAt: Date.now() };
+        return size;
     }
 
     /**
@@ -560,7 +262,7 @@ class OllamaService {
      */
     async _callOllamaAPI(prompt: string, systemPrompt: string, numCtx: number, schema: JsonSchema) {
         this.refreshConfig();
-        const response = await this.client.post(`${this.apiUrl}/api/generate`, {
+        const response = await modelPost(`${this.apiUrl}/api/generate`, {
             model: this.model,
             prompt: prompt,
             system: systemPrompt,
@@ -575,13 +277,13 @@ class OllamaService {
                 top_p: 0.9,
                 repeat_penalty: 1.1,
                 top_k: 7,
-                num_predict: 256,
+                num_predict: RESPONSE_TOKENS,
                 num_ctx: numCtx
             }
-        });
+        }, {}, this.client);
 
         if (!response.data) {
-            throw new Error('Invalid response from Ollama API');
+            throw new PublicError('Invalid response from Ollama API');
         }
 
         return response.data;
@@ -593,26 +295,9 @@ class OllamaService {
      * @returns {Object} Parsed response
      */
     _processOllamaResponse(responseData: OllamaResponseData) {
-        // Check if we got a structured response or need to parse from text
-        if (responseData.response && typeof responseData.response === 'object') {
-            // We got a structured response directly
-            console.log('Using structured output response');
-            return {
-                tags: Array.isArray(responseData.response.tags) ? responseData.response.tags : [],
-                correspondent: responseData.response.correspondent || null,
-                title: responseData.response.title || null,
-                document_date: responseData.response.document_date || null,
-                document_type: responseData.response.document_type || null,
-                language: responseData.response.language || null,
-                custom_fields: responseData.response.custom_fields || null
-            };
-        } else if (responseData.response) {
-            // Fall back to parsing from text response
-            console.log('Falling back to text response parsing');
-            return this._parseResponse(responseData.response);
-        } else {
-            throw new Error('No response data from Ollama API');
-        }
+        const { response } = responseData;
+        if (!response) throw new PublicError('No response data from Ollama API');
+        return filingAnswer(typeof response === 'object' ? response : this._parseResponse(response));
     }
 
     _metricsFromOllamaResponse(responseData: OllamaResponseData) {
@@ -631,56 +316,14 @@ class OllamaService {
      * @returns {Object} Parsed object
      */
     _parseResponse(response: string) {
-        try {
-            // Find JSON in response using regex
-            const jsonMatch = response.match(/\{[\s\S]*\}/);
-            if (!jsonMatch) {
-                return { tags: [], correspondent: null };
-            }
-
-            let jsonStr = jsonMatch[0];
-            console.log('Extracted JSON String:', jsonStr);
-
+        const json = response.match(/\{[\s\S]*\}/)?.[0];
+        // The parser's own message quotes the answer, so it is not passed on.
+        for (const candidate of json ? [json, this._sanitizeJsonString(json)] : []) {
             try {
-                // Attempt to parse the JSON
-                const result = JSON.parse(jsonStr);
-
-                // Validate and return the result
-                return {
-                    tags: Array.isArray(result.tags) ? result.tags : [],
-                    correspondent: result.correspondent || null,
-                    title: result.title || null,
-                    document_date: result.document_date || null,
-                    document_type: result.document_type || null,
-                    language: result.language || null,
-                    custom_fields: result.custom_fields || null
-                };
-
-            } catch (jsonError) {
-                console.warn('Error parsing JSON from response:', errorMessage(jsonError));
-                console.warn('Attempting to sanitize the JSON...');
-
-                // Sanitize the JSON
-                jsonStr = this._sanitizeJsonString(jsonStr);
-
-                try {
-                    const sanitizedResult = JSON.parse(jsonStr);
-                    return {
-                        tags: Array.isArray(sanitizedResult.tags) ? sanitizedResult.tags : [],
-                        correspondent: sanitizedResult.correspondent || null,
-                        title: sanitizedResult.title || null,
-                        document_date: sanitizedResult.document_date || null,
-                        language: sanitizedResult.language || null
-                    };
-                } catch (finalError) {
-                    console.error('Final JSON parsing failed after sanitization. This happens when the JSON structure is too complex or invalid. That indicates an issue with the generated JSON string by Ollama. Switch to OpenAI for better results or fine tune your prompt.');
-                    return { tags: [], correspondent: null };
-                }
-            }
-        } catch (error) {
-            console.error('Error parsing Ollama response:', errorMessage(error));
-            return { tags: [], correspondent: null };
+                return JSON.parse(candidate) as Record<string, unknown>;
+            } catch { /* try the repaired text */ }
         }
+        throw new PublicError(UNREADABLE_ANSWER);
     }
 
     /**
@@ -693,21 +336,6 @@ class OllamaService {
             .replace(/,\s*}/g, '}') // Remove trailing commas before closing braces
             .replace(/,\s*]/g, ']') // Remove trailing commas before closing brackets
             .replace(/(['"])?([a-zA-Z0-9_]+)(['"])?\s*:/g, '"$2":'); // Ensure property names are quoted
-    }
-
-    /**
-     * Log prompt and response to file
-     * @param {string} prompt - Prompt text
-     * @param {Object} response - Response object
-     */
-    async _logPromptAndResponse(prompt: string, response: unknown) {
-        const content = '================================================================================'
-            + prompt + "\n\n"
-            + JSON.stringify(response)
-            + '\n\n'
-            + '================================================================================\n\n';
-
-        await writePromptToFile(content);
     }
 
     /**
@@ -726,7 +354,7 @@ class OllamaService {
             const systemPrompt = `You are a helpful assistant. Generate a clear, concise, and informative response to the user's question or request.`;
 
             // Call Ollama API without enforcing a specific response format
-            const response = await this.client.post(`${this.apiUrl}/api/generate`, {
+            const response = await modelPost(`${this.apiUrl}/api/generate`, {
                 model: this.model,
                 prompt: prompt,
                 system: systemPrompt,
@@ -737,16 +365,15 @@ class OllamaService {
                     num_predict: 1024,
                     num_ctx: numCtx
                 }
-            });
+            }, {}, this.client);
 
             if (!response.data || !response.data.response) {
-                throw new Error('Invalid response from Ollama API');
+                throw new PublicError('Invalid response from Ollama API');
             }
 
             return response.data.response;
         } catch (error) {
-            console.error('Error generating text with Ollama:', error);
-            throw error;
+            throw providerError(error);
         }
     }
 
@@ -770,7 +397,7 @@ class OllamaService {
                 return { status: 'ok', model: modelName };
             }
         } catch (error) {
-            console.error('Error checking Ollama service status:', error);
+            console.error('Error checking Ollama service status:', providerError(error).message);
         }
         return { status: 'error' };
     }

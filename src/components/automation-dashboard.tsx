@@ -39,6 +39,7 @@ type ProcessingStatus = {
   currentlyProcessing?: { title?: string; documentId?: number } | null;
   lastProcessed?: { title?: string } | null;
   processedToday?: number;
+  scan?: { running: boolean; last?: (ScanResult & { finishedAt: string }) | null };
 };
 
 type DashboardPayload = {
@@ -56,7 +57,15 @@ type ScanResult = {
   skipped: number;
   failed: number;
   stopped: boolean;
+  error?: string;
 };
+
+function describeScan(result: ScanResult): string {
+  if (result.error) return `The last scan stopped: ${result.error}${result.eligible ? ` ${result.processed + result.stagedForReview} of ${result.eligible} documents were handled.` : ''}`;
+  if (result.eligible === 0) return `Scan complete: 0 eligible documents. No new document is waiting; trigger tags are optional. ${result.skipped} skipped.`;
+  const completed = result.processed + result.stagedForReview;
+  return `Scan complete: ${completed} of ${result.eligible} eligible documents handled (${result.processed} applied, ${result.stagedForReview} waiting for review); ${result.skipped} skipped; ${result.failed} failed${result.stopped ? ' · stopped early' : ''}.`;
+}
 
 const integer = new Intl.NumberFormat('en-US');
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
@@ -108,16 +117,26 @@ export function AutomationDashboard() {
     };
   }, [load]);
 
+  // A scan can take hours, so it runs in the background and the poll above
+  // tells when it is done.
+  const scanning = Boolean(processing.scan?.running);
+  const lastScan = processing.scan?.last;
+  const wasScanning = useRef(false);
+  useEffect(() => {
+    if (scanning) {
+      setStatus('Scanning documents…');
+    } else if (wasScanning.current && lastScan) {
+      setStatus(describeScan(lastScan));
+      void load({ preserveStatus: true });
+    }
+    wasScanning.current = scanning;
+  }, [scanning, lastScan, load]);
+
   const scan = async () => {
     setBusy(true);
-    setStatus('Starting a document scan…');
     try {
-      const result = await fetchJson<ScanResult>('/api/scan/now', { method: 'POST' });
-      const completed = result.processed + result.stagedForReview;
-      setStatus(result.eligible === 0
-        ? `Scan complete: 0 eligible documents. No new document is waiting; trigger tags are optional. ${result.skipped} skipped.`
-        : `Scan complete: ${completed} of ${result.eligible} eligible documents handled (${result.processed} applied, ${result.stagedForReview} staged); ${result.skipped} skipped; ${result.failed} failed${result.stopped ? ' · stopped early' : ''}.`);
-      await load({ preserveStatus: true });
+      await fetchJson('/api/scan/now?wait=false', { method: 'POST' });
+      setProcessing((current) => ({ ...current, scan: { ...current.scan, running: true } }));
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'The scan could not be started.');
     } finally {
@@ -146,8 +165,8 @@ export function AutomationDashboard() {
       <div className="page-actions pg-actions">
         <Link className="btn btn-ghost btn-32" href="/automation/manual">Manual</Link>
         <Link className="btn btn-ghost btn-32" href="/automation/recovery">Recovery</Link>
-        <button className="btn btn-primary btn-32" type="button" onClick={scan} disabled={busy}>
-          {busy ? 'Starting…' : 'Scan now'}
+        <button className="btn btn-primary btn-32" type="button" onClick={scan} disabled={busy || scanning}>
+          {scanning ? 'Scanning…' : busy ? 'Starting…' : 'Scan now'}
         </button>
       </div>
     </header>
@@ -187,6 +206,10 @@ export function AutomationDashboard() {
           <div className="pg-row"><dt>Processed today</dt><dd>{integer.format(processing.processedToday ?? summary.today.total)}</dd></div>
           <div className="pg-row"><dt>Current document</dt><dd>{processing.currentlyProcessing?.title || 'None'}</dd></div>
           <div className="pg-row"><dt>Last processed</dt><dd>{processing.lastProcessed?.title || 'None yet'}</dd></div>
+          {lastScan?.stagedForReview ? <div className="pg-row"><dt>Waiting for review</dt><dd>{integer.format(lastScan.stagedForReview)} from the last scan <span className="pg-secondary">(in review-first mode, or because the model was not sure)</span></dd>
+            <Link className="btn btn-ghost btn-28 pg-row-action" href="/review">Open</Link>
+          </div> : null}
+          {lastScan?.error ? <div className="pg-row"><dt>Last scan</dt><dd>{describeScan(lastScan)}</dd></div> : null}
         </dl>
       </section>
 

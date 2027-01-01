@@ -6,8 +6,7 @@
 // and flags low-confidence fields for human review.
 //
 // The provider services share this module so the threshold and "held for
-// review" rules stay consistent across openaiService, customService, and
-// azureService.
+// review" rules stay the same for all of them.
 
 declare namespace confidenceGuard {
   type ConfidenceField =
@@ -15,6 +14,7 @@ declare namespace confidenceGuard {
     | 'tags'
     | 'correspondent'
     | 'document_type'
+    | 'document_date'
     | 'custom_fields'
     | 'owner';
 
@@ -38,20 +38,29 @@ const CONFIDENCE_FIELDS: confidenceGuard.ConfidenceField[] = [
   'tags',
   'correspondent',
   'document_type',
+  'document_date',
   'custom_fields',
   'owner'
 ];
 
+/** The confidence block of an answer, for providers that can enforce a JSON schema. */
+const CONFIDENCE_SCHEMA = {
+  type: 'object',
+  properties: Object.fromEntries(CONFIDENCE_FIELDS.map((field) => [field, { type: 'number' }])),
+  required: [...CONFIDENCE_FIELDS],
+  additionalProperties: false
+};
+
 function normaliseScore(score: unknown): number {
   const n = Number(score);
   if (!Number.isFinite(n)) return 0;
-  if (n < 0) return 0;
-  if (n > 1) return 1;
-  return n;
+  // Outside 0..1 the scale is unknown, for example 20 for 20 percent.
+  return n >= 0 && n <= 1 ? n : 0;
 }
 
 function getThreshold(): number {
-  return Number(process.env.REVIEW_THRESHOLD || CONFIG.reviewThreshold);
+  const configured = Number(process.env.REVIEW_THRESHOLD || CONFIG.reviewThreshold);
+  return configured >= 0 && configured <= 1 ? configured : CONFIG.reviewThreshold;
 }
 
 /**
@@ -95,9 +104,8 @@ function extractConfidence(response: unknown): confidenceGuard.ConfidenceMap | n
 function fieldsHeldForReview(
   confidence: confidenceGuard.ConfidenceMap | null
 ): confidenceGuard.ConfidenceField[] {
-  if (!confidence || typeof confidence !== 'object') {
-    return [...CONFIDENCE_FIELDS];
-  }
+  // No scores, an empty object and a zero all say the same: the model is not sure.
+  if (!confidence || typeof confidence !== 'object') return [...CONFIDENCE_FIELDS];
   const threshold = getThreshold();
   const held: confidenceGuard.ConfidenceField[] = [];
   for (const field of CONFIDENCE_FIELDS) {
@@ -129,7 +137,7 @@ function annotateHeldFields(
   // Log field names and scores only — never the field values themselves.
   if (confidence) {
     for (const field of held) {
-      const score = confidence[field as confidenceGuard.ConfidenceField];
+      const score = confidence[field];
       console.log(
         `[CONFIDENCE] field "${field}" held for review (score=${typeof score === 'number' ? score.toFixed(2) : 'n/a'}, threshold=${getThreshold().toFixed(2)})`
       );
@@ -153,12 +161,13 @@ function appendConfidencePrompt(basePrompt: string): string {
 
 Confidence scoring:
 - For every field you produce (title, tags, correspondent, document_type,
-  custom_fields, owner), also include a top-level "confidence" object with
+  document_date, custom_fields, owner), also include a top-level "confidence" object with
   one score in the range 0..1 per field, where 1.0 means "very confident"
   and 0.0 means "no signal at all".
 - Example shape:
   "confidence": { "title": 0.9, "tags": 0.8, "correspondent": 0.7,
-                  "document_type": 0.95, "custom_fields": 0.6, "owner": 0.4 }
+                  "document_type": 0.95, "document_date": 0.9,
+                  "custom_fields": 0.6, "owner": 0.4 }
 - Be honest about uncertainty. Fields with weak evidence should score below
   0.5 so the operator can review them.`;
   return `${basePrompt}${block}`;
@@ -167,6 +176,7 @@ Confidence scoring:
 export = {
   CONFIG,
   CONFIDENCE_FIELDS,
+  CONFIDENCE_SCHEMA,
   appendConfidencePrompt,
   annotateHeldFields,
   extractConfidence,

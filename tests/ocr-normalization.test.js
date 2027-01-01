@@ -12,8 +12,8 @@ test('OCR normalization preserves originals and handles German and French text',
 });
 
 test('OCR normalization parses localized currencies and dates', () => {
-  assert.equal(ocr.parseCurrencyAmount("CHF 1'234.50"), 1234.5);
-  assert.equal(ocr.parseCurrencyAmount('EUR 12,34'), 12.34);
+  assert.equal(ocr.parseMoney("CHF 1'234.50").amount, 1234.5);
+  assert.equal(ocr.parseMoney('EUR 12,34').amount, 12.34);
   assert.equal(ocr.parseLocalizedDate('12. März 2026'), '2026-03-12');
   assert.equal(ocr.parseLocalizedDate('12.03.2026'), '2026-03-12');
   assert.equal(ocr.parseLocalizedDate('12 mars 2026'), '2026-03-12');

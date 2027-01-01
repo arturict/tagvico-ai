@@ -24,6 +24,7 @@ import { PaperlessConnection } from './paperless-connection';
 import { PaperlessDiscovery } from './paperless-discovery';
 import { idleAuth, providerAuthFromStatus, type ProviderAuth } from './provider-auth';
 import { ProviderPicker } from './provider-picker';
+import { isRecommendedModel } from './recommended-model';
 import { legacyChannelAnchors, settingsSectionTitles } from './sections';
 import { SettingSwitch } from './setting-switch';
 import { SettingsRow, SettingsSection } from './settings-section';
@@ -36,6 +37,7 @@ import type {
   SettingsSectionId,
   TagGroup
 } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 const sections = [
   { id: 'paperless', Icon: FileStack },
@@ -48,9 +50,6 @@ const sections = [
 
 /** Provider errors can carry a pasted JSON body; show only the readable first line. */
 const plainError = (message: string) => message.split('\n')[0].replace(/:\s*[{[].*$/, '').slice(0, 220);
-
-/** The recommended default for filing; shown as such wherever a provider offers it. */
-const isRecommendedModel = (modelId: string) => /(^|\/)gpt-6-luna$/i.test(modelId);
 
 
 type HouseholdProps = {
@@ -195,7 +194,7 @@ function OwnerSettingsWorkspace({
 
   const applyPatch = (patch: Record<string, unknown>, successMessage = 'Settings saved.') => {
     const operation = mutationQueue.current.then(async () => {
-      const response = await fetch('/api/settings/v3', {
+      const response = await apiFetch('/api/settings/v3', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revision: settingsRef.current.revision, patch })
@@ -203,7 +202,7 @@ function OwnerSettingsWorkspace({
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         if (response.status === 409) {
-          const fresh = await fetch('/api/settings/v3', { cache: 'no-store' }).then((result) => result.json());
+          const fresh = await apiFetch('/api/settings/v3', { cache: 'no-store' }).then((result) => result.json());
           settingsRef.current = fresh;
           setSettings(fresh);
         }
@@ -221,6 +220,8 @@ function OwnerSettingsWorkspace({
           detail: { writeMode: body.automation.writeMode }
         }));
       }
+      // The Paperless address may be another one now, which every page asks about.
+      if ('paperless' in patch) window.dispatchEvent(new Event('tagvico:navigation-refresh'));
       showMessage('success', successMessage);
       return body as SettingsResponse;
     });
@@ -255,7 +256,7 @@ function OwnerSettingsWorkspace({
     setModelsLoading(true);
     setModelsError('');
     try {
-      const response = await fetch(`/api/providers/${encodeURIComponent(instanceId)}/models`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/providers/${encodeURIComponent(instanceId)}/models`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not load models.');
       const models = (body.models || []) as ModelDescriptor[];
@@ -319,7 +320,7 @@ function OwnerSettingsWorkspace({
   const probeProvider = async (instanceId = configuredProviderId) => {
     setProbeStatus('Checking connection…');
     try {
-      const response = await fetch(`/api/providers/${encodeURIComponent(instanceId)}/probe`, { method: 'POST' });
+      const response = await apiFetch(`/api/providers/${encodeURIComponent(instanceId)}/probe`, { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Provider probe failed.');
       setProbeStatus(`Connected in ${body.latencyMs} ms · ${body.models} live models`);
@@ -343,7 +344,7 @@ function OwnerSettingsWorkspace({
         return;
       }
       try {
-        const response = await fetch(`/api/codex/login/${encodeURIComponent(loginId)}`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/codex/login/${encodeURIComponent(loginId)}`, { cache: 'no-store' });
         const body = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(body.error || 'Could not check ChatGPT sign-in.');
         setCodexLoginOutput(body.output || body.error || 'Waiting for sign-in…');
@@ -365,7 +366,7 @@ function OwnerSettingsWorkspace({
 
   const startCodexLogin = async () => {
     try {
-      const response = await fetch('/api/codex/login', { method: 'POST' });
+      const response = await apiFetch('/api/codex/login', { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not start ChatGPT sign-in.');
       setCodexLogin(body.loginId);
@@ -389,7 +390,7 @@ function OwnerSettingsWorkspace({
     }
     setAuth((current) => ({ ...current, loading: true }));
     try {
-      const response = await fetch(`/api/${providerId}/status`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/${providerId}/status`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       setAuth(providerAuthFromStatus(providerId, body));
     } catch {
@@ -399,7 +400,7 @@ function OwnerSettingsWorkspace({
 
   const startCopilotLogin = async () => {
     try {
-      const response = await fetch('/api/copilot/login', { method: 'POST' });
+      const response = await apiFetch('/api/copilot/login', { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not start GitHub Copilot sign-in.');
       setCopilotLogin(body.loginId);
@@ -407,7 +408,7 @@ function OwnerSettingsWorkspace({
       if (codexPollTimer.current !== null) window.clearInterval(codexPollTimer.current);
       codexPollTimer.current = window.setInterval(async () => {
         try {
-          const statusResponse = await fetch(`/api/copilot/login/${encodeURIComponent(body.loginId)}`, { cache: 'no-store' });
+          const statusResponse = await apiFetch(`/api/copilot/login/${encodeURIComponent(body.loginId)}`, { cache: 'no-store' });
           const status = await statusResponse.json().catch(() => ({}));
           if (!status.completed) return;
           if (codexPollTimer.current !== null) window.clearInterval(codexPollTimer.current);
@@ -429,7 +430,7 @@ function OwnerSettingsWorkspace({
 
   const logoutProvider = async (providerId: 'chatgpt' | 'codex' | 'copilot') => {
     try {
-      const response = await fetch(`/api/${providerId}/logout`, { method: 'POST' });
+      const response = await apiFetch(`/api/${providerId}/logout`, { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not sign out.');
       await loadProviderAuth(providerId);
@@ -492,7 +493,7 @@ function OwnerSettingsWorkspace({
     void loadProviderAuth(configuredProviderId);
     setProbeStatus('');
     // Authentication is shown for the provider currently being configured.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [configuredProviderId]);
 
   useEffect(() => {
@@ -650,6 +651,7 @@ function OwnerSettingsWorkspace({
               onSelect={selectModel}
             />
           </SettingsRow>
+          {settings.ai.modelNotice ? <InlineStatus kind="error">{settings.ai.modelNotice}</InlineStatus> : null}
           {recommendedModel && recommendedModel.id !== settings.ai.activeModelId ? <SettingsRow
             title={`${recommendedModel.name} is recommended for filing`}
           >
@@ -767,7 +769,7 @@ function OwnerSettingsWorkspace({
                   checked={settings.automation.writeMode === 'automatic'}
                   onChange={() => void applyPatch({ automation: { writeMode: 'automatic' } }, 'Automatic write mode enabled.')}
                 />
-                <span><strong>Full access</strong><small>Metadata is applied automatically when policy and confidence checks pass.</small></span>
+                <span><strong>Full access</strong><small>Metadata is applied automatically. What the model is not sure about, or gives no confidence for, waits in the review queue.</small></span>
               </label>
             </div>
           </SettingsRow>
@@ -960,8 +962,12 @@ function OwnerSettingsWorkspace({
             label="Tagvico API key"
             type="password"
             value=""
-            description="At least 32 characters."
-            configured={settings.security.apiKey.configured}
+            description={!settings.security.apiKey.retired ? 'At least 32 characters.'
+              : settings.security.apiKey.fromEnvironment
+                ? 'The key was made for an earlier Paperless, so it is refused. It comes from the container environment: set a new API_KEY there and restart Tagvico.'
+                : 'The key was made for an earlier Paperless, so it is refused. Enter a new one of at least 32 characters, also in the Paperless workflow.'}
+            disabled={settings.security.apiKey.retired && settings.security.apiKey.fromEnvironment}
+            configured={settings.security.apiKey.configured && !settings.security.apiKey.retired}
             error={errorFor('security.apiKey')}
             onCommit={(apiKey) => applyPatch({ security: { apiKey } })}
           />

@@ -114,7 +114,7 @@ test('action sync retries local writes, isolates member credentials, and redacts
     assert.equal(patchRequests, 1, 'pending local state must push instead of pulling stale Paperless fields');
     assert.equal(actions.getCase(workspace.id, created.id).syncStatus, 'synced');
 
-    actions.updateCase(workspace.id, created.id, workspace.member_id, { title: 'Pay corrected invoice' });
+    actions.updateCase(workspace.id, created.id, workspace.member_id, { title: 'Pay corrected invoice', dueAt: '2030-02-01' });
     patchRequests = 0;
     const [left, right] = await Promise.all([sync.reconcileAllCases(), sync.reconcileAllCases()]);
     assert.deepEqual(left, right);

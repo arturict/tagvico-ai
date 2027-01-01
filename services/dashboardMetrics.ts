@@ -10,7 +10,7 @@
  */
 type MetricEntry = Record<string, unknown>;
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+ 
 const { estimateCost } = require('./modelPricing');
 
 interface PaperlessDashboardData {

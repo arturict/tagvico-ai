@@ -169,6 +169,91 @@ In **Automatic** mode, Tagvico validates and writes enabled fields directly to
 Paperless. Both modes support titles, tags, correspondents, document types,
 dates, languages, custom fields, and optional owner assignment.
 
+Tagvico checks the write mode again before every automatic change. When you
+switch to **Review first** while a scan, a webhook or a batch is still running,
+its results wait for you and no tag, correspondent or type is created.
+
+Some results always wait for a person, in either mode:
+
+- Fields the model was not sure about, the date included. Leaving out a
+  confidence value counts as not sure. Small local models, for example with
+  Ollama, often leave all of them out, and then the whole suggestion waits. The
+  **Review queue** is in the account menu whenever something waits there. A
+  larger model usually gives the values.
+- Amounts or dates that can be read in two ways, such as `1.234` or
+  `03/04/2026`, and amounts with something else than a known currency, such as
+  `125 kWh`. The suggestion lists them under **Check by hand**; applying it does
+  not write them.
+- Values for a field somebody edited in Paperless while the model was working.
+
+Only fields that change are sent, and an existing correspondent or owner stays.
+
+### Ignore tags
+
+Tagvico does not send a document with one of your ignore tags (`IGNORE_TAGS`) to
+an AI or OCR provider and does not change it: not in scans, webhooks, bot
+uploads and questions, the chat, manual analysis, or approvals. Tagvico looks up
+the names of the document's own tags each time, so a renamed tag counts at once,
+and so does a tag of the same name that belongs to another Paperless user.
+
+The Paperless account of Tagvico has to see all tags for that. When it cannot see
+one of a document's tags, that tag could be an ignore tag, so Tagvico leaves the
+document alone and says so in its log. Without ignore tags nothing is looked up.
+
+These cases are not covered, because a person decides about one document or the
+text is already in Tagvico: saving a document by hand, **Restore original**,
+syncing an action you made yourself, a tag merge you approved, and the titles of
+actions and earlier chat messages that were written before the document got the
+tag.
+
+### Changing the Paperless address
+
+One Tagvico data folder belongs to one Paperless, because another Paperless uses
+the same document numbers for other documents. After the address changes, in
+Settings or in the environment, Tagvico stops processing and writing, and every
+page asks the owner one question:
+
+- **Same Paperless, new address**: everything stays and Tagvico carries on.
+- **A different Paperless**: Tagvico first saves a checked copy of its database.
+  Then everything about the old documents starts empty: history and original
+  values, suggestions, tag merges and tag exceptions, the record of which tags
+  the AI set, ignored documents, the queues for OCR, failures and new scans,
+  actions, approvals, chats and usage metrics. Household members enter their
+  Paperless token again, also those who use the Telegram or Discord bot. Users,
+  other settings and prompts stay.
+
+After **A different Paperless**, the Tagvico API key is replaced as well.
+Otherwise a workflow in the old Paperless could still announce document 12, and
+Tagvico would file document 12 of the new one. The new key is shown once. Enter
+it in the workflow of the new Paperless, or set your own in **Settings → People
+& security**. If `API_KEY` comes from the container environment, set a new one
+there and restart Tagvico; until then every request with the old key is refused.
+A saved public Paperless address is emptied too, unless it has the same host.
+
+Setting the old address again also ends the question, and nothing is lost. If the
+database has lost the entry with the old address, the question says that it is
+unknown.
+
+After an answer, pages that were already open, and document buttons in older
+Telegram and Discord messages, no longer work. Reload the page, or ask the bot
+again.
+
+To go back after choosing a different Paperless:
+
+1. Stop Tagvico.
+2. In the data folder, delete `documents.db`, `documents.db-wal` and
+   `documents.db-shm`.
+3. Rename `documents.db.before-new-paperless-….bak` to `documents.db`.
+4. Set the old Paperless address and token and start Tagvico.
+5. Set a new Tagvico API key if you use one. The key you had for the other
+   Paperless is refused now.
+
+The copy holds everything the database held. Delete it when you no longer need
+it.
+
+After restoring an old backup of the data folder, check the Paperless address
+before you start Tagvico. The backup may be older than your last answer.
+
 ### History, restoration, and retry control
 
 Every processing run records assigned metadata, field-level before/after
@@ -270,7 +355,8 @@ person's history, and a restart removes all histories. Uploads wait for the
 Paperless consumption task, link the existing document when Paperless reports a
 duplicate, and can optionally run Tagvico metadata classification. Automatic
 metadata for bot uploads is a separate explicit opt-in because it bypasses the
-web review queue.
+web review queue. It follows the same field, tag and "existing only" settings as
+a scan, keeps the tags Paperless set, and leaves uncertain fields alone.
 
 When a Telegram allowlist entry also contains its Tagvico `householdId` and
 `memberId`, `/actions` lists open cases and explicit action requests can create

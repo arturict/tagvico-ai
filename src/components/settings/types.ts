@@ -95,6 +95,8 @@ export type SettingsResponse = {
   ai: {
     activeProviderInstanceId: string;
     activeModelId: string;
+    /** Set when the provider switched the saved model off or will do so. */
+    modelNotice?: string | null;
     modelOptions: Record<string, string | boolean>;
     providers: ProviderDescriptor[];
   };
@@ -129,7 +131,8 @@ export type SettingsResponse = {
   };
   security: {
     externalApiEnabled: boolean;
-    apiKey: { configured: boolean };
+    /** `retired`: made for an earlier Paperless and refused. */
+    apiKey: { configured: boolean; retired: boolean; fromEnvironment: boolean };
     externalApiUrl: string;
     externalApiMethod: 'GET' | 'POST' | 'PUT';
     externalApiTimeout: number;

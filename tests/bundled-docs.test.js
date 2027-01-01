@@ -18,7 +18,7 @@ test('the production image builds and verifies bundled versioned docs', () => {
 
 test('the application serves bundled docs and aliases documentation locally', () => {
   const server = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
-  const nextConfig = fs.readFileSync(path.join(root, 'next.config.ts'), 'utf8');
+  const nextConfig = fs.readFileSync(path.join(root, 'next.config.mjs'), 'utf8');
 
   assert.match(server, /app\.use\('\/docs', express\.static\(bundledDocsDirectory/);
   assert.match(server, /res\.sendFile\('index\.html', \{ root: bundledDocsDirectory \}\)/);

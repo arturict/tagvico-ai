@@ -1,12 +1,12 @@
-import { ApiError, apiError, requireApiUser } from '@/lib/server/auth';
+import { ApiError, apiError, readsRecords, requireApiUser } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
 import paperlessIdentityService from '@root/services/paperlessIdentityService';
 import { getEffectiveProviderEnvironment } from '@root/services/settingsV3Service';
 
 export const dynamic = 'force-dynamic';
 
-/** Paperless users that a household profile can be linked to. Owner only. */
-export async function GET() {
+/** Paperless users that a household profile can be linked to. Owner only, and only of the Paperless the records belong to. */
+export const GET = readsRecords(async () => {
   try {
     const user = await requireApiUser();
     if (workspaceFor(user).role !== 'owner') throw new ApiError(403, 'Only the Tagvico owner can list Paperless users.');
@@ -19,4 +19,4 @@ export async function GET() {
   } catch (error) {
     return apiError(error);
   }
-}
+});

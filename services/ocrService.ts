@@ -1,8 +1,11 @@
-import axios from 'axios';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { assertMayProcess } from './filingRules';
+import { forModel, modelPost } from './modelGate';
+import { assertStillConnected, ConnectionChangedError } from './paperlessConnection';
+import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
 const paperlessService = require('./paperlessService');
@@ -15,10 +18,6 @@ class OcrService {
 
   isEnabled() {
     return config.ocr?.enabled === 'yes';
-  }
-
-  async recoverInterruptedJobs() {
-    return documentModel.recoverInterruptedOcrJobs();
   }
 
   async downloadDocument(documentId: number): Promise<{ data: Buffer; mimeType: string }> {
@@ -37,7 +36,7 @@ class OcrService {
   async extractWithMistral(data: Buffer, mimeType: string) {
     if (!config.ocr.apiKey) throw new Error('OCR_API_KEY is required for Mistral OCR');
     const baseUrl = String(config.ocr.apiUrl || 'https://api.mistral.ai/v1').replace(/\/+$/, '');
-    const response = await axios.post(`${baseUrl}/ocr`, {
+    const response = await modelPost(`${baseUrl}/ocr`, {
       model: config.ocr.model,
       document: {
         type: 'document_url',
@@ -63,10 +62,9 @@ class OcrService {
       const child = spawn('pdftoppm', ['-png', '-f', '1', '-l', String(config.ocr.maxPages), '-r', '160', input, outputPrefix], {
         stdio: ['ignore', 'ignore', 'pipe']
       });
-      let stderr = '';
-      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.stderr.resume();
       child.once('error', reject);
-      child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`PDF rendering failed: ${stderr.trim() || `exit ${code}`}`)));
+      child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`PDF rendering failed (exit ${code})`)));
     });
     const pages = (await fs.readdir(directory))
       .filter((name) => /^page-\d+\.png$/.test(name))
@@ -81,7 +79,7 @@ class OcrService {
     const headers = config.ocr.apiKey ? { Authorization: `Bearer ${config.ocr.apiKey}` } : {};
     const prompt = 'Perform OCR on this image. Return only the extracted text in plain text. Do not add explanations.';
     if (config.ocr.provider === 'ollama') {
-      const response = await axios.post(`${apiUrl.replace(/\/v1$/i, '')}/api/chat`, {
+      const response = await modelPost(`${apiUrl.replace(/\/v1$/i, '')}/api/chat`, {
         model: config.ocr.model,
         stream: false,
         messages: [{ role: 'user', content: prompt, images: [base64] }],
@@ -89,7 +87,7 @@ class OcrService {
       }, { timeout: config.ocr.timeoutMs, headers });
       return String(response.data?.message?.content || '').trim();
     }
-    const response = await axios.post(`${/\/v1$/i.test(apiUrl) ? apiUrl : `${apiUrl}/v1`}/chat/completions`, {
+    const response = await modelPost(`${/\/v1$/i.test(apiUrl) ? apiUrl : `${apiUrl}/v1`}/chat/completions`, {
       model: config.ocr.model,
       temperature: 0,
       messages: [{
@@ -128,10 +126,11 @@ class OcrService {
 
   async writeBack(documentId: number, text: string) {
     try {
-      paperlessService.initialize();
-      await paperlessService.client.patch(`/documents/${documentId}/`, { content: text });
+      await paperlessService.changeDocument(documentId, () => ({ content: text }));
       return true;
     } catch (error) {
+      if (error instanceof ConnectionChangedError) throw error;
+      console.warn(`[WARN] The OCR text of document ${documentId} could not be written back:`, errorMessage(error));
       return false;
     }
   }
@@ -140,9 +139,12 @@ class OcrService {
     if (!this.isEnabled()) throw new Error('OCR rescue is disabled');
     if (!Number.isInteger(documentId) || documentId <= 0) throw new Error('Invalid document ID');
     if (this.active.has(documentId)) throw new Error(`Document ${documentId} is already processing`);
-    this.active.add(documentId);
     const item = await documentModel.getOcrQueueItem(documentId);
     if (!item) throw new Error('Document is not in the OCR queue');
+    assertStillConnected();
+    await assertMayProcess(await paperlessService.getDocument(documentId, 'id,tags'));
+    if (this.active.has(documentId)) throw new Error(`Document ${documentId} is already processing`);
+    this.active.add(documentId);
     try {
       const maxAttempts = Math.max(1, Number(config.maxRetries) || 3);
       let lastError: unknown = null;
@@ -150,11 +152,15 @@ class OcrService {
         try {
           await documentModel.updateOcrQueueStatus(documentId, 'processing', { incrementAttempts: true });
           progress('download', `Downloading the original document (attempt ${attempt}/${maxAttempts})`);
-          const { data, mimeType } = await this.downloadDocument(documentId);
-          progress('ocr', `Sending document to ${config.ocr.provider}`);
-          const text = config.ocr.provider === 'mistral'
-            ? await this.extractWithMistral(data, mimeType)
-            : await this.extractWithLocalProvider(data, mimeType, progress);
+          const text = await forModel(async () => {
+            // The tag may have been set since the last attempt.
+            await paperlessService.getDocument(documentId, 'id,tags');
+            const { data, mimeType } = await this.downloadDocument(documentId);
+            progress('ocr', `Sending document to ${config.ocr.provider}`);
+            return config.ocr.provider === 'mistral'
+              ? this.extractWithMistral(data, mimeType)
+              : this.extractWithLocalProvider(data, mimeType, progress);
+          });
           await documentModel.updateOcrQueueStatus(documentId, 'ocr_complete', { text });
           progress('writeback', 'Writing OCR text back to Paperless-ngx');
           const wroteBack = await this.writeBack(documentId, text);
@@ -164,7 +170,11 @@ class OcrService {
           return { text, wroteBack };
         } catch (error) {
           lastError = error;
-          const message = error instanceof Error ? error.message : String(error);
+          const message = errorMessage(error);
+          if (error instanceof ConnectionChangedError) {
+            await documentModel.updateOcrQueueStatus(documentId, 'pending', { error: message });
+            throw error;
+          }
           if (attempt < maxAttempts) {
             await documentModel.updateOcrQueueStatus(documentId, 'pending', { error: message });
             progress('retry', `OCR attempt ${attempt} failed. Retrying automatically.`);

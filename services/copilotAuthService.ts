@@ -58,6 +58,7 @@ class CopilotAuthService {
   private logins = new Map<string, LoginState>();
 
   parseChallenge(output: string): Challenge | null {
+    // eslint-disable-next-line no-control-regex -- strips terminal colour codes
     const clean = output.replace(/\u001b\[[0-9;]*m/g, ' ');
     const match = clean.match(/visit\s+(https:\/\/[^\s]+)\s+and enter code\s+([A-Z0-9-]+)/i);
     if (!match) return null;

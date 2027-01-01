@@ -1,7 +1,7 @@
 import 'server-only';
 import type { SessionUser } from './auth';
+import * as actionCenter from '../../../models/actionCenter';
 
-const actionCenter = require('../../../models/actionCenter') as typeof import('../../../models/actionCenter');
 
 export function workspaceFor(user: SessionUser) {
   const workspace = actionCenter.getWorkspaceForUser(user.id) || actionCenter.ensureWorkspaceForUser(user.id, user.username);

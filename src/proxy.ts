@@ -40,6 +40,11 @@ export const config = {
     '/settings/:path*',
     '/dashboard/:path*',
     '/history/:path*',
-    '/operations/:path*'
+    '/operations/:path*',
+    '/inbox/:path*',
+    '/documents/:path*',
+    '/people/:path*',
+    '/tags/:path*',
+    '/changelog/:path*'
   ]
 };

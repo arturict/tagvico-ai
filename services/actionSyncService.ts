@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import axios from 'axios';
-import { PAPERLESS_ACCEPT } from './paperlessApi';
 import * as actionCenter from '../models/actionCenter';
+import { assertMayProcess, hasIgnoreTags } from './filingRules';
 import { decryptSecret } from './secretBox';
-import { runtimeEnvironmentValue } from './runtimeEnvironment';
-
-const config = require('../config/config');
+import { bindPaperless, connectionId, currentConnection } from './paperlessConnection';
+import { createPaperlessClient } from './paperlessHttp';
+import { changeDocument, createNamed, deleteEntry, findByName, writeChanges } from './paperlessWrite';
+import { errorText as errorMessage, PublicError } from './safeError';
 
 const FIELDS = {
   caseId: { name: 'Tagvico Case ID', type: 'string' },
@@ -18,27 +18,16 @@ const MAX_PAPERLESS_JSON_BYTES = 10 * 1024 * 1024;
 
 type PaperlessResource = { id: number; name: string; [key: string]: unknown };
 
-function paperlessApiUrl() {
-  return runtimeEnvironmentValue('PAPERLESS_API_URL', config.paperless.apiUrl);
-}
-
-function globalPaperlessToken() {
-  return runtimeEnvironmentValue('PAPERLESS_API_TOKEN', config.paperless.apiToken);
-}
+type PaperlessClient = ReturnType<typeof createPaperlessClient>;
 
 function paperlessClient(token: string) {
-  const apiUrl = paperlessApiUrl();
-  if (!apiUrl || !token) throw new Error('Paperless credentials are not configured');
-  return axios.create({
-    baseURL: apiUrl,
-    timeout: 30_000,
-    maxContentLength: MAX_PAPERLESS_JSON_BYTES,
-    headers: { Authorization: `Token ${token}`, Accept: PAPERLESS_ACCEPT, 'Content-Type': 'application/json' }
-  });
+  const { url } = currentConnection();
+  if (!url || !token) throw new PublicError('Paperless credentials are not configured');
+  return createPaperlessClient(url, token, 30_000, { maxContentLength: MAX_PAPERLESS_JSON_BYTES });
 }
 
 function clientFor(householdId: string, memberId: string | null) {
-  const globalToken = globalPaperlessToken();
+  const globalToken = currentConnection().token;
   let token = globalToken;
   if (memberId) {
     const member = actionCenter.getMemberSecretRecord(householdId, memberId);
@@ -51,30 +40,26 @@ function clientFor(householdId: string, memberId: string | null) {
 }
 
 function schemaClientFor(householdId: string, memberId: string | null) {
-  const globalToken = globalPaperlessToken();
+  const globalToken = currentConnection().token;
   return globalToken ? paperlessClient(globalToken) : clientFor(householdId, memberId);
 }
 
-async function ensureNamedResource(client: ReturnType<typeof axios.create>, endpoint: string, name: string, body: Record<string, unknown>): Promise<PaperlessResource> {
-  const found = await client.get(endpoint, { params: { name__iexact: name, page_size: 1 } });
-  const existing = found.data?.results?.[0];
-  if (existing) return existing;
-  const created = await client.post(endpoint, body);
-  return created.data;
+async function ensureNamedResource(client: PaperlessClient, endpoint: string, name: string, body: Record<string, unknown>): Promise<PaperlessResource> {
+  return await findByName(client, endpoint, name) || createNamed(client, endpoint, { name, ...body });
 }
 
-async function ensureSchema(client: ReturnType<typeof axios.create>) {
+async function ensureSchema(client: PaperlessClient) {
   const fields: Record<string, PaperlessResource> = {};
   for (const [key, field] of Object.entries(FIELDS)) {
-    fields[key] = await ensureNamedResource(client, '/custom_fields/', field.name, { name: field.name, data_type: field.type, extra_data: {} });
+    fields[key] = await ensureNamedResource(client, '/custom_fields/', field.name, { data_type: field.type, extra_data: {} });
   }
-  const tag = await ensureNamedResource(client, '/tags/', ACTION_TAG, { name: ACTION_TAG, color: '#6d5dfc', text_color: '#ffffff' });
+  const tag = await ensureNamedResource(client, '/tags/', ACTION_TAG, { color: '#6d5dfc', text_color: '#ffffff' });
   return { fields, tag };
 }
 
 let schemaCache: { key: string; value: Promise<Awaited<ReturnType<typeof ensureSchema>>> } | null = null;
 function schemaFor(householdId: string, memberId: string | null) {
-  const key = paperlessApiUrl();
+  const key = `${connectionId()}|${currentConnection().url}`;
   if (!schemaCache || schemaCache.key !== key) {
     const value = ensureSchema(schemaClientFor(householdId, memberId));
     schemaCache = { key, value };
@@ -95,30 +80,31 @@ function fingerprint(value: unknown) {
 export async function pushCase(householdId: string, caseId: string, memberId: string | null) {
   const action = actionCenter.getCase(householdId, caseId);
   if (!action) throw new Error('Action case not found');
+  return bindPaperless({}, () => pushToPaperless(action, householdId, caseId, memberId));
+}
+
+async function pushToPaperless(action: NonNullable<ReturnType<typeof actionCenter.getCase>>, householdId: string, caseId: string, memberId: string | null) {
   try {
     const client = clientFor(householdId, memberId);
     const { fields, tag } = await schemaFor(householdId, memberId);
-    const before = (await client.get(`/documents/${action.paperlessDocumentId}/`, { params: { fields: 'id,custom_fields,tags' } })).data as Record<string, unknown>;
-    const existingFields = Array.isArray(before.custom_fields) ? before.custom_fields : [];
-    const managedIds = new Set(Object.values(fields).map((field) => field.id));
-    const customFields = existingFields.filter((entry: unknown) => typeof entry !== 'object' || entry === null || !managedIds.has(Number((entry as { field?: unknown }).field)));
-    const due = action.dueAt ? String(action.dueAt).slice(0, 10) : null;
-    customFields.push(
+    const managedFields = [
       { field: fields.caseId.id, value: action.id },
       { field: fields.status.id, value: action.status },
-      { field: fields.due.id, value: due },
+      { field: fields.due.id, value: action.dueAt ? String(action.dueAt).slice(0, 10) : null },
       { field: fields.assignee.id, value: action.assignee_name || null }
-    );
-    const existingTags = Array.isArray(before.tags) ? before.tags.map(Number).filter(Number.isFinite) : [];
-    const patch = { custom_fields: customFields, tags: Array.from(new Set([...existingTags, tag.id])) };
-    await client.patch(`/documents/${action.paperlessDocumentId}/`, patch);
-    const after = (await client.get(`/documents/${action.paperlessDocumentId}/`, { params: { fields: 'id,custom_fields,tags' } })).data;
+    ];
+    const managedIds = new Set(managedFields.map(({ field }) => field));
+    // A person keeps this action, so it is synced for a document with an ignore tag too.
+    const { after } = await changeDocument(client, action.paperlessDocumentId, (current) => ({
+      custom_fields: [...(current.custom_fields as Array<{ field: number }> || []).filter(({ field }) => !managedIds.has(Number(field))), ...managedFields],
+      tags: [...new Set([...(current.tags as number[] || []).map(Number), tag.id])]
+    }), { evenIfExcluded: true });
     const currentFingerprint = fingerprint({ custom_fields: after.custom_fields, tags: after.tags });
     actionCenter.markSynced(householdId, caseId, currentFingerprint);
     actionCenter.addEvent(caseId, memberId, 'paperless.synced', { fingerprint: currentFingerprint });
     return { ok: true, documentId: action.paperlessDocumentId, fingerprint: currentFingerprint };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     actionCenter.markSynced(householdId, caseId, null, message);
     actionCenter.addEvent(caseId, memberId, 'paperless.sync_failed', { error: message });
     throw error;
@@ -128,6 +114,10 @@ export async function pushCase(householdId: string, caseId: string, memberId: st
 export async function pullCase(householdId: string, caseId: string, memberId: string | null) {
   const action = actionCenter.getCase(householdId, caseId);
   if (!action) throw new Error('Action case not found');
+  return bindPaperless({}, () => pullFromPaperless(action, householdId, caseId, memberId));
+}
+
+async function pullFromPaperless(action: NonNullable<ReturnType<typeof actionCenter.getCase>>, householdId: string, caseId: string, memberId: string | null) {
   const client = clientFor(householdId, memberId);
   const { fields } = await schemaFor(householdId, memberId);
   const document = (await client.get(`/documents/${action.paperlessDocumentId}/`, { params: { fields: 'id,custom_fields,tags' } })).data as Record<string, unknown>;
@@ -148,13 +138,18 @@ export async function patchPaperlessDocument(householdId: string, memberId: stri
   const safePatch = Object.fromEntries(Object.entries(patch).filter(([key]) => allowed.has(key)));
   if (!Object.keys(safePatch).length) throw new Error('No supported Paperless fields were requested');
   const client = clientFor(householdId, memberId);
-  const changedFields = Object.keys(safePatch);
-  const selectChangedFields = (document: Record<string, unknown>) => Object.fromEntries(changedFields.map((key) => [key, document[key]]));
-  const selectedFields = ['id', ...changedFields].join(',');
-  const before = (await client.get(`/documents/${documentId}/`, { params: { fields: selectedFields } })).data as Record<string, unknown>;
-  await client.patch(`/documents/${documentId}/`, safePatch);
-  const after = (await client.get(`/documents/${documentId}/`, { params: { fields: selectedFields } })).data as Record<string, unknown>;
-  return { ok: true, documentId, changedFields, before: selectChangedFields(before), after: selectChangedFields(after) };
+  const requested = Object.keys(safePatch);
+  const select = (document: Record<string, unknown>) => Object.fromEntries(requested.map((key) => [key, document[key]]));
+  const { before, after } = await changeDocument(client, documentId, () => safePatch);
+  return { ok: true, documentId, changedFields: requested, before: select(before), after: select(after) };
+}
+
+/** Throws when the document has an ignore tag now. For proposals of the assistant, which a tag also stops. */
+export async function assertDocumentAllowed(householdId: string, memberId: string | null, documentId: number) {
+  // Without ignore tags an action stays possible while Paperless is away.
+  if (!hasIgnoreTags()) return;
+  const { data } = await clientFor(householdId, memberId).get(`/documents/${documentId}/`, { params: { fields: 'id,tags' } });
+  await assertMayProcess(data);
 }
 
 export async function getPaperlessDocument(householdId: string, memberId: string | null, documentId: number) {
@@ -223,10 +218,13 @@ export async function listPaperlessTags(
     : [];
 }
 
-export async function getPaperlessTag(householdId: string, memberId: string | null, tagId: number) {
-  const client = clientFor(householdId, memberId);
-  const response = await client.get(`/tags/${tagId}/`);
-  const tag = response.data as Record<string, unknown>;
+/** Every tag with exactly this name: each owner can have their own. */
+export async function paperlessTagsNamed(householdId: string, memberId: string | null, name: string): Promise<PaperlessResource[]> {
+  const { data } = await clientFor(householdId, memberId).get('/tags/', { params: { name__iexact: name, page_size: 100 } });
+  return data?.results || [];
+}
+
+function presentTag(tag: Record<string, unknown>) {
   return {
     id: Number(tag.id),
     name: String(tag.name || ''),
@@ -236,6 +234,10 @@ export async function getPaperlessTag(householdId: string, memberId: string | nu
     matchingAlgorithm: tag.matching_algorithm ? Number(tag.matching_algorithm) : null,
     isInsensitive: Boolean(tag.is_insensitive)
   };
+}
+
+export async function getPaperlessTag(householdId: string, memberId: string | null, tagId: number) {
+  return presentTag((await clientFor(householdId, memberId).get(`/tags/${tagId}/`)).data);
 }
 
 export async function createPaperlessTag(
@@ -251,8 +253,7 @@ export async function createPaperlessTag(
     ...(input.color ? { color: String(input.color).slice(0, 32) } : {}),
     ...(input.textColor ? { text_color: String(input.textColor).slice(0, 32) } : {})
   };
-  const response = await client.post('/tags/', body);
-  return { ok: true, tag: await getPaperlessTag(householdId, memberId, Number(response.data?.id)) };
+  return { ok: true, tag: presentTag(await createNamed(client, '/tags/', body)) };
 }
 
 export async function updatePaperlessTag(
@@ -269,10 +270,9 @@ export async function updatePaperlessTag(
   };
   if (safePatch.name !== undefined && !safePatch.name) throw new Error('Tag name cannot be empty');
   if (!Object.keys(safePatch).length) throw new Error('No supported tag fields were requested');
-  const before = await getPaperlessTag(householdId, memberId, tagId);
-  await client.patch(`/tags/${tagId}/`, safePatch);
-  const after = await getPaperlessTag(householdId, memberId, tagId);
-  return { ok: true, tagId, before, after };
+  const before = (await client.get(`/tags/${tagId}/`)).data as Record<string, unknown>;
+  const after = await writeChanges(client, `/tags/${tagId}/`, before, safePatch);
+  return { ok: true, tagId, before: presentTag(before), after: presentTag(after) };
 }
 
 export async function deletePaperlessTag(
@@ -292,7 +292,7 @@ export async function deletePaperlessTag(
       + `found “${before.name}” with ${before.documentCount}. Review the deletion again.`
     );
   }
-  await client.delete(`/tags/${tagId}/`);
+  await deleteEntry(client, `/tags/${tagId}/`);
   return { ok: true, tagId, deleted: before };
 }
 
@@ -317,7 +317,7 @@ async function runReconciliation(limit: number): Promise<ReconciliationResult> {
 
 export async function reconcileAllCases(limit = 250) {
   if (activeReconciliation) return activeReconciliation;
-  activeReconciliation = runReconciliation(limit);
+  activeReconciliation = bindPaperless({}, () => runReconciliation(limit));
   try { return await activeReconciliation; }
   finally { activeReconciliation = null; }
 }

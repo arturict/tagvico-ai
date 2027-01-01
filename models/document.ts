@@ -1,9 +1,10 @@
 // models/document.js
 const Database = require('better-sqlite3');
-import crypto from 'node:crypto';
+import crypto, { randomInt } from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { resolveDataDirectory } from '../services/dataDirectory';
+import { errorText as errorMessage } from '../services/safeError';
 
 // Ensure data directory exists
 const dataDir = resolveDataDirectory();
@@ -44,8 +45,6 @@ interface ReviewSuggestionRow {
   title: string | null;
 }
 
-const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
 
 const columnExists = (table: string, column: string): boolean =>
   db.prepare(`PRAGMA table_info(${table})`).all()
@@ -432,8 +431,106 @@ function initializeSchema() {
       start_time DATETIME DEFAULT CURRENT_TIMESTAMP,
       status TEXT
     );
+    CREATE TABLE IF NOT EXISTS tag_exceptions (
+      id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, suggested_name TEXT NOT NULL,
+      normalized_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP, resolved_at DATETIME,
+      resolution_group TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_exceptions_pending
+      ON tag_exceptions(document_id, normalized_name) WHERE status = 'pending';
+    CREATE TABLE IF NOT EXISTS tag_ai_assignments (
+      document_id INTEGER NOT NULL, normalized_name TEXT NOT NULL, tag_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(document_id, normalized_name)
+    );
   `);
   runMigrations();
+  createPaperlessIdentity();
+}
+
+/**
+ * The one Paperless all records about documents belong to (see
+ * services/paperlessConnection.ts). Only a database without this table is new
+ * to that rule and takes the configured address over. A table without its row
+ * lost it, and that is no first start. An older version ignores this table.
+ */
+function createPaperlessIdentity() {
+  const { currentArchive, newConnection } = require('../services/paperlessConnection');
+  const { prepareRetiredCredentials } = require('../services/retiredCredentials');
+  db.transaction(() => {
+    prepareRetiredCredentials(db);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paperless_identity'").get()) return;
+    db.exec(`CREATE TABLE paperless_identity (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      address TEXT,
+      connection TEXT NOT NULL,
+      confirmed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.prepare('INSERT INTO paperless_identity (id, address, connection) VALUES (1, ?, ?)').run(currentArchive(), newConnection());
+  }).immediate();
+}
+
+/**
+ * Every table with records about documents, tags or people of one Paperless.
+ * They start empty for another one. A new table of this kind belongs here.
+ */
+const PAPERLESS_TABLES = [
+  'processed_documents', 'processing_status', 'openai_metrics', 'history_documents', 'original_documents',
+  'review_suggestions', 'failed_documents', 'ignored_documents', 'rescan_requests', 'ocr_queue',
+  'action_events', 'action_steps', 'action_cases', 'agent_approvals', 'companion_messages', 'companion_sessions',
+  'tag_unification_audit', 'tag_unification_suggestions', 'tag_unification_runs', 'tag_exceptions', 'tag_ai_assignments'
+];
+// Opening the chat page makes a session, which says nothing about a document yet.
+const UNGUARDED_TABLES = ['companion_sessions'];
+
+/** Whether anything here is about a document of one certain Paperless. */
+function hasPaperlessRecords(): boolean {
+  return PAPERLESS_TABLES.filter((name) => !UNGUARDED_TABLES.includes(name))
+    .some((table) => db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get());
+}
+
+/**
+ * The id of a record a person acts on later. SQLite would give the number of a
+ * deleted record to a new one, and then an old page approves something else.
+ */
+const newRecordId = (): number => randomInt(1, 2 ** 47);
+
+let guardPaused = false;
+
+/** For local housekeeping that is right for every Paperless. `work` must not be async. */
+function withoutPaperlessGuard<T>(work: () => T): T {
+  guardPaused = true;
+  try { return work(); } finally { guardPaused = false; }
+}
+
+/**
+ * Lets the database refuse a record that belongs to another Paperless than the
+ * stored one, whoever writes it. The triggers are temporary: they exist only in
+ * this connection and never in the file.
+ */
+function guardPaperlessTables() {
+  db.function('tagvico_may_store', { varargs: false }, (address: unknown, connection: unknown) => {
+    if (!guardPaused) require('../services/paperlessConnection').assertMayStore(address, connection);
+    return null;
+  });
+  for (const table of PAPERLESS_TABLES.filter((name) => !UNGUARDED_TABLES.includes(name))) {
+    for (const change of ['INSERT', 'UPDATE', 'DELETE']) {
+      db.exec(`CREATE TEMP TRIGGER guard_${table}_${change.toLowerCase()} BEFORE ${change} ON main.${table} BEGIN
+        SELECT tagvico_may_store(
+          (SELECT address FROM paperless_identity WHERE id = 1), (SELECT connection FROM paperless_identity WHERE id = 1));
+      END`);
+    }
+  }
+  // A person belongs to this Tagvico, but their Paperless account to one Paperless. Clearing it is always fine.
+  for (const change of ['INSERT', 'UPDATE']) {
+    const changed = (column: string) => `(NEW.${column} IS NOT NULL${change === 'UPDATE' ? ` AND NEW.${column} IS NOT OLD.${column}` : ''})`;
+    db.exec(`CREATE TEMP TRIGGER guard_household_members_${change.toLowerCase()} BEFORE ${change} ON main.household_members
+      WHEN ${changed('paperless_token_encrypted')} OR ${changed('paperless_user_id')} BEGIN
+        SELECT tagvico_may_store(
+          (SELECT address FROM paperless_identity WHERE id = 1), (SELECT connection FROM paperless_identity WHERE id = 1));
+      END`);
+  }
 }
 
 function initializeSchemaWithProcessLock() {
@@ -460,6 +557,7 @@ function initializeSchemaWithProcessLock() {
 
 initializeSchemaWithProcessLock();
 db.pragma('busy_timeout = 5000');
+guardPaperlessTables();
 
 
 // Prepare statements for better performance
@@ -496,18 +594,27 @@ const getPaginatedHistoryDocuments = db.prepare(`
   LIMIT ? OFFSET ?
 `);
 
-// An `applying` claim belongs to the previous process. If it exited before
-// finalizing the row, return the suggestion to the visible review queue so it
-// can be retried explicitly instead of blocking the document forever.
-function recoverApplyingReviewSuggestions() {
-  return db.prepare(`
+// A claim or reservation belongs to the previous process. If that ended before
+// it was done, an approval goes back to the visible queue, and a document whose
+// analysis was cut off is free for the next scan.
+function recoverInterruptedReviews(): number {
+  return withoutPaperlessGuard(() => db.prepare(`
     UPDATE review_suggestions
-    SET status = 'pending',
-        last_error = COALESCE(last_error, 'Apply interrupted; returned to review queue'),
+    SET last_error = COALESCE(last_error, CASE status
+          WHEN 'applying' THEN 'Apply interrupted; returned to review queue'
+          ELSE 'staging interrupted before a suggestion was saved' END),
+        status = CASE status WHEN 'applying' THEN 'pending' ELSE 'failed' END,
         updated_at = CURRENT_TIMESTAMP
-    WHERE status = 'applying'
-  `).run().changes;
+    WHERE status IN ('applying', 'staging')
+  `).run().changes);
 }
+function recoverInterruptedOcrJobs(): number {
+  return withoutPaperlessGuard(() => db.prepare(`
+    UPDATE ocr_queue SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+    WHERE status IN ('processing', 'analyzing')
+  `).run().changes);
+}
+
 // Add with your other prepared statements
 const upsertProcessingStatus = db.prepare(`
   INSERT INTO processing_status (document_id, title, status)
@@ -523,15 +630,25 @@ const clearProcessingStatus = db.prepare(`
 `);
 
 const getActiveProcessing = db.prepare(`
+  -- A local model can need minutes. The limit only hides rows a crash left.
   SELECT * FROM processing_status 
-  WHERE start_time >= datetime('now', '-30 seconds')
+  WHERE status = 'processing' AND start_time >= datetime('now', '-2 hours')
   ORDER BY start_time DESC LIMIT 1
 `);
 
 
 const documentModel = {
+  PAPERLESS_TABLES,
+  hasPaperlessRecords,
+  newRecordId,
+  withoutPaperlessGuard,
+
   getDatabase() {
     return db;
+  },
+
+  getDatabasePath() {
+    return databasePath;
   },
 
   getSchemaVersion() {
@@ -548,7 +665,7 @@ const documentModel = {
       // Bei UNIQUE constraint failure wird der existierende Eintrag aktualisiert
       const result = insertDocument.run(documentId, title, documentId);
       if (result.changes > 0) {
-        console.log(`[DEBUG] Document ${title} ${result.lastInsertRowid ? 'added to' : 'updated in'} processed_documents`);
+        console.log(`[DEBUG] Document ${documentId} ${result.lastInsertRowid ? 'added to' : 'updated in'} processed_documents`);
         return true;
       }
       return false;
@@ -573,13 +690,12 @@ const documentModel = {
     }
   },
 
-  async getMetrics() {
-    try {
-      return db.prepare('SELECT * FROM openai_metrics').all();
-    } catch (error) {
-      console.error('[ERROR] getting metrics:', error);
-      return [];
-    }
+  async getTokenTotals(): Promise<{ count: number; prompt: number; completion: number; total: number }> {
+    return db.prepare(`
+      SELECT COUNT(*) AS count, COALESCE(SUM(promptTokens), 0) AS prompt,
+        COALESCE(SUM(completionTokens), 0) AS completion, COALESCE(SUM(totalTokens), 0) AS total
+      FROM openai_metrics
+    `).get();
   },
 
   async getProcessedDocuments() {
@@ -632,9 +748,9 @@ const documentModel = {
       `).run(documentId);
 
       const result = db.prepare(`
-        INSERT INTO review_suggestions (document_id, source, status, title)
-        VALUES (?, ?, 'staging', ?)
-      `).run(documentId, source || 'automatic', title || null);
+        INSERT INTO review_suggestions (id, document_id, source, status, title)
+        VALUES (?, ?, ?, 'staging', ?)
+      `).run(newRecordId(), documentId, source || 'automatic', title || null);
       return db.prepare('SELECT * FROM review_suggestions WHERE id = ?').get(result.lastInsertRowid);
     } catch (error) {
       // An active staging/pending/applying row is expected when the scheduler
@@ -653,8 +769,9 @@ const documentModel = {
     `).get(documentId));
   },
 
-  async recoverApplyingReviewSuggestions() {
-    return recoverApplyingReviewSuggestions();
+  /** Frees reviews and OCR jobs that a stopped process, or a changed Paperless address, left half done. */
+  recoverInterruptedWork() {
+    return { reviews: recoverInterruptedReviews(), ocrJobs: recoverInterruptedOcrJobs() };
   },
 
   async stageReviewSuggestion(id: number, {
@@ -794,7 +911,7 @@ const documentModel = {
         VALUES (?, ?, ?, ?)
       `).run(documentId, title, tagsString, correspondent);
       if (result.changes > 0) {
-        console.log(`[DEBUG] Original data for document ${title} saved`);
+        console.log(`[DEBUG] Original data for document ${documentId} saved`);
         return true;
       }
       return false;
@@ -804,6 +921,7 @@ const documentModel = {
     }
   },
 
+  /** Keeps the first snapshot of a document. */
   async saveOriginalSnapshot(documentId: number, snapshot: OriginalSnapshot = {}) {
     const tags = JSON.stringify(snapshot.tags || []);
     const customFields = JSON.stringify(snapshot.custom_fields || []);
@@ -836,7 +954,7 @@ const documentModel = {
         VALUES (?, ?, ?, ?)
       `).run(documentId, tagIdsString, title, correspondent);
       if (result.changes > 0) {
-        console.log(`[DEBUG] Document ${title} added to history`);
+        console.log(`[DEBUG] Document ${documentId} added to history`);
         return true;
       }
       return false;
@@ -895,13 +1013,12 @@ const documentModel = {
     }
   },
 
-  async getAllHistory() {
-    try {
-      return db.prepare('SELECT * FROM history_documents').all();
-    } catch (error) {
-      console.error('[ERROR] getting history:', error);
-      return [];
-    }
+  async getHistoryCorrespondents(): Promise<string[]> {
+    return db.prepare(`SELECT DISTINCT correspondent FROM history_documents WHERE correspondent <> ''`).pluck().all();
+  },
+
+  async getHistoryDocumentIds(): Promise<number[]> {
+    return db.prepare('SELECT DISTINCT document_id FROM history_documents').pluck().all();
   },
 
   async getHistoryDocumentsCount() {
@@ -1002,14 +1119,6 @@ const documentModel = {
       WHERE document_id = ?
     `).run(status, text, error, incrementAttempts ? 1 : 0, status, documentId);
     return result.changes > 0;
-  },
-
-  async recoverInterruptedOcrJobs() {
-    const result = db.prepare(`
-      UPDATE ocr_queue SET status = 'pending', updated_at = CURRENT_TIMESTAMP
-      WHERE status IN ('processing', 'analyzing')
-    `).run();
-    return result.changes;
   },
 
   async removeFromOcrQueue(documentId: number) {
@@ -1182,7 +1291,8 @@ const documentModel = {
     return {
       failed: Number(db.prepare('SELECT COUNT(*) AS count FROM failed_documents').get().count || 0),
       ignored: Number(db.prepare('SELECT COUNT(*) AS count FROM ignored_documents').get().count || 0),
-      ocr: Number(db.prepare("SELECT COUNT(*) AS count FROM ocr_queue WHERE status NOT IN ('done')").get().count || 0)
+      ocr: Number(db.prepare("SELECT COUNT(*) AS count FROM ocr_queue WHERE status NOT IN ('done')").get().count || 0),
+      waiting: Number(db.prepare("SELECT COUNT(*) AS count FROM review_suggestions WHERE status = 'pending'").get().count || 0)
     };
   },
 
@@ -1328,10 +1438,10 @@ const documentModel = {
     try {
       return db.prepare(`
         SELECT 
-          strftime('%H', processed_at) as hour,
+          strftime('%H', processed_at, 'localtime') as hour,
           COUNT(*) as count
         FROM processed_documents 
-        WHERE date(processed_at) = date('now')
+        WHERE processed_at >= datetime('now', 'localtime', 'start of day', 'utc')
         GROUP BY hour
         ORDER BY hour
       `).all();
@@ -1412,7 +1522,7 @@ async getCurrentProcessingStatus() {
       const processedToday = db.prepare(`
           SELECT COUNT(*) as count 
           FROM processed_documents 
-          WHERE date(processed_at) = date('now', 'localtime')`
+          WHERE processed_at >= datetime('now', 'localtime', 'start of day', 'utc')`
       ).get();
 
       return {

@@ -6,7 +6,7 @@ function normalizeProcessingMode(value: unknown, provider = ''): string {
     : 'standard';
 
   if (mode === 'flex' && provider !== 'openai') return 'standard';
-  if (mode === 'batch' && !['openai', 'anthropic'].includes(provider)) return 'standard';
+  if (mode === 'batch' && provider !== 'openai') return 'standard';
   return mode;
 }
 

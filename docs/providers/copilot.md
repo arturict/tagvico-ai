@@ -20,7 +20,7 @@ official Copilot CLI's OAuth device flow and the same persistent `COPILOT_HOME`:
 ```dotenv
 AI_PROVIDER=copilot
 COPILOT_GITHUB_TOKEN=github_pat_...
-COPILOT_MODEL=gpt-5.4-mini
+COPILOT_MODEL=gpt-6-luna
 COPILOT_HOME=/app/data/copilot
 ```
 

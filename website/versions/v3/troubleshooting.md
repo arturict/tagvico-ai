@@ -64,6 +64,11 @@ for the matching port binding.
   published only on the host loopback address. Certificate codes such as
   `DEPTH_ZERO_SELF_SIGNED_CERT`: the container does not trust the TLS
   certificate.
+- HTTP 400 with "does not accept requests for the host name": Paperless-ngx 3
+  only answers to names it knows once `PAPERLESS_URL` is set. Add the name
+  Tagvico uses, for example `PAPERLESS_ALLOWED_HOSTS: paperless-ngx`, to the
+  Paperless service together with every other name or address you open
+  Paperless with, and restart Paperless.
 - Verify the API token in Paperless and use a dedicated token where possible.
 - From a container, `localhost` refers to that container—not the Docker host.
   Use a shared Compose network and the Paperless service name, or a reachable

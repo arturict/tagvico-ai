@@ -6,17 +6,16 @@
  */
 
 const fsModule = require('fs');
+const { errorText: errorMessage } = require('./safeError');
 const fs = fsModule.promises;
 const path = require('path');
 const { createHash, randomUUID } = require('crypto');
 const { resolveDataDirectory } = require('./dataDirectory') as {
   resolveDataDirectory: () => string;
 };
-const config = require('../config/config') as {
-  paperless?: { apiUrl?: string; apiToken?: string };
-};
+const { currentConnection } = require('./paperlessConnection');
 // paperlessService is still JS — treat it as untyped until it is migrated.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
+ 
 const paperlessService = require('./paperlessService') as {
   getThumbnailImage: (id: number | string) => Promise<Buffer | null>;
 };
@@ -42,9 +41,10 @@ declare namespace thumbnailHelper {
  * `public/`. Keep the cache in the application data directory instead.
  */
 const THUMBNAIL_CACHE_ROOT = path.join(resolveDataDirectory(), 'thumb-cache');
-function getThumbnailCacheNamespace(paperlessConfig = config.paperless): string {
+function getThumbnailCacheNamespace(paperlessConfig?: { apiUrl?: string; apiToken?: string }): string {
+  const { url, token } = currentConnection();
   return createHash('sha256')
-    .update(`${paperlessConfig?.apiUrl || ''}\0${paperlessConfig?.apiToken || ''}`)
+    .update(`${paperlessConfig?.apiUrl ?? url ?? ''}\0${paperlessConfig?.apiToken ?? token ?? ''}`)
     .digest('hex')
     .slice(0, 32);
 }
@@ -213,7 +213,7 @@ async function loadThumbnail(id: number | string): Promise<thumbnailHelper.Thumb
       // A cache failure must not make document analysis fail. The fetched bytes
       // can still be used in-memory without putting private data in a fallback
       // public location.
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       console.warn(`[WARN] Could not persist private thumbnail cache: ${message}`);
     }
     return { thumbnailData: data, thumbnailAvailable: true, thumbnailMediaType };

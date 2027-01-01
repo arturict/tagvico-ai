@@ -28,16 +28,30 @@ model is good enough for Automatic mode.
 
 | Provider | Recommended starting point | Why it is a good-value choice |
 | --- | --- | --- |
-| OpenRouter | **GPT-6 Luna** (`openai/gpt-6-luna`) with low reasoning | Tagvico's default since 3.5.0 and the cheapest current OpenAI tier (USD 0.10/0.50 per 1M input/output tokens). **GPT-5.4 Mini** remains a proven alternative. Try **GPT-5.4 Nano** or **Gemini 3.1 Flash Lite** for very clean, repetitive documents; avoid the free router for unattended production because the underlying model can change. |
+| OpenRouter | **GPT-6 Luna** (`openai/gpt-6-luna`) with low reasoning | Tagvico's default: USD 0.10/0.50 per 1M input/output tokens. **Claude Haiku 5.5** and **Mistral 5 Flash** cost about the same, **Qwen4 35B** less. Take **GPT-6.1 Terra** for documents the small models get wrong. Avoid the free router for unattended production because the model behind it changes. |
 | Ollama | **Qwen 3.5 4B** on modest hardware; **Gemma 4 12B** with 16 GB VRAM and enough system-RAM headroom | Qwen 4B was the best speed/quality default in Tagvico's July 2026 synthetic test. Gemma 12B scored higher but was roughly twice as slow and its prompt cache needed substantially more system RAM. |
 | Ollama Cloud | **gpt-oss:20b-cloud** | Tagvico's default balances capability with a moderate hosted footprint and avoids buying or running a GPU. Recheck the cloud catalog and account limits before committing to it. |
-| OpenAI direct | **GPT-6 Luna** (`gpt-6-luna`); use **Batch** for non-urgent archives | Luna is the default since 3.5.0. **GPT-5.4 Mini** is the proven alternative, and **GPT-5.4 Nano** can reduce cost further for predictable invoices and statements. Batch is preferable when turnaround can wait; Flex is useful when supported and occasional slower availability is acceptable. |
-| OpenCode Go | **DeepSeek V4 Flash** | This is Tagvico's budget-oriented default for the Go gateway. It suits classification-heavy workloads; confirm the current subscription allowance and gateway model catalog. |
-| GitHub Copilot | **GPT-5.4 Mini** when the signed-in plan exposes it | It offers a strong quality/cost balance without a separate per-token key inside Tagvico. Prefer a model with the lowest billing multiplier that still passes your test set, because plan entitlements differ. |
+| OpenAI direct | **GPT-6 Luna** (`gpt-6-luna`); use **Batch** for non-urgent archives | The default. **GPT-6.1 Terra** costs ten times as much and is for documents Luna gets wrong. Batch and Flex halve the price when the answer can wait. |
+| OpenCode Go | **GLM-5.3 Flash** (`glm-5.3-flash`) | Low price and no data retention. OpenCode designs Go for coding agents, so check its terms before you file documents with it. |
+| GitHub Copilot | **GPT-6 Luna** when the signed-in plan lists it | No separate key inside Tagvico. Prefer the model with the lowest billing multiplier that still passes your test set. GPT-5.4 mini and GPT-5 mini were retired by GitHub on 19 October 2026. |
 | CLI Proxy / OpenAI-compatible | A subscription-backed model returned by CLIProxyAPI, or a **mini**, **flash**, or roughly **8B–20B instruct** model supported by your gateway | Compatible endpoints vary too much for one universal slug. Load the live catalog, start small, require reliable JSON, and increase model size only when the error rate justifies it. |
 | TypeSafe Jev | **jev-latest** | By far the cheapest hosted option in our synthetic test (about USD 0.08 per 1,000 documents, about 300 ms each), because only input tokens are billed and the text is billed once for all questions. Only worth it when your Paperless vocabulary is settled. |
 | ChatGPT plan | **GPT-6 Luna**, preselected when your plan answers to it; otherwise the lightest tier the plan lists | No per-token bill. Plus shares a five-hour usage limit across all connected apps, so a large backlog can pause filing until the limit resets. |
 | ChatGPT via Codex (legacy) | The configured Codex model supported by the signed-in account | Suitable for one trusted, low-volume installation when subscription-backed inference is preferable. Model availability remains account-controlled and is not an API service guarantee. |
+
+Models and prices were checked on 31 December 2026 in the providers' own
+documentation and public model lists; the repository's
+[`docs/providers/README.md`](https://github.com/arturict/tagvico-ai/blob/main/docs/providers/README.md)
+links every source.
+
+### When a provider retires your model
+
+Tagvico keeps the model you chose. If its provider has retired it, or has
+announced a date, **Settings → AI models** shows a notice that names a
+replacement, and a scan that stops because of it tells you the same. You decide
+when to switch. The next dates: OpenAI shuts down `gpt-4o`, `gpt-4o-mini`,
+`gpt-4.1` and `gpt-4.1-mini` on 14 January 2027, and `gpt-5.4-nano` on
+1 April 2027.
 
 ## ChatGPT plan
 
@@ -54,7 +68,8 @@ Tagvico preselects GPT-6 Luna, the lightest current tier, because filing is
 frequent and Plus shares its usage limit across apps. Some plans do not list
 `gpt-6-luna` but still answer requests to it, so when the list lacks it Tagvico
 sends one tiny request to check, remembers the result for a week, and offers
-Luna only if it worked. Otherwise it preselects the lightest listed tier. Set
+Luna only if it worked. It checks GPT-6.1 Terra, GPT-6.2 Sol and your saved model
+the same way. Otherwise it preselects the lightest listed tier. Set
 `CHATGPT_MODEL` to choose another model from your plan's list.
 
 Requests count toward your plan and never fall back to another provider. Under

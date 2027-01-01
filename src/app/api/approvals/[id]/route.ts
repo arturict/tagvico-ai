@@ -1,8 +1,9 @@
 import { revalidatePath } from 'next/cache';
-import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, changesRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
-const { executeApproval } = require('../../../../../services/approvalExecutor') as typeof import('../../../../../services/approvalExecutor');
+import { executeApproval } from '@root/services/approvalExecutor';
+import { errorText } from '@root/services/safeError';
 
 /**
  * Decides one pending approval. Only owners and adults may; the model repeats the role check.
@@ -10,7 +11,7 @@ const { executeApproval } = require('../../../../../services/approvalExecutor') 
  * An approved change that could not be applied answers 502 with `{ error, approval }`, where
  * `approval.status` is `failed` and `error` is the real reason; the chat card reads `error` only.
  */
-export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+export const POST = changesRecords(async (request: Request, { params }: { params: Promise<{ id: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -28,7 +29,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         revalidatePath('/inbox');
         revalidatePath('/companion');
         return Response.json({
-          error: error instanceof Error ? error.message : 'The change could not be applied',
+          error: errorText(error) || 'The change could not be applied',
           approval: actionCenter.getApproval(workspace.householdId, id)
         }, { status: 502 });
       }
@@ -40,4 +41,4 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   } catch (error) {
     return apiError(error);
   }
-}
+});

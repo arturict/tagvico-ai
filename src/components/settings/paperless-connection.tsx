@@ -5,6 +5,7 @@ import { DraftField } from './draft-field';
 import { InlineStatus } from './inline-status';
 import { SettingsRow } from './settings-section';
 import type { SettingsResponse } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type ApplyPatch = (patch: Record<string, unknown>, successMessage?: string) => Promise<SettingsResponse | null>;
 
@@ -29,7 +30,7 @@ export function PaperlessConnection({
   const runTest = async () => {
     setTest({ kind: 'loading', message: 'Checking the connection…' });
     try {
-      const response = await fetch('/api/paperless/test', {
+      const response = await apiFetch('/api/paperless/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}'

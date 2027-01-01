@@ -1,4 +1,13 @@
+'use strict';
+
+// Writes dist/openapi.json from the @swagger comments in the TypeScript sources.
+// It is part of the backend build, so a start does not have to parse them.
+
+const fs = require('node:fs');
+const path = require('node:path');
 const swaggerJSDoc = require('swagger-jsdoc');
+
+const root = path.resolve(__dirname, '..');
 
 const swaggerDefinition = {
   openapi: '3.0.0',
@@ -34,7 +43,7 @@ const swaggerDefinition = {
         type: 'apiKey',
         in: 'header',
         name: 'x-api-key',
-        description: 'API key for programmatic access. This key can be generated or regenerated using the /api/key-regenerate endpoint. Include the key in the x-api-key header for authentication.'
+        description: 'API key for programmatic access. This key can be generated or regenerated using the /api/key-regenerate endpoint. Include the key in the x-api-key header for authentication. A change that names a record or carries document text also needs the X-Tagvico-Connection header with the value from the answer that contained the record; without it the answer is 409.'
       },
     },
   },
@@ -46,9 +55,10 @@ const swaggerDefinition = {
 
 const options = {
   swaggerDefinition,
-  apis: ['./server.ts', './routes/*.ts', './schemas.ts'], // TypeScript sources containing API docs
+  apis: ['server.ts', 'routes/*.ts', 'schemas.ts'].map((source) => path.join(root, source)),
+  failOnErrors: true
 };
 
-const swaggerSpec = swaggerJSDoc(options);
-
-module.exports = swaggerSpec;
+const specification = swaggerJSDoc(options);
+if (!Object.keys(specification.paths || {}).length) throw new Error('No API documentation found');
+fs.writeFileSync(path.join(root, 'dist/openapi.json'), JSON.stringify(specification));

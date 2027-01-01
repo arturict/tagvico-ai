@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const ollamaService = require('../dist/services/ollamaService');
+const { forModel } = require('../dist/services/modelGate');
 
 test('structured Ollama analysis disables thinking so JSON is returned in response', async () => {
   let capturedBody = null;
@@ -16,10 +17,10 @@ test('structured Ollama analysis disables thinking so JSON is returned in respon
   };
 
   try {
-    await ollamaService._callOllamaAPI('prompt', 'system', 4096, {
+    await forModel(() => ollamaService._callOllamaAPI('prompt', 'system', 4096, {
       type: 'object',
       properties: { tags: { type: 'array', items: { type: 'string' } } }
-    });
+    }));
     assert.equal(capturedBody.think, false);
   } finally {
     ollamaService.client = originalClient;

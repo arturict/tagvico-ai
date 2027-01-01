@@ -6,7 +6,9 @@ import { ChatGPTPlanSignIn } from './chatgpt-plan-sign-in';
 import { InlineStatus } from './inline-status';
 import { PaperlessDiscovery } from './paperless-discovery';
 import { ProviderPicker } from './provider-picker';
+import { isRecommendedModel } from './recommended-model';
 import type { ProviderDescriptor } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type SetupState = {
   paperlessUrl: string;
@@ -36,11 +38,14 @@ const DRAFT_KEY = 'tagvicoSetupDraftV3';
 
 /**
  * The model to preselect after a runtime check: GPT-6 Luna wherever the
- * catalog lists it, else the runtime's own default for the ChatGPT plan.
+ * catalog lists it, else the first suggested model it lists, else the
+ * runtime's own default for the ChatGPT plan.
  */
-function preferredModel(models: SetupModel[], providerId: string) {
-  return models.find((model) => /(^|\/)gpt-6-luna$/i.test(model.id))
-    || (providerId === 'chatgpt' ? models.find((model) => model.isDefault) : undefined);
+function preferredModel(models: SetupModel[], provider: ProviderDescriptor | undefined) {
+  const suggested = (provider?.suggestedModels || []).map((suggestion) => suggestion.id);
+  return models.find((model) => isRecommendedModel(model.id))
+    || models.find((model) => suggested.includes(model.id))
+    || (provider?.instanceId === 'chatgpt' ? models.find((model) => model.isDefault) : undefined);
 }
 
 function providerDefaults(provider: ProviderDescriptor | undefined) {
@@ -189,7 +194,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     }
     setStatus({ kind: 'loading', message: 'Checking Paperless access and required read permissions…' });
     try {
-      const response = await fetch('/api/paperless/probe', {
+      const response = await apiFetch('/api/paperless/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: state.paperlessUrl, token: state.paperlessToken })
@@ -228,7 +233,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
         : 'Checking the runtime and loading its model catalog…'
     });
     try {
-      const response = await fetch('/api/setup/v3/provider-probe', {
+      const response = await apiFetch('/api/setup/v3/provider-probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -254,8 +259,8 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
             ? 'Runtime and selected model verified with a safe test tool call. You can continue.'
             : 'Runtime account and selected model verified in its live catalog. You can continue.'
         });
-      } else if (!requestedModelId && preferredModel(discovered, state.providerId)) {
-        const preselected = preferredModel(discovered, state.providerId) as SetupModel;
+      } else if (!requestedModelId && preferredModel(discovered, provider)) {
+        const preselected = preferredModel(discovered, provider) as SetupModel;
         setState((current) => ({ ...current, modelId: preselected.id }));
         if (state.providerId === 'chatgpt') {
           // One-click ChatGPT: verify the preselected model right away.
@@ -292,7 +297,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     codexPollTimer.current = window.setInterval(async () => {
       if (Date.now() > deadline) {
         stopCodexPolling();
-        await fetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
+        await apiFetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
           method: 'POST'
         }).catch(() => undefined);
         setCodexLoginId('');
@@ -300,7 +305,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
         return;
       }
       try {
-        const response = await fetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}`, {
+        const response = await apiFetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}`, {
           cache: 'no-store'
         });
         const body = await response.json().catch(() => ({}));
@@ -335,7 +340,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     setState((current) => ({ ...current, modelId: '' }));
     setStatus({ kind: 'loading', message: 'Starting secure ChatGPT device sign-in…' });
     try {
-      const response = await fetch('/api/setup/v3/codex/login', { method: 'POST' });
+      const response = await apiFetch('/api/setup/v3/codex/login', { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not start ChatGPT sign-in.');
       setCodexLoginId(body.loginId);
@@ -358,7 +363,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     stopCodexPolling();
     setCodexLoginId('');
     if (!loginId) return;
-    await fetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
+    await apiFetch(`/api/setup/v3/codex/login/${encodeURIComponent(loginId)}/cancel`, {
       method: 'POST'
     }).catch(() => undefined);
   };
@@ -372,7 +377,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
     }
     setStatus({ kind: 'loading', message: 'Creating the owner account and saving the verified connections…' });
     try {
-      const response = await fetch('/api/setup/v3', {
+      const response = await apiFetch('/api/setup/v3', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -553,7 +558,7 @@ export function SetupWizard({ providers }: { providers: ProviderDescriptor[] }) 
         >
           <option value="">Choose a model</option>
           {models.map((model) => <option key={model.id} value={model.id}>
-            {model.name}{/(^|\/)gpt-6-luna$/i.test(model.id) ? ' (recommended)' : model.isDefault ? ' (runtime default)' : ''}
+            {model.name}{isRecommendedModel(model.id) ? ' (recommended)' : model.isDefault ? ' (runtime default)' : ''}
           </option>)}
         </select>
       </label> : null}

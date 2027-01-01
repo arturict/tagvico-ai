@@ -1,7 +1,6 @@
-import axios from 'axios';
-import { PAPERLESS_ACCEPT } from './paperlessApi';
-
-type AxiosClient = ReturnType<typeof axios.create>;
+import { archiveOf } from './paperlessConnection';
+import { createPaperlessClient } from './paperlessHttp';
+import { addDocumentNote } from './paperlessWrite';
 
 export interface TelegramPaperlessDocument {
   id: number;
@@ -13,12 +12,6 @@ export interface TelegramPaperlessDocument {
   correspondent?: number | null;
   document_type?: number | null;
   tags?: number[];
-  [key: string]: unknown;
-}
-
-export interface NamedPaperlessResource {
-  id: number;
-  name: string;
   [key: string]: unknown;
 }
 
@@ -37,13 +30,12 @@ export interface ConsumptionResult {
   task: PaperlessTask;
 }
 
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const TELEGRAM_DOCUMENT_MAX_BYTES = 50 * 1024 * 1024;
 
 function normalizeApiUrl(value: string): string {
-  const trimmed = String(value || '').trim().replace(/\/+$/, '');
-  if (!trimmed) throw new Error('Paperless URL is not configured');
-  return /\/api$/i.test(trimmed) ? trimmed : `${trimmed}/api`;
+  const archive = archiveOf(value);
+  if (!archive) throw new Error('Paperless URL is not configured');
+  return `${archive}/api`;
 }
 
 function filenameFromHeader(header: unknown): string | null {
@@ -79,17 +71,18 @@ function relatedDocumentId(task: PaperlessTask): number | null {
 export class TelegramPaperlessClient {
   readonly apiUrl: string;
   readonly webUrl: string;
-  private readonly client: AxiosClient;
+  private readonly client: ReturnType<typeof createPaperlessClient>;
+  readonly #token: string;
+
+  /** Private, so that printing a client never shows it. */
+  get token(): string { return this.#token; }
 
   constructor(apiUrl: string, apiToken: string) {
     if (!String(apiToken || '').trim()) throw new Error('Paperless token is not configured');
     this.apiUrl = normalizeApiUrl(apiUrl);
     this.webUrl = this.apiUrl.replace(/\/api$/i, '');
-    this.client = axios.create({
-      baseURL: this.apiUrl,
-      headers: { Authorization: `Token ${apiToken}`, Accept: PAPERLESS_ACCEPT },
-      timeout: 60_000
-    });
+    this.client = createPaperlessClient(this.apiUrl, apiToken, 60_000);
+    this.#token = apiToken;
   }
 
   documentUrl(documentId: number): string {
@@ -107,7 +100,9 @@ export class TelegramPaperlessClient {
         ...(/^\d{4}-\d{2}-\d{2}$/.test(filters.createdAfter || '') ? { created__gte: filters.createdAfter } : {}),
         ...(/^\d{4}-\d{2}-\d{2}$/.test(filters.createdBefore || '') ? { created__lt: filters.createdBefore } : {}),
         page_size: limit,
-        ordering: '-created'
+        // Paperless ranks a full-text search by relevance. Sorting it by date
+        // would hand the AI the newest matches instead of the best ones.
+        ...(query.trim() ? {} : { ordering: '-created' })
       }
     });
     const results = Array.isArray(response.data?.results) ? response.data.results.slice(0, limit) : [];
@@ -176,46 +171,9 @@ export class TelegramPaperlessClient {
     throw new Error(`Paperless did not finish processing the upload within ${Math.round(timeoutMs / 1000)} seconds`);
   }
 
-  async listResources(endpoint: 'tags' | 'correspondents' | 'document_types'): Promise<NamedPaperlessResource[]> {
-    const resources: NamedPaperlessResource[] = [];
-    let next: string | null = `/${endpoint}/?page_size=100`;
-    while (next) {
-      const response: { data: { results?: NamedPaperlessResource[]; next?: string | null } } = await this.client.get(next);
-      resources.push(...(Array.isArray(response.data?.results) ? response.data.results : []));
-      if (!response.data?.next) break;
-      const nextUrl: URL = new URL(response.data.next, this.apiUrl);
-      next = `${nextUrl.pathname.replace(new URL(this.apiUrl).pathname, '')}${nextUrl.search}`;
-      if (!next.startsWith('/')) next = `/${next}`;
-    }
-    return resources;
-  }
-
-  async resolveResource(
-    endpoint: 'tags' | 'correspondents' | 'document_types',
-    name: string,
-    known: NamedPaperlessResource[]
-  ): Promise<NamedPaperlessResource | null> {
-    const normalized = String(name || '').trim().toLocaleLowerCase();
-    if (!normalized) return null;
-    const existing = known.find((resource) => resource.name.trim().toLocaleLowerCase() === normalized);
-    if (existing) return existing;
-    try {
-      const response = await this.client.post(`/${endpoint}/`, { name: String(name).trim() });
-      known.push(response.data);
-      return response.data;
-    } catch (error) {
-      console.warn(`[Telegram] Could not create Paperless ${endpoint} value: ${errorMessage(error)}`);
-      return null;
-    }
-  }
-
-  async updateDocument(documentId: number, update: Record<string, unknown>): Promise<void> {
-    await this.client.patch(`/documents/${documentId}/`, update);
-  }
-
   async addNote(documentId: number, note: string): Promise<void> {
     if (!note.trim()) return;
-    await this.client.post(`/documents/${documentId}/notes/`, { note: note.trim().slice(0, 1000) });
+    await addDocumentNote(this.client, documentId, note.trim().slice(0, 1000));
   }
 }
 

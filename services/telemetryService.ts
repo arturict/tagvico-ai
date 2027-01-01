@@ -4,7 +4,9 @@ import path from 'node:path';
 import axios from 'axios';
 import { periodId, providerCategory } from './telemetryPrivacy';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
 
+const config = require('../config/config');
 const documentModel = require('../models/document');
 const reviewService = require('./reviewService');
 
@@ -60,9 +62,9 @@ async function buildPayload(now = new Date()) {
     write_mode: reviewService.getWriteMode(),
     provider_category: providerCategory(provider),
     features: {
-      ocr_rescue: String(process.env.OCR_ENABLED || process.env.MISTRAL_OCR_ENABLED || 'no') === 'yes',
-      custom_fields: String(process.env.ACTIVATE_CUSTOM_FIELDS || 'yes') === 'yes',
-      controlled_tags: String(process.env.CONTROLLED_TAGGING_ENABLED || 'no') === 'yes'
+      ocr_rescue: config.ocr.enabled === 'yes',
+      custom_fields: config.limitFunctions.activateCustomFields === 'yes',
+      controlled_tags: config.controlledTaggingEnabled === 'yes'
     }
   };
 }
@@ -101,7 +103,7 @@ function schedule(delayMs: number, generation: number, retriesRemaining = MAX_SH
       await sendNow();
       schedule(jitteredDelay(DAY_MS, 60 * MINUTE_MS), generation, MAX_SHORT_RETRIES);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       console.warn('[TELEMETRY] Heartbeat was not sent:', message);
       const status = axios.isAxiosError(error) ? error.response?.status : undefined;
       if (retriesRemaining > 0 && retryableStatus(status)) {

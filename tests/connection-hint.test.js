@@ -43,3 +43,28 @@ test('loopback runtime URLs are recognised so provider errors can explain them',
   assert.equal(isLoopbackUrl('http://ollama:11434'), false);
   assert.equal(isLoopbackUrl('not a url'), false);
 });
+
+test('a host name Paperless does not know is explained in setup and in later errors', async () => {
+  const { describeRefusedHost } = require('../dist/services/connectionHint');
+  const { createPaperlessClient } = require('../dist/services/paperlessHttp');
+  assert.equal(describeRefusedHost(400, { title: ['This field is required.'] }, 'http://paperless-ngx:8000'), null, 'an API error is not a refused host');
+  assert.equal(describeRefusedHost(404, '<h1>Not Found</h1>', 'http://paperless-ngx:8000'), null);
+
+  // What Paperless-ngx 3.6.3 sends for a name missing from PAPERLESS_ALLOWED_HOSTS.
+  const server = require('node:http').createServer((_request, response) => {
+    response.writeHead(400, { 'content-type': 'text/html' });
+    response.end('\n<!doctype html>\n<html lang="en">\n<head>\n  <title>Bad Request (400)</title>\n</head>\n<body>\n  <h1>Bad Request (400)</h1><p></p>\n</body>\n</html>\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const client = createPaperlessClient(`http://127.0.0.1:${server.address().port}/api`, 'token', 2000, { unsaved: true });
+    await assert.rejects(client.get('/documents/'), (error) => {
+      assert.match(error.message, /127\.0\.0\.1.*PAPERLESS_ALLOWED_HOSTS/);
+      assert.equal(error.response.status, 400);
+      return true;
+    });
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});

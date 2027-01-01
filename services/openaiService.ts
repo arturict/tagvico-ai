@@ -1,25 +1,21 @@
 const {
   calculateTokens,
   calculateTotalPromptTokens,
-  truncateToTokenLimit,
-  writePromptToFile
+  truncateToTokenLimit
 } = require('./serviceUtils');
 const OpenAI = require('openai');
 const config = require('../config/config');
-const fs = require('fs').promises;
-const RestrictionPromptService = require('./restrictionPromptService');
-const tagGroupService = require('./tagGroupService');
 const { normalizeProvider } = require('./providerCatalogService');
 const { loadThumbnail, buildUserMessage } = require('./thumbnailHelper');
-const confidenceGuard = require('./confidenceGuard');
-const promptPolicyService = require('./promptPolicyService');
-const customFieldsService = require('./customFieldsService');
+const { modelFetch } = require('./modelGate');
+const { readFilingAnswer } = require('./filingAnswer');
+const { analysisFailure, providerError } = require('./providerFailure');
+const { PublicError, errorText: errorMessage } = require('./safeError');
+const { filingPrompt } = require('./filingPrompt');
 const openaiBatchService = require('./openaiBatchService');
 const { ProviderAdapter } = require('./providerAdapter');
 const { isOpenAIReasoningModel, openAIReasoningEffort } = require('./openaiModelParameters');
 type AnalysisOptions = { externalApiData?: unknown };
-type CustomField = { value: string };
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 class OpenAIService extends ProviderAdapter {
   constructor() {
@@ -36,7 +32,7 @@ class OpenAIService extends ProviderAdapter {
     const started = Date.now();
     try {
       this.initialize();
-      if (!this.client) throw new Error('Provider credentials are not configured');
+      if (!this.client) throw new PublicError('Provider credentials are not configured');
       await this.client.models.list();
       return { ok: true, latencyMs: Date.now() - started };
     } catch (error) { return { ok: false, error: errorMessage(error), latencyMs: Date.now() - started }; }
@@ -44,6 +40,11 @@ class OpenAIService extends ProviderAdapter {
 
   modelMetadata() {
     return { id: config.aiModel || '', contextWindow: Number(config.tokenLimit || 0), supportsImages: true };
+  }
+
+  /** The model of the provider this service is running for. */
+  configuredModel(): string {
+    return normalizeProvider(config.aiProvider) === 'openrouter' ? config.openrouter.model : config.openai.model;
   }
 
   reset() {
@@ -56,12 +57,14 @@ class OpenAIService extends ProviderAdapter {
 
     if (provider === 'ollama' && (!this.client || this.clientKey !== `${provider}:${config.ollama.apiUrl}`)) {
       this.client = new OpenAI({
+        fetch: modelFetch,
         baseURL: config.ollama.apiUrl + '/v1',
         apiKey: 'ollama'
       });
       this.clientKey = `${provider}:${config.ollama.apiUrl}`;
     } else if (provider === 'compatible' && (!this.client || this.clientKey !== `${provider}:${config.compatible.apiUrl}`)) {
       this.client = new OpenAI({
+        fetch: modelFetch,
         baseURL: config.compatible.apiUrl,
         apiKey: config.compatible.apiKey || 'Tagvico AI-compatible'
       });
@@ -69,6 +72,7 @@ class OpenAIService extends ProviderAdapter {
     } else if (provider === 'openrouter' && (!this.client || this.clientKey !== `${provider}:${config.openrouter.baseUrl}`)) {
       if (config.openrouter.apiKey) {
         this.client = new OpenAI({
+          fetch: modelFetch,
           apiKey: config.openrouter.apiKey,
           baseURL: config.openrouter.baseUrl,
           defaultHeaders: {
@@ -81,6 +85,7 @@ class OpenAIService extends ProviderAdapter {
     } else if (provider === 'openai' && (!this.client || this.clientKey !== provider)) {
       if (config.openai.apiKey) {
         this.client = new OpenAI({
+          fetch: modelFetch,
           apiKey: config.openai.apiKey
         });
         this.clientKey = provider;
@@ -95,17 +100,14 @@ class OpenAIService extends ProviderAdapter {
       const timestamp = now.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
 
       if (!this.client) {
-        throw new Error('OpenAI client not initialized');
+        throw new PublicError('OpenAI client not initialized');
       }
 
       // Handle thumbnail caching
       const { thumbnailAvailable, thumbnailData } = await loadThumbnail(id);
 
-      // Format existing tags
-      let existingTagsList = existingTags.join(', ');
-
       // Get external API data if available and validate it
-      let externalApiData = options.externalApiData ?? null;
+      const externalApiData = options.externalApiData ?? null;
       let validatedExternalApiData = null;
 
       if (externalApiData !== null && externalApiData !== undefined) {
@@ -118,105 +120,14 @@ class OpenAIService extends ProviderAdapter {
         }
       }
 
-      let systemPrompt = '';
-      let systemPromptExtra = '';
-      let promptTags = '';
-      const configuredPrompt = promptPolicyService.configuredPrompt(customPrompt);
       const provider = normalizeProvider(config.aiProvider);
-      const model = provider === 'openrouter'
-        ? config.openrouter.model
-        : config.openai.model || process.env.OPENAI_MODEL;
-
-      // Parse CUSTOM_FIELDS from environment variable
-      let customFieldsObj;
-      try {
-        customFieldsObj = JSON.parse(process.env.CUSTOM_FIELDS || '{"custom_fields":[]}');
-      } catch (error) {
-        console.error('Failed to parse CUSTOM_FIELDS:', error);
-        customFieldsObj = { custom_fields: [] };
-      }
-
-      // Generate custom fields template for the prompt
-      const customFieldsTemplate: Record<number, { field_name: string; value: string }> = {};
-
-      customFieldsObj.custom_fields.forEach((field: CustomField, index: number) => {
-        customFieldsTemplate[index] = {
-          field_name: field.value,
-          value: "Fill in the value based on your analysis"
-        };
-      });
-
-      // Convert template to string for replacement and wrap in custom_fields
-      const customFieldsStr = '"custom_fields": ' + JSON.stringify(customFieldsTemplate, null, 2)
-        .split('\n')
-        .map(line => '    ' + line)  // Add proper indentation
-        .join('\n');
-      const requiredPrompt = config.mustHavePrompt.replace('%CUSTOMFIELDS%', customFieldsStr);
-
-      // Discover live custom fields from Paperless and append a JSON
-      // description block. Falls back to the static env-var list when
-      // the discovery call fails (e.g. unauthenticated or offline).
-      let liveFieldList = [];
-      try {
-        liveFieldList = await customFieldsService.listFields();
-      } catch (error) {
-        console.warn('[WARN] Custom field discovery failed:', errorMessage(error));
-      }
-      if (liveFieldList.length > 0) {
-        const liveBlock = customFieldsService.formatForPrompt(liveFieldList);
-        systemPromptExtra = `\n\nKnown custom fields (from Paperless, with type info):\n${liveBlock}\n\nUse these field names exactly when populating custom_fields. Drop fields whose declared type does not match the value.`;
-      }
-
-      // Get system prompt and model
-      if (config.useExistingData === 'yes' && config.restrictToExistingTags === 'no' && config.restrictToExistingCorrespondents === 'no') {
-        systemPrompt = `
-        Pre-existing tags: ${existingTagsList}\n\n
-        Pre-existing correspondents: ${existingCorrespondentList}\n\n
-        Pre-existing document types: ${existingDocumentTypesList.join(', ')}\n\n
-        ` + configuredPrompt + '\n\n' + requiredPrompt;
-        promptTags = '';
-      } else {
-        systemPrompt = configuredPrompt + '\n\n' + requiredPrompt;
-        promptTags = '';
-      }
-
-      // Process placeholder replacements in system prompt
-      systemPrompt = RestrictionPromptService.processRestrictionsInPrompt(
-        systemPrompt,
-        existingTags,
-        existingCorrespondentList,
-        config
+      const model = this.configuredModel();
+      const { system: systemPrompt } = await filingPrompt(
+        { tags: existingTags, correspondents: existingCorrespondentList, documentTypes: existingDocumentTypesList },
+        { customPrompt, externalData: validatedExternalApiData }
       );
 
-      // Include validated external API data if available
-      if (validatedExternalApiData) {
-        systemPrompt += `\n\nAdditional context from external API:\n${validatedExternalApiData}`;
-      }
-
-      if (process.env.USE_PROMPT_TAGS === 'yes') {
-        promptTags = process.env.PROMPT_TAGS || '';
-        systemPrompt = `
-        Take these tags and try to match one or more to the document content.\n\n
-        ` + configuredPrompt + '\n\n' + config.specialPromptPreDefinedTags;
-      }
-
-      if (tagGroupService.promptContract() && !systemPrompt.includes('CONTROLLED TAGGING:')) systemPrompt += `\n\n${tagGroupService.promptContract()}`;
-
-      // Append the confidence-scoring contract so the model returns per-field
-      // scores that the guardrails module can compare against the threshold.
-      systemPrompt = confidenceGuard.appendConfidencePrompt(systemPrompt);
-
-      // Append the discovered custom field list, if any.
-      if (systemPromptExtra) {
-        systemPrompt += systemPromptExtra;
-      }
-
-      // Calculate tokens AFTER all prompt modifications are complete
-      const totalPromptTokens = await calculateTotalPromptTokens(
-        systemPrompt,
-        process.env.USE_PROMPT_TAGS === 'yes' ? [promptTags] : [],
-        model
-      );
+      const totalPromptTokens = calculateTotalPromptTokens(systemPrompt);
 
       const maxTokens = Number(config.tokenLimit);
       const reservedTokens = totalPromptTokens + Number(config.responseTokens);
@@ -225,16 +136,15 @@ class OpenAIService extends ProviderAdapter {
       // Validate that we have positive available tokens
       if (availableTokens <= 0) {
         console.warn(`[WARNING] No available tokens for content. Reserved: ${reservedTokens}, Max: ${maxTokens}`);
-        throw new Error('Token limit exceeded: prompt too large for available token limit');
+        throw new PublicError('Token limit exceeded: prompt too large for available token limit');
       }
 
       console.log(`[DEBUG] Token calculation - Prompt: ${totalPromptTokens}, Reserved: ${reservedTokens}, Available: ${availableTokens}`);
       console.log(`[DEBUG] Use existing data: ${config.useExistingData}, Restrictions applied based on useExistingData setting`);
       console.log(`[DEBUG] External API data: ${validatedExternalApiData ? 'included' : 'none'}`);
 
-      const truncatedContent = await truncateToTokenLimit(content, availableTokens, model);
+      const truncatedContent = truncateToTokenLimit(content, availableTokens);
 
-      await writePromptToFile(systemPrompt, truncatedContent);
 
       const userMessage = {
         role: 'user',
@@ -273,7 +183,7 @@ class OpenAIService extends ProviderAdapter {
         );
 
       if (!response?.choices?.[0]?.message?.content) {
-        throw new Error('Invalid API response structure');
+        throw new PublicError('Invalid API response structure');
       }
 
       console.log(`[DEBUG] [${timestamp}] OpenAI request sent`);
@@ -286,47 +196,13 @@ class OpenAIService extends ProviderAdapter {
         totalTokens: usage.total_tokens
       };
 
-      let jsonContent = response.choices[0].message.content;
-      jsonContent = jsonContent.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-
-      let parsedResponse;
-      try {
-        parsedResponse = JSON.parse(jsonContent);
-        //write to file and append to the file (txt)
-        fs.appendFile('./logs/response.txt', jsonContent, (err: NodeJS.ErrnoException | null) => {
-          if (err) throw err;
-        });
-      } catch (error) {
-        console.error('Failed to parse JSON response:', error);
-        // Hold the whole document for review when parsing fails entirely.
-        parsedResponse = { tags: [], correspondent: null, held_for_review: ['title', 'tags', 'correspondent', 'document_type', 'custom_fields', 'owner'] };
-        return {
-          document: parsedResponse,
-          metrics: mappedUsage,
-          truncated: truncatedContent.length < content.length
-        };
-      }
-
-      if (!parsedResponse || !Array.isArray(parsedResponse.tags) || typeof parsedResponse.correspondent !== 'string') {
-        throw new Error('Invalid response structure: missing tags array or correspondent string');
-      }
-
-      // Annotate the response with the held_for_review fields based on
-      // per-field confidence. Field values are never logged.
-      parsedResponse = confidenceGuard.annotateHeldFields(parsedResponse);
-
       return {
-        document: parsedResponse,
+        document: readFilingAnswer(response.choices[0].message.content),
         metrics: mappedUsage,
         truncated: truncatedContent.length < content.length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
+      return analysisFailure(error);
     }
   }
 
@@ -346,121 +222,15 @@ class OpenAIService extends ProviderAdapter {
       : String(apiData);
 
     // Calculate tokens for the data
-    const dataTokens = await calculateTokens(dataString, process.env.OPENAI_MODEL);
+    const dataTokens = calculateTokens(dataString);
 
     if (dataTokens > maxTokens) {
       console.warn(`[WARNING] External API data (${dataTokens} tokens) exceeds limit (${maxTokens}), truncating`);
-      return await truncateToTokenLimit(dataString, maxTokens, process.env.OPENAI_MODEL);
+      return truncateToTokenLimit(dataString, maxTokens);
     }
 
     console.log(`[DEBUG] External API data validated: ${dataTokens} tokens`);
     return dataString;
-  }
-
-  async analyzePlayground(content: string, prompt: string) {
-    const musthavePrompt = `
-    Return the result EXCLUSIVELY as a JSON object. The Tags and Title MUST be in the language that is used in the document.:  
-        {
-          "title": "xxxxx",
-          "correspondent": "xxxxxxxx",
-          "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
-          "document_date": "YYYY-MM-DD",
-          "language": "en/de/es/..."
-        }`;
-
-    try {
-      this.initialize();
-      const now = new Date();
-      const timestamp = now.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
-
-      if (!this.client) {
-        throw new Error('OpenAI client not initialized - missing API key');
-      }
-
-      // Calculate total prompt tokens including musthavePrompt
-      const totalPromptTokens = await calculateTotalPromptTokens(
-        prompt + musthavePrompt // Combined system prompt
-      );
-
-      // Calculate available tokens
-      const maxTokens = Number(config.tokenLimit);
-      const reservedTokens = totalPromptTokens + Number(config.responseTokens); // Reserve for response
-      const availableTokens = maxTokens - reservedTokens;
-
-      // Truncate content if necessary
-      const truncatedContent = await truncateToTokenLimit(content, availableTokens);
-      const model = process.env.OPENAI_MODEL || config.openai.model || '';
-      // Make API request
-      const responsePayload: Record<string, unknown> = {
-        model,
-        messages: [
-          {
-            role: 'system',
-            content: prompt + musthavePrompt
-          },
-          {
-            role: 'user',
-            content: truncatedContent
-          }
-        ]
-      };
-
-      if (!isOpenAIReasoningModel(model)) {
-        responsePayload.temperature = 0.3;
-      }
-
-      const reasoningEffort = openAIReasoningEffort(model, process.env.AI_REASONING_EFFORT);
-      if (reasoningEffort) {
-        responsePayload.reasoning_effort = reasoningEffort;
-      }
-
-      const response = await this.client.chat.completions.create(responsePayload);
-
-      // Handle response
-      if (!response?.choices?.[0]?.message?.content) {
-        throw new Error('Invalid API response structure');
-      }
-
-      // Log token usage
-      console.log(`[DEBUG] [${timestamp}] OpenAI request sent`);
-      console.log(`[DEBUG] [${timestamp}] Total tokens: ${response.usage.total_tokens}`);
-
-      const usage = response.usage;
-      const mappedUsage = {
-        promptTokens: usage.prompt_tokens,
-        completionTokens: usage.completion_tokens,
-        totalTokens: usage.total_tokens
-      };
-
-      let jsonContent = response.choices[0].message.content;
-      jsonContent = jsonContent.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-
-      let parsedResponse;
-      try {
-        parsedResponse = JSON.parse(jsonContent);
-      } catch (error) {
-        console.error('Failed to parse JSON response:', error);
-        throw new Error('Invalid JSON response from API');
-      }
-
-      // Validate response structure
-      if (!parsedResponse || !Array.isArray(parsedResponse.tags) || typeof parsedResponse.correspondent !== 'string') {
-        throw new Error('Invalid response structure: missing tags array or correspondent string');
-      }
-
-      return {
-        document: parsedResponse,
-        metrics: mappedUsage,
-        truncated: truncatedContent.length < content.length
-      };
-    } catch (error) {
-      console.error('Failed to analyze document:', error);
-      return {
-        document: { tags: [], correspondent: null },
-        metrics: null,
-        error: errorMessage(error)
-      };
-    }
   }
 
   /**
@@ -473,10 +243,10 @@ class OpenAIService extends ProviderAdapter {
       this.initialize();
 
       if (!this.client) {
-        throw new Error('OpenAI client not initialized - missing API key');
+        throw new PublicError('OpenAI client not initialized - missing API key');
       }
 
-      const model = process.env.OPENAI_MODEL || config.openai.model;
+      const model = this.configuredModel();
 
       const response = await this.client.chat.completions.create({
         model: model,
@@ -490,13 +260,12 @@ class OpenAIService extends ProviderAdapter {
       });
 
       if (!response?.choices?.[0]?.message?.content) {
-        throw new Error('Invalid API response structure');
+        throw new PublicError('Invalid API response structure');
       }
 
       return response.choices[0].message.content;
     } catch (error) {
-      console.error('Error generating text with OpenAI:', error);
-      throw error;
+      throw providerError(error);
     }
   }
 
@@ -506,25 +275,27 @@ class OpenAIService extends ProviderAdapter {
       this.initialize();
 
       if (!this.client) {
-        throw new Error('OpenAI client not initialized - missing API key');
+        throw new PublicError('OpenAI client not initialized - missing API key');
       }
+      const model = this.configuredModel();
       const response = await this.client.chat.completions.create({
-        model: process.env.OPENAI_MODEL,
+        model,
         messages: [
           {
             role: "user",
             content: "Test"
           }
         ],
-        ...(isOpenAIReasoningModel(process.env.OPENAI_MODEL) ? {} : { temperature: 0.7 })
+        ...(isOpenAIReasoningModel(model) ? {} : { temperature: 0.7 })
       });
       if (!response?.choices?.[0]?.message?.content) {
-        throw new Error('Invalid API response structure');
+        throw new PublicError('Invalid API response structure');
       }
-      return { status: 'ok', model: process.env.OPENAI_MODEL };
+      return { status: 'ok', model };
     } catch (error) {
-      console.error('Error checking OpenAI status:', error);
-      return { status: 'error', error: errorMessage(error) };
+      const { message } = providerError(error);
+      console.error('The AI provider did not answer the status check:', message);
+      return { status: 'error', error: message };
     }
   }
 }

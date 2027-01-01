@@ -35,27 +35,44 @@ Model catalogs and subscription entitlements change frequently. Treat these as
 safe starting points for document filing, then validate against a representative
 set of your own documents before enabling automatic writes.
 
-| Provider | Start with | Use when | Important caveat |
+| Provider | Start with | Why | Good to know |
 | --- | --- | --- | --- |
-| OpenAI direct | `gpt-5.4-mini` | Stable quality/cost balance ($0.75/$4.50 per 1M input/output tokens) | `gpt-5.4-nano` is cheaper ($0.20/$1.25) for clean bulk scans. `gpt-6-luna` is cheaper still ($0.10/$0.50) and generally available; validate it on your own documents before relying on it. |
-| OpenRouter | `openai/gpt-5.4-mini` | Best default when you want routing/provider choice | `openrouter/free` is useful for a trial, but routes among free models and should not be used as a reliability default. |
-| GitHub Copilot | Account dropdown | Uses the official SDK catalog for the authenticated plan | Device login works from Settings or `npm run auth:copilot`; only models returned by `listModels()` are shown. |
-| Ollama local | Your tested local instruct model | Privacy and predictable local operation | Quality depends on your hardware/model; validate structured JSON before enabling writes. |
-| Ollama Cloud | `gpt-oss:20b-cloud` | Lightest published cloud usage level; no local GPU | Free is light use; Pro is currently $20/month and 50× Free usage. Cloud use sends document text to Ollama. |
-| OpenCode Go | `deepseek-v4-flash` | Lowest-cost, highest-throughput Go starting point | `kimi-k2.7-code` or `glm-5.2` are better candidates for harder documents. Go is currently $5 first month, then $10/month. |
+| OpenAI direct | `gpt-6-luna` | $0.10/$0.50 per 1M input/output tokens, half of that with Batch or Flex | Move to `gpt-6.1-terra` ($1/$5) if Luna gets your documents wrong. |
+| OpenRouter | `openai/gpt-6-luna` | Same price, and you can switch models without a new account | Alternatives at a similar price: `anthropic/claude-haiku-5.5` ($0.10/$0.50), `mistralai/mistral-5-flash` ($0.084/$0.24), `qwen/qwen4-35b-a3b` ($0.02/$0.15). `openrouter/free` is for trials only. |
+| OpenCode Go | `glm-5.3-flash` | $0.15/$0.50 counted against the subscription, no data retention | OpenCode designs Go for coding agents; read [opencode.md](opencode.md) before you use it for documents. |
+| GitHub Copilot | `gpt-6-luna` when your plan lists it | No key inside Tagvico | Only models returned by the SDK's `listModels()` are shown. GPT-5.4 mini and GPT-5 mini were retired on 2026-10-19. |
+| Ollama local | `qwen3.5:4b` | Private and predictable | Quality depends on your hardware; review the first results before you enable writes. |
+| Ollama Cloud | `gpt-oss:20b-cloud` | Small hosted model, no local GPU | Document text is sent to Ollama. |
+| LM Studio | A small instruct model you have loaded | Private | Use the server address with `/v1`, see [lmstudio.md](lmstudio.md). |
+| TypeSafe Jev | `jev-latest` | Chooses from your existing names only | $0.021 per 1M input tokens until 2026-12-31, $0.042 from 2027-01-01. |
 | ChatGPT plan | Account dropdown (preselects the Luna tier) | A Plus or Pro plan you already pay for, no API key | Counts toward the plan's usage limits, which Plus shares across all connected apps; a large backlog is better done with an API provider. |
-| ChatGPT via Codex (legacy) | Account dropdown | Experimental, private low-volume use | The Codex app-server's visible `model/list` result is authoritative for the signed-in plan; this is not a general ChatGPT inference API or API SLA. |
+| ChatGPT via Codex (legacy) | Account dropdown (`gpt-6-luna`) | Private low-volume use | The runtime's `model/list` result decides what the signed-in plan can use. |
 
-OpenAI direct accepts any model ID the account can call, so `gpt-6-luna` (or,
-through OpenRouter, `openai/gpt-6-luna`) needs no flag. It replaces GPT-5.6 Luna
-as the Luna recommendation; `gpt-5.6-luna` keeps working for accounts that
-still select it. Luna is intentionally not the global default.
+## Retired models
 
-Pricing and availability above were checked on 2026-07-09 against provider-owned
-sources: [OpenAI GPT-5.4 Mini/Nano](https://openai.com/index/introducing-gpt-5-4-mini-and-nano/),
-[OpenAI GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) (checked 2026-09-22),
-[GitHub Copilot model pricing](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing),
-[OpenRouter free router](https://openrouter.ai/docs/guides/routing/routers/free-router),
-[Ollama pricing](https://ollama.com/pricing), and
-[OpenCode Go](https://opencode.ai/docs/go/). Recheck them before each release;
-these catalogs and plan terms are not part of Tagvico's compatibility contract.
+A saved model is never changed. If its provider has retired it, or has set a
+date, Settings shows a notice with a replacement, and a scan that fails because
+of it says so. Dates known on 2026-12-31:
+
+| Provider | Models | Retired | Use instead |
+| --- | --- | --- | --- |
+| OpenAI | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o3` | 2026-12-11 | `gpt-6-luna`, `gpt-6.1-terra` |
+| OpenAI | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini` | 2027-01-14 | `gpt-6-luna`, `gpt-6.1-terra` |
+| OpenAI | `gpt-5.4-nano`, `gpt-5.1`, `gpt-5.3-codex` | 2027-04-01 | `gpt-6-luna`, `gpt-6.1-terra` |
+| Codex | `gpt-5.4`, `gpt-5.4-mini` / `gpt-5.5` / GPT-5.6 Sol and Terra | 2026-08-31 / 2026-10-14 / 2026-12-02 | `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol` |
+| GitHub Copilot | GPT-5.4, GPT-5.4 mini, GPT-5 mini, GPT-5.5 / GPT-5.6 Terra | 2026-10-19 / 2026-11-16 | `gpt-6-luna` |
+
+## Where these facts come from
+
+Checked on 2026-12-31 in the providers' own documentation and public model
+lists: [OpenAI models](https://developers.openai.com/api/docs/models) and
+[deprecations](https://developers.openai.com/api/docs/deprecations),
+[Codex models](https://developers.openai.com/codex/models),
+[GitHub Copilot supported models](https://docs.github.com/en/copilot/reference/ai-models/supported-models),
+[OpenRouter model list](https://openrouter.ai/api/v1/models),
+[OpenCode Go](https://opencode.ai/docs/go/),
+[Ollama Cloud model lifecycle](https://docs.ollama.com/cloud/model-lifecycle),
+[LM Studio REST API](https://lmstudio.ai/docs/developer/rest) and
+[TypeSafe models](https://docs.typesafe.ai/models.md). Check them again before each
+release; catalogs and plan terms are not part of Tagvico's compatibility
+contract. Tagvico loads the model lists live wherever a provider offers one.

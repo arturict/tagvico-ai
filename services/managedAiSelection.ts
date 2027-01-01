@@ -13,7 +13,9 @@ export const AI_SELECTION_ENVIRONMENT_KEYS = [
   'COMPATIBLE_MODEL',
   'CUSTOM_MODEL',
   'OPENAI_MODEL',
-  'CODEX_MODEL'
+  'CODEX_MODEL',
+  'CHATGPT_MODEL',
+  'TYPESAFE_MODEL'
 ] as const;
 
 type Environment = Record<string, string | undefined>;

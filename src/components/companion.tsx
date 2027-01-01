@@ -48,6 +48,7 @@ import {
   citedDocuments,
   linkCitations
 } from '@/components/chat/citations';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 /** Tells the sidebar that its chat list changed (a chat was created, named by its first message, or deleted). */
 function announceSessionsChanged() {
@@ -167,7 +168,7 @@ export function Companion({
   const [atBottom, setAtBottom] = useState(true);
   const online = useOnline();
   const transport = useMemo(
-    () => new DefaultChatTransport({ api: '/api/companion', body: { sessionId } }),
+    () => new DefaultChatTransport({ api: '/api/companion', body: { sessionId }, fetch: apiFetch }),
     [sessionId]
   );
   const {
@@ -224,7 +225,7 @@ export function Companion({
 
   const refreshApprovals = useCallback(async () => {
     try {
-      const response = await fetch(`/api/companion/approvals?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/companion/approvals?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not refresh proposals');
       setApprovals(Array.isArray(body.approvals) ? body.approvals : []);
@@ -236,7 +237,7 @@ export function Companion({
   // proposal is decided or a new one is prepared.
   const refreshNeedsYou = useCallback(async () => {
     try {
-      const response = await fetch('/api/navigation/household', { cache: 'no-store' });
+      const response = await apiFetch('/api/navigation/household', { cache: 'no-store' });
       if (!response.ok) return;
       const body = await response.json().catch(() => null) as { needsYouCount?: unknown } | null;
       const count = Number(body?.needsYouCount);
@@ -296,7 +297,7 @@ export function Companion({
     setCardErrors((current) => ({ ...current, [id]: '' }));
     setDecisionBusy(id);
     try {
-      const response = await fetch(`/api/approvals/${id}`, {
+      const response = await apiFetch(`/api/approvals/${id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ decision })

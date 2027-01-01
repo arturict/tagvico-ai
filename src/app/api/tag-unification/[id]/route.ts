@@ -1,11 +1,11 @@
-import { apiError, ApiError, requireApiUser } from '@/lib/server/auth';
+import { apiError, ApiError, requireApiUser, readsRecords } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
 import tagUnificationService from '@root/services/tagUnificationService';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+export const GET = readsRecords(async (_request: Request, { params }: { params: Promise<{ id: string }> }) => {
   try {
     const user = await requireApiUser();
     if (workspaceFor(user).role !== 'owner') {
@@ -18,4 +18,4 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   } catch (error) {
     return apiError(error);
   }
-}
+});
