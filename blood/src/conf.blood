@@ -257,6 +257,17 @@ pub fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } 
     }
 }
 
+/// Waits until nobody else is saving settings, and keeps others away until `let_go`. Whoever
+/// reads a setting and saves something made of it needs that.
+pub fn hold() needs { tagvico.state.State, std.sys.Clock } fails { tagvico.Fault } {
+    for _ in 0..250 {
+        if tagvico.state.State.begin("settings") { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail tagvico.Fault.new(409, "Settings are being saved in another session. Try again.")
+}
+pub fn let_go() needs { tagvico.state.State } { tagvico.state.State.drop("settings") }
+
 /// Saves `patch` over the stored settings and keeps every other key.
 pub fn save(patch: Vec<(str, str)>) needs { Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
     let merged = load().saved_pairs()

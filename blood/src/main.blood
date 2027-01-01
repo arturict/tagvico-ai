@@ -98,6 +98,7 @@ fn connection() -> u8 needs { std.sys.Fs, std.sys.Stdio, tagvico.db.Sqlite, tagv
         let db = tagvico.db.open(tagvico.conf.db_path())?
         defer db.close()
         status = tagvico.guard.peek(db, tagvico.conf.load().paperless_url())
+        if tagvico.retired.still_set(db)? { status.push("\nretired-credentials: still-set") }
     }
     std.sys.Stdio.write_out(std.bytes.of_str("paperless-connection: $status\n")) catch { _e => fail tagvico.Fault.new(500, "Cannot print the answer") }
     0

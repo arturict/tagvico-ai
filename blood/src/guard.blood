@@ -140,9 +140,10 @@ pub const NEW_CONNECTION: str = "lower(hex(randomblob(16)))"
 
 /// Writes down which Paperless the records belong to, once. Only a database without this table is
 /// new to that rule. A table without its row lost it, and that is no first start.
-pub fn make_home(db: tagvico.db.Conn, url: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+pub fn make_home(db: tagvico.db.Conn, url: str) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     db.script("BEGIN IMMEDIATE")?
     errdefer db.rollback()
+    tagvico.retired.prepare(db)?
     if !is_there(db, "paperless_identity")? {
         db.script("CREATE TABLE paperless_identity (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -166,7 +167,7 @@ fn judged(row: std.json.Value, configured: str) -> Home {
     let kinds = tagvico.js.s(row, "kinds")
     let connection = tagvico.js.s(row, "connection")
     let stored: Option<str> = if kinds == "text text" { .Some(tagvico.js.s(row, "address")) } else { .None }
-    if connection.is_empty() || !(kinds == "text text" || kinds == "null text") { return Home { status: "unreadable", stored: .None, configured: configured.clone(), connection: "" } }
+    if !(connection.len() == 32 && connection.is_ascii() && all_of(connection, "0123456789abcdef")) || !(kinds == "text text" || kinds == "null text") { return Home { status: "unreadable", stored: .None, configured: configured.clone(), connection: "" } }
     let status = if configured.is_empty() { "none" } else if stored == .Some(configured.clone()) { "ok" } else { "changed" }
     Home { status, stored, configured: configured.clone(), connection }
 }
@@ -249,8 +250,9 @@ pub fn at_home(db: tagvico.db.Conn, url: str) -> Bond needs { tagvico.db.Sqlite 
     h.bond()
 }
 
-/// Whether `b` is still the connection in Settings and in the database.
-fn holds(b: Bond) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+/// Whether `b` is still the connection in Settings and in the database. Asked again after an answer
+/// came, before it is used for something no record guard sees.
+pub fn holds(b: Bond) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
     if !(archive(tagvico.conf.load().paperless_url()) == b.address) { fail tagvico.Fault.moved() }
     let db = tagvico.db.open(tagvico.conf.db_path())?
     defer db.close()
@@ -266,6 +268,12 @@ pub layer tagvico.net.Http.Bound(b: Bond): tagvico.net.Http needs { tagvico.net.
     }
 }
 
+fn trigger(table: str, what: str, also: str) -> str {
+    "CREATE TEMP TRIGGER bond_${table}_$what BEFORE $what ON main.$table
+      WHEN ${also}NOT EXISTS (SELECT 1 FROM main.paperless_identity i, temp.bond b WHERE i.id = 1 AND (i.address = b.address OR b.address = '') AND i.connection = b.connection)
+      BEGIN SELECT RAISE(ABORT, '${tagvico.FOREIGN}'); END;"
+}
+
 /// Lets this database connection store records for `b` only. The triggers exist in the connection,
 /// not in the file. They ask in the same statement that stores a record, so nothing slips between.
 pub fn tie(db: tagvico.db.Conn, b: Bond) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
@@ -274,13 +282,24 @@ pub fn tie(db: tagvico.db.Conn, b: Bond) needs { tagvico.db.Sqlite } fails { tag
     let sql = ""
     for r in db.rows("SELECT name FROM main.sqlite_master WHERE type = 'table'")? {
         let t = tagvico.js.s(r, "name")
+        if t == "household_members" {
+            // A person belongs to this Tagvico, but their Paperless account to one Paperless.
+            // Clearing it is always fine.
+            for what in ["INSERT", "UPDATE"] {
+                let new = ""
+                for c in ["paperless_token_encrypted", "paperless_user_id"] {
+                    if !new.is_empty() { new.push(" OR ") }
+                    new.push("(NEW.$c IS NOT NULL")
+                    new.push(if what == "UPDATE" { " AND NEW.$c IS NOT OLD.$c)" } else { ")" })
+                }
+                sql.push(trigger(t, what, "($new) AND "))
+            }
+        }
         let ours = false
         for x in TABLES { if x == t && !(t == FREE) { ours = true } }
         if !ours { continue }
         for what in ["INSERT", "UPDATE", "DELETE"] {
-            sql.push("CREATE TEMP TRIGGER bond_${t}_$what BEFORE $what ON main.$t
-              WHEN NOT EXISTS (SELECT 1 FROM main.paperless_identity i, temp.bond b WHERE i.id = 1 AND (i.address = b.address OR b.address = '') AND i.connection = b.connection)
-              BEGIN SELECT RAISE(ABORT, '${tagvico.FOREIGN}'); END;")
+            sql.push(trigger(t, what, ""))
         }
     }
     db.script(sql)?
@@ -555,7 +574,7 @@ test "knows a Paperless by its address" {
 }
 
 test "a data folder belongs to the Paperless it was made for" {
-    provide { tagvico.db.Sqlite } {
+    provide { tagvico.db.Sqlite, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, tagvico.conf.Boot.With([], "/data", "/web") } {
         let db = tagvico.db.open(":memory:", true)?
         db.script("CREATE TABLE history_documents (id INTEGER PRIMARY KEY); CREATE TABLE companion_sessions (id TEXT)")?
         // Nothing set up yet: the first address is taken over, without a question.
@@ -569,7 +588,8 @@ test "a data folder belongs to the Paperless it was made for" {
         let other = home(db, "http://b/api")
         assert other.status == "changed" && other.stored == .Some("http://a") && other.configured == "http://b" && peek(db, "http://b") == "changed"
         assert (try at_home(db, "http://a/api")).is_ok() && (try at_home(db, "http://b/api")).is_err()
-        for bad in ["connection = ''", "connection = x'00'", "connection = 'c', address = x'00'"] {
+        let id = first.connection
+        for bad in ["connection = ''", "connection = x'00'", "address = x'00', connection = '$id'", "address = 'http://a', connection = 'c'", "connection = '${id}0'", "connection = upper('a${id[1..]}')", "connection = '${id[1..]} '", "connection = '${id[1..]}é'", "connection = '$id' || char(0) || 'x'"] {
             db.script("UPDATE paperless_identity SET $bad")?
             assert home(db, "http://a/api").status == "unreadable" && peek(db, "http://a/api") == "unreadable"
         }
@@ -593,19 +613,22 @@ test "a data folder belongs to the Paperless it was made for" {
 }
 
 test "work of one connection stores nothing for another" {
-    provide { tagvico.db.Sqlite } {
+    provide { tagvico.db.Sqlite, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, tagvico.conf.Boot.With([], "/data", "/web") } {
         let db = tagvico.db.open(":memory:", true)?
-        db.script("CREATE TABLE history_documents (id INTEGER PRIMARY KEY); CREATE TABLE companion_sessions (id TEXT); CREATE TABLE users (id INTEGER); CREATE TABLE tag_exceptions (id INTEGER PRIMARY KEY)")?
+        db.script("CREATE TABLE history_documents (id INTEGER PRIMARY KEY); CREATE TABLE companion_sessions (id TEXT); CREATE TABLE users (id INTEGER); CREATE TABLE tag_exceptions (id INTEGER PRIMARY KEY); CREATE TABLE household_members (id INTEGER PRIMARY KEY, role TEXT, paperless_token_encrypted TEXT, paperless_user_id INTEGER)")?
         make_home(db, "http://a")?
         let b = home(db, "http://a").bond()
         tie(db, b)?
-        db.script("INSERT INTO history_documents VALUES (1); INSERT INTO companion_sessions VALUES ('a')")?
+        db.script("INSERT INTO history_documents VALUES (1); INSERT INTO companion_sessions VALUES ('a'); INSERT INTO household_members VALUES (1, 'adult', 'sealed', 4)")?
         for change in ["connection = 'other'", "connection = '${b.connection}', address = 'http://b'", "address = NULL"] {
             db.script("UPDATE paperless_identity SET $change")?
-            for sql in ["INSERT INTO history_documents VALUES (2)", "INSERT OR IGNORE INTO tag_exceptions VALUES (1)", "INSERT INTO history_documents VALUES (1) ON CONFLICT(id) DO UPDATE SET id = 3", "UPDATE history_documents SET id = 2", "DELETE FROM history_documents"] {
+            for sql in ["INSERT INTO history_documents VALUES (2)", "INSERT OR IGNORE INTO tag_exceptions VALUES (1)", "INSERT INTO history_documents VALUES (1) ON CONFLICT(id) DO UPDATE SET id = 3", "UPDATE history_documents SET id = 2", "DELETE FROM history_documents",
+                "INSERT INTO household_members VALUES (2, 'adult', 'other', NULL)", "UPDATE household_members SET paperless_token_encrypted = 'other'", "UPDATE household_members SET paperless_user_id = 5"] {
                 match (try db.script(sql)) { .Ok(_) => { assert false }, .Err(e) => { assert e.code == tagvico.MOVED && e.status == 409 } }
             }
             db.script("INSERT INTO users VALUES (1); INSERT INTO companion_sessions VALUES ('b')")?
+            // The people themselves may change, and lose their access.
+            db.script("UPDATE household_members SET role = 'viewer', paperless_token_encrypted = 'sealed', paperless_user_id = 4 WHERE id = 1; INSERT INTO household_members VALUES (NULL, 'adult', NULL, NULL); BEGIN; UPDATE household_members SET paperless_token_encrypted = NULL, paperless_user_id = NULL; ROLLBACK")?
         }
         assert db.count("SELECT id FROM history_documents")? == 1 && db.count("SELECT COUNT(*) FROM tag_exceptions")? == 0
         db.script("UPDATE paperless_identity SET address = 'http://a'")?

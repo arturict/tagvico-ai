@@ -1,0 +1,165 @@
+/// Keys and tokens that were made for an earlier Paperless. A workflow there still knows the
+/// address and the API key of this Tagvico, and the bots of the current version still hold tokens
+/// of it. Document 12 there must not become document 12 here, so after the answer "different"
+/// none of them is accepted, sent or kept in a profile again.
+///
+/// Both versions share the table, as `services/retiredCredentials.ts` describes it: digests only,
+/// plus the row `switched` with the time of the last "different", and the row `restored-copy`,
+/// which exists only inside the copy made then. Whoever goes back to the copy keeps the settings
+/// of the Paperless they are leaving, so the first start with it retires those.
+namespace tagvico.retired
+
+const KEY: str = "api-key"
+const TOKEN: str = "paperless-token"
+const SWITCHED: str = "switched"
+const RESTORED: str = "restored-copy"
+
+pub const KEY_REFUSED: str = "This API key was made for the Paperless that was connected before, so it is refused. Use the key that was shown after the change, or set a new one in Settings under API key for scripts."
+const TOKEN_REFUSED: str = "This person's Paperless token belongs to the Paperless that was connected before. Add a new one under Household."
+
+fn digest(kind: str, value: str) -> str { std.enc.hex_str(std.crypto.sha256("$kind:$value")) }
+
+fn has(db: tagvico.db.Conn, name: str) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.count("SELECT COUNT(*) FROM retired_credentials WHERE digest = ?", [tagvico.db.t(name)])? > 0
+}
+
+fn write(db: tagvico.db.Conn, name: str) needs { tagvico.db.Sqlite, std.sys.Clock } fails { tagvico.Fault } {
+    let _ = db.run("INSERT INTO retired_credentials (digest, retired_at) VALUES (?, ?) ON CONFLICT (digest) DO UPDATE SET retired_at = excluded.retired_at", [tagvico.db.t(name), .I(std.sys.Clock.wall().ns / 1_000_000)])?
+}
+
+pub fn is_key(db: tagvico.db.Conn, key: str) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } { !key.is_empty() && has(db, digest(KEY, key))? }
+
+/// While a token is the saved one of the connected Paperless, it works: a person chose it for this one.
+pub fn is_token(db: tagvico.db.Conn, c: tagvico.conf.Conf, token: str) -> bool needs { tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    !token.is_empty() && !(token == c.get("PAPERLESS_API_TOKEN")) && has(db, digest(TOKEN, token))?
+}
+
+pub fn usable(db: tagvico.db.Conn, c: tagvico.conf.Conf, token: str) needs { tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    if is_token(db, c, token)? { fail tagvico.Fault.plain(409, TOKEN_REFUSED) }
+}
+
+/// A person entered this token again, and the connected Paperless accepted it.
+pub fn use_again(db: tagvico.db.Conn, token: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("DELETE FROM retired_credentials WHERE digest = ?", [tagvico.db.t(digest(TOKEN, token))])?
+}
+
+/// Whether anybody ever chose "a different Paperless" here.
+pub fn switched(db: tagvico.db.Conn) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } { has(db, SWITCHED)? }
+
+/// A setting both as it applies and as it is saved: the saved one counts again when the host's goes.
+fn both(c: tagvico.conf.Conf, name: str) -> Vec<str> needs { tagvico.conf.Boot } { [c.get(name), tagvico.text.trimmed(c.saved_value(name) ?? "")] }
+
+fn member_tokens(db: tagvico.db.Conn) -> Vec<str> needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let out: Vec<str> = []
+    for r in db.rows("SELECT paperless_token_encrypted AS sealed FROM household_members WHERE paperless_token_encrypted IS NOT NULL")? {
+        // Nobody can use one that cannot be opened.
+        if (try tagvico.crypt.unseal(tagvico.conf.session_secret()?, tagvico.js.s(r, "sealed"))) is .Ok(token) { out.push(token.clone()) }
+    }
+    out
+}
+
+/// Retires the API key and every Paperless token the bots act with.
+fn settings(db: tagvico.db.Conn, except: Vec<str>) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Clock } fails { tagvico.Fault } {
+    let c = tagvico.conf.load()
+    for key in both(c, "API_KEY") { if !key.is_empty() { write(db, digest(KEY, key))? } }
+    for (list, _id) in tagvico.bots.LISTS { for raw in both(c, list) { for token in tagvico.bots.tokens(raw) { if !except.contains(token) { write(db, digest(TOKEN, token))? } } } }
+    write(db, SWITCHED)?
+}
+
+/// Part of the answer "different", before the people lose their old tokens.
+pub fn everything(db: tagvico.db.Conn) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    settings(db, [])?
+    for token in member_tokens(db)? { write(db, digest(TOKEN, token))? }
+}
+
+/// Marks the copy, so that its first start retires what is set up for another Paperless by then.
+pub fn mark_copy(copy: tagvico.db.Conn) needs { tagvico.db.Sqlite, std.sys.Clock } fails { tagvico.Fault } { write(copy, RESTORED)? }
+
+/// Runs when Tagvico starts, in the transaction of its caller.
+pub fn prepare(db: tagvico.db.Conn) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    db.script("CREATE TABLE IF NOT EXISTS retired_credentials (digest TEXT PRIMARY KEY, retired_at INTEGER NOT NULL)")?
+    if !has(db, RESTORED)? { return }
+    // The people's own tokens came back with the copy and belong to its Paperless.
+    settings(db, member_tokens(db)?)?
+    let _ = db.run("DELETE FROM retired_credentials WHERE digest = ?", [tagvico.db.t(RESTORED)])?
+}
+
+/// Whether a retired key or token is still set up. This version and a current one that knows the
+/// table refuse it. A release up to 3.5.1 would accept it again; see `scripts/switch-version.sh`.
+pub fn still_set(db: tagvico.db.Conn) -> bool needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+    if db.count("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'retired_credentials'")? == 0 { return false }
+    let c = tagvico.conf.load()
+    if is_key(db, c.get("API_KEY"))? { return true }
+    for (list, _id) in tagvico.bots.LISTS { for token in tagvico.bots.tokens(c.get(list)) { if is_token(db, c, token)? { return true } } }
+    false
+}
+
+/// The new API key, shown this one time, or `needed` when a person has to set one.
+pub struct Fresh { pub key: str, pub needed: bool }
+
+/// Saves new settings in place of those of the old Paperless, after the answer was saved. They are
+/// retired already, so nothing is accepted again when this fails.
+pub fn replace(db: tagvico.db.Conn) -> Fresh needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let fresh = ""
+    let old = true
+    if (try saved(db, mut fresh, mut old)) is .Err(e) { std.sys.Stdio.eprintln("The settings of the old Paperless could not be replaced. Its API key and tokens stay refused: ${e.message}") }
+    let there = !fresh.is_empty() && tagvico.conf.load().get("API_KEY") == fresh
+    Fresh { key: if there { fresh } else { "" }, needed: old && !there }
+}
+
+fn saved(db: tagvico.db.Conn, mut fresh: str, mut old: bool) needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    tagvico.conf.hold()?
+    defer { tagvico.conf.let_go() }
+    let c = tagvico.conf.load()
+    old = is_key(db, c.get("API_KEY"))?
+    let patch = tagvico.bots.without_retired(db, c)?
+    if old && !tagvico.conf.injected("API_KEY") {
+        fresh = std.enc.hex_str(tagvico.crypt.random(32)?)
+        patch.push(("API_KEY", fresh.clone()))
+    }
+    // Links to documents would open the old Paperless, unless it is about the new one already.
+    let link = c.get("PAPERLESS_PUBLIC_URL")
+    if !link.is_empty() && !tagvico.conf.injected("PAPERLESS_PUBLIC_URL") && !(host(link) == host(c.paperless_url())) { patch.push(("PAPERLESS_PUBLIC_URL", "")) }
+    if !patch.is_empty() { tagvico.conf.save(patch)? }
+    let owners = tagvico.bots.with_installation(db, tagvico.conf.load())?
+    if !owners.is_empty() { tagvico.conf.save(owners)? }
+    // Pictures of the old documents, which only the current version keeps.
+    std.sys.Fs.remove_tree(std.path.join(tagvico.conf.Boot.data_dir(), "thumb-cache")) catch { e => fail tagvico.Fault.new(500, "Cannot delete thumb-cache: ${e.kind}") }
+}
+
+fn host(url: str) -> str {
+    let a = tagvico.guard.archive(url)
+    let from = ((try a.find("://")).ok() ?? return "") + 3
+    tagvico.text.before(a[from..], "/")
+}
+
+test "the same digests as the current version" {
+    // printf 'api-key:k1' | sha256sum
+    assert digest(KEY, "k1") == "025f76f9e27bb552d2e331f5f62435019ecca7cd388ed637d01023d1fa9c7a1b" && digest(TOKEN, "t1") == "084bb011a0cbf50f45cfe20d7cb9d25fa20ff0e316a729169a634268ff11648a"
+    assert host("http://Paperless:80/x") == "paperless" && host("https://a.example:8443/") == "a.example:8443" && host("nonsense") == ""
+}
+
+test "what was retired stays refused, and a copy retires what it finds" {
+    provide { tagvico.db.Sqlite, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/data")?
+        tagvico.conf.write_private("/data/.env", "API_KEY=saved-key\nPAPERLESS_API_TOKEN=installation\nTELEGRAM_USERS_JSON='[{\"telegramId\":\"1\",\"paperlessToken\":\" bot-1 \"},{\"token\":\"installation\"}]'\n")?
+        provide { tagvico.conf.Boot.With([("API_KEY", "host-key"), ("DISCORD_USERS_JSON", "{\"5\":\"bot-2\"}")], "/data", "/web") } {
+            let db = tagvico.db.open(":memory:", true)?
+            defer db.close()
+            db.script("CREATE TABLE household_members (paperless_token_encrypted TEXT)")?
+            let _ = db.run("INSERT INTO household_members VALUES ('broken'), (?)", [tagvico.db.t(tagvico.crypt.seal(tagvico.conf.session_secret()?, "own")?)])?
+            prepare(db)?
+            let c = tagvico.conf.load()
+            assert !switched(db)? && !is_key(db, "host-key")? && !still_set(db)?
+            mark_copy(db)?
+            prepare(db)?
+            assert switched(db)? && !has(db, RESTORED)? && still_set(db)?
+            for key in ["host-key", "saved-key"] { assert is_key(db, key)? }
+            for (token, gone) in [("bot-1", true), ("bot-2", true), ("own", false), ("installation", false), ("", false), (" bot-1 ", false)] { assert is_token(db, c, token)? == gone }
+            everything(db)?
+            assert is_token(db, c, "own")? && (try usable(db, c, "own")).is_err()
+            use_again(db, "own")?
+            assert (try usable(db, c, "own")).is_ok()
+        }
+    }
+}

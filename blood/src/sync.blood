@@ -9,7 +9,10 @@ pub fn api_for(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member
     if !member.is_empty() {
         let m = tagvico.actions.member(db, household, member)? ?? fail tagvico.Fault.bad("Household member not found")
         let sealed = tagvico.js.s(m, "paperless_token_encrypted")
-        if !sealed.is_empty() { api.token = tagvico.crypt.unseal(tagvico.conf.session_secret()?, sealed)? }
+        if !sealed.is_empty() {
+            api.token = tagvico.crypt.unseal(tagvico.conf.session_secret()?, sealed)?
+            tagvico.retired.usable(db, c, api.token)?
+        }
         else if !(tagvico.js.s(m, "role") == "owner") { fail tagvico.Fault.bad("A personal Paperless token is required for this household member") }
     }
     api

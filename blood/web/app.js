@@ -178,11 +178,14 @@ function onlyWriter({ address }) {
 /** Asked after the Paperless address changed. Only a person knows, and there is no default. */
 function samePaperless(question, owner) {
   const box = h('div', { className: 'lock sole', role: 'alert' });
+  const refusedKey = 'The old Tagvico API key is refused from now on, so that a workflow in the old Paperless changes nothing here.';
   const send = (answer) => async () => {
-    const { copy } = await api('POST', '/api/paperless-connection', { answer, stored: question.stored, address: question.configured, connection: question.connection });
+    const { copy, apiKey, apiKeyNeeded } = await api('POST', '/api/paperless-connection', { answer, stored: question.stored, address: question.configured, connection: question.connection });
     if (!copy) { location.reload(); return; }
     put(box, h('strong', {}, 'Tagvico starts fresh with this Paperless'),
-      h('p', {}, 'The records so far are in ', h('code', {}, copy), ' in the data folder. To go back: stop Tagvico, delete documents.db, documents.db-wal and documents.db-shm, rename the copy to documents.db, set the old Paperless address and start Tagvico again.'),
+      apiKey && h('p', {}, `${refusedKey} This is the new one. It is shown only now, so copy it if a program or a Paperless workflow uses it: `, h('code', {}, apiKey)),
+      apiKeyNeeded && h('p', {}, `${refusedKey} Tagvico could not replace it. If API_KEY is set for the container, set a new one there and restart Tagvico. Otherwise enter a new one in Settings.`),
+      h('p', {}, 'The records so far are in ', h('code', {}, copy), ' in the data folder. To go back: stop Tagvico, delete documents.db, documents.db-wal and documents.db-shm, rename the copy to documents.db, set the old Paperless address and token and start Tagvico again. It then refuses the API key of this Paperless in the same way.'),
       h('div', { className: 'row' }, button('Continue', async () => location.reload(), 'main')));
   };
   const intro = [h('strong', {}, 'Is this the same Paperless as before?'),
@@ -191,8 +194,9 @@ function samePaperless(question, owner) {
   const ask = () => put(box, intro, owner ? h('div', { className: 'row' }, button('Same Paperless, new address', send('same')), button('A different Paperless', async () => sure())) : h('p', {}, 'Ask the owner of this Tagvico to answer.'));
   const sure = () => put(box, intro, h('p', {}, 'Tagvico first saves a copy of its whole database. Then it clears everything about the documents of the old Paperless:'),
     h('ul', {}, ['the history, and the original values that “Restore original” needs', 'suggestions waiting for review, proposed tag merges and tag exceptions', 'which tags the AI set, and the list of ignored documents', 'the queues for OCR, failed documents and new scans',
-      'actions, approvals and all chats', 'usage metrics (tokens per document)', 'the Paperless token and user of every household member, who then enter them again'].map((text) => h('li', {}, text))),
-    h('p', {}, 'Users, settings and prompts stay.'),
+      'actions, approvals and all chats', 'usage metrics (tokens per document)', 'the Paperless token and user of every household member, also in the lists of the Telegram and Discord bots, who then enter them again'].map((text) => h('li', {}, text))),
+    h('p', {}, 'The Tagvico API key is replaced too, and you see the new one afterwards. A saved address for links is emptied unless it has the same host as the new Paperless.'),
+    h('p', {}, 'Users, other settings and prompts stay. Check that the saved Paperless token is one of this Paperless.'),
     h('div', { className: 'row' }, button('Save a copy and start fresh', send('different'), 'main'), button('Back', async () => ask())));
   ask();
   return box;
@@ -453,6 +457,7 @@ async function settings(main, again) {
   draw();
   const a = now.automation;
   const t = now.tags;
+  const key = now.security.apiKey;
   put(main, h('h1', {}, 'Settings'),
     part('AI model', 'Document text goes to the provider you choose here.', form('Save', async (data) => {
       const one = entry();
@@ -479,7 +484,9 @@ async function settings(main, again) {
       field('Address', { name: 'baseUrl', type: 'url', value: now.paperless.baseUrl, required: true }), field('Address for links in your browser', { name: 'publicUrl', type: 'url', value: now.paperless.publicUrl }), field('Username', { name: 'username', value: now.paperless.username }),
       field('API token', { name: 'token', type: 'password', autocomplete: 'off', placeholder: now.paperless.token.configured ? 'Saved. Leave empty to keep it.' : '' })),
     h('div', {}, button('Test connection', async () => say((await api('POST', '/api/paperless/test', {})).message)))),
-    part('API key for scripts', 'Scripts send it as x-api-key to scan and read the history.', form('Save', (data) => save({ security: { apiKey: data.apiKey } }), field('New key', { name: 'apiKey', type: 'password', minLength: 32, autocomplete: 'off', required: true, placeholder: now.security.apiKey.configured ? 'A key is saved' : '' }))),
+    part('API key for scripts', !key.retired ? 'Scripts send it as x-api-key to scan and read the history.'
+      : `The key was made for an earlier Paperless, so it is refused. ${key.fromEnvironment ? 'It comes from the container: set a new API_KEY there and restart Tagvico.' : 'Enter a new one, also where it is used.'}`,
+    !(key.retired && key.fromEnvironment) && form('Save', (data) => save({ security: { apiKey: data.apiKey } }), field('New key', { name: 'apiKey', type: 'password', minLength: 32, autocomplete: 'off', required: true, placeholder: key.configured && !key.retired ? 'A key is saved' : '' }))),
     part('About', null, h('p', {}, `Tagvico ${now.diagnostics.version}`), empty('Telegram, Discord, OCR, manual processing, tag clean-up and several providers are not in the Blood version yet. To go back, run scripts/switch-version.sh node. Your data stays.')));
 }
 

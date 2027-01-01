@@ -187,6 +187,10 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
         if a.seg.is_empty() || a.at(0) == "login" || a.at(0) == "setup" || a.path == "/automation/settings" || is_page(a) { return page(a)? }
     }
     let c = tagvico.conf.load()
+    let db = tagvico.db.open(tagvico.conf.db_path())?
+    defer db.close()
+    // Before the session, so that a program hears in any case what is wrong with its key.
+    if tagvico.retired.is_key(db, a.api_key)? { fail tagvico.Fault.new(401, tagvico.retired.KEY_REFUSED) }
     let who = session(a)?
     let writes = !(a.method == "GET" || a.method == "HEAD")
     if writes {
@@ -199,9 +203,9 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
         if !keyed { fail tagvico.Fault.new(401, "Authentication required") }
         tagvico.crypt.Session { id: 0, username: "api" }
     }
-    let db = tagvico.db.open(tagvico.conf.db_path())?
-    defer db.close()
     let home = tagvico.guard.home(db, c.paperless_url())
+    // Asked again now that the connection is known: the key may have been retired in between.
+    if keyed && tagvico.retired.is_key(db, a.api_key)? { fail tagvico.Fault.new(401, tagvico.retired.KEY_REFUSED) }
     let out = if stays_open(a) {
         // Editing people must not touch a record while nobody knows whose documents they name.
         if writes && a.at(1) == "household" { tagvico.guard.tie(db, home.bond())? }
@@ -210,10 +214,16 @@ fn route(a: Ask) -> Answer needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagv
         if home.trouble() is .Some(e) { fail e.clone() }
         if writes {
             let inside = tagvico.js.get(tagvico.js.parse(a.body) ?? .Null, "connection")
-            tagvico.guard.same(home.bond(), [a.connection.clone(), if inside.is_null() { "" } else if inside.is_str() { tagvico.js.to_text(inside) } else { "?" }], !names_no_record(a))?
+            // The key was made for this Paperless, because another one gets a new key. A password
+            // says nothing like that, so after such a change only the key works without this.
+            let free = names_no_record(a) && (keyed || !tagvico.retired.switched(db)?)
+            tagvico.guard.same(home.bond(), [a.connection.clone(), if inside.is_null() { "" } else if inside.is_str() { tagvico.js.to_text(inside) } else { "?" }], !free)?
             tagvico.guard.tie(db, home.bond())?
         }
-        provide { tagvico.net.Http.Bound(home.bond()) } { answer(a, c, db, user, keyed, writes)? }
+        let done = provide { tagvico.net.Http.Bound(home.bond()) } { answer(a, c, db, user, keyed, writes)? }
+        // Whoever chooses from these people saves the choice for the Paperless connected now.
+        if a.path == "/api/paperless/users" { tagvico.guard.holds(home.bond())? }
+        done
     }
     // Read before the records were, so it is never newer than they are.
     if !home.connection.is_empty() { out.headers.push(("X-Tagvico-Connection", home.connection.clone())) }
@@ -235,7 +245,8 @@ fn stays_open(a: Ask) -> bool {
     if a.at(0) != "api" { return false }
     match a.at(1) {
         "settings" => a.path != "/api/settings/clear-tag-cache"
-        "paperless" | "providers" | "paperless-connection" | "telemetry" => true
+        "paperless" => a.path != "/api/paperless/users"
+        "providers" | "paperless-connection" | "telemetry" => true
         "blood" => a.path == "/api/blood/only-writer"
         "scan" => a.path == "/api/scan/stop"
         "navigation" => a.at(2) == "household"
@@ -359,6 +370,7 @@ fn household(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.house
     if a.is("DELETE", "/api/household/members/*") {
         // The Blood version cannot stop a bot, so it must not leave one open for a removed person.
         let _ = tagvico.household.removable(db, w, a.at(3))?
+        revoke(db, w, a.at(3)) catch { e => fail tagvico.Fault.new(409, "The profile was not removed because its Telegram or Discord access could not be revoked (${e.message}). Try again.") }
         return .Some(json(tagvico.household.remove(db, w, a.at(3))?))
     }
     if a.is("PUT", "/api/household/members/*/paperless") { return .Some(json(profile_token(a, c, db, w)?)) }
@@ -411,14 +423,23 @@ fn navigation(c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Wo
 /// The address of a Paperless as people know it, without `/api`.
 fn address(api: str) -> str { tagvico.providers.public_url(if api.ends_with("/api") { api[0..api.len() - 4].clone() } else { api.clone() }) }
 
+/// Takes a person off the lists of the bots, which the current version reads after a change back.
+fn revoke(db: tagvico.db.Conn, w: tagvico.household.Workspace, member: str) needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+    tagvico.conf.hold()?
+    defer { tagvico.conf.let_go() }
+    let patch = tagvico.bots.of_member(db, tagvico.conf.load(), w.household, member, true)?
+    if !patch.is_empty() { tagvico.conf.save(patch)? }
+}
+
 /// A profile's own Paperless token. A new one must be accepted by Paperless before it is stored.
-fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     let id = a.at(3)
     if !(id == w.member) && !(w.role == "owner") { fail tagvico.Fault.new(403, "You cannot change this profile's Paperless access.") }
     if tagvico.actions.member(db, w.household, id)?.is_none() { fail tagvico.Fault.missing("This profile no longer exists.") }
     let body = a.json(16384)?
     let url = c.paperless_url()
-    let token = tagvico.js.s(body, "token").trim().clone()
+    let bond = tagvico.guard.at_home(db, url)?
+    let token = tagvico.text.trimmed(tagvico.js.s(body, "token"))
     let person: Option<i64> = .None
     if !tagvico.js.s(body, "paperlessUserId").is_empty() {
         let n = tagvico.js.n(body, "paperlessUserId")
@@ -428,23 +449,35 @@ fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.h
     let sealed: Option<str> = .None
     if !token.is_empty() {
         let check = tagvico.setup.token(url, token)
+        tagvico.guard.holds(bond)?
         if !check.ok { fail tagvico.Fault.on_field(if check.status == 401 || check.status == 403 { 400 } else { 502 }, "token", check.message) }
         sealed = .Some(tagvico.crypt.seal(tagvico.conf.session_secret()?, token)?)
         if person.is_none() && !tagvico.js.has(body, "paperlessUserId") && check.user > 0 { person = .Some(check.user) }
     }
     if person is .Some(n) {
-        if tagvico.setup.users(url, c.get("PAPERLESS_API_TOKEN")) is .Some(known) {
+        let list = tagvico.setup.users(url, c.get("PAPERLESS_API_TOKEN"))
+        tagvico.guard.holds(bond)?
+        if list is .Some(known) {
             let there = false
             for u in known { if tagvico.js.n(u, "id") == n { there = true } }
             if !there { fail tagvico.Fault.on_field(400, "paperlessUserId", "Paperless has no user with this ID.") }
         }
     }
+    tagvico.conf.hold()?
+    defer { tagvico.conf.let_go() }
     db.script("BEGIN IMMEDIATE")?
     errdefer db.rollback()
+    // Nobody can answer the question now, and the address cannot be saved in another way either.
+    tagvico.guard.holds(bond)?
+    if !token.is_empty() { tagvico.retired.use_again(db, token)? }
     if sealed is .Some(x) { let _ = db.run("UPDATE household_members SET paperless_token_encrypted=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?", [tagvico.db.t(x), tagvico.db.t(id), tagvico.db.t(w.household)])? }
     else if tagvico.js.b(body, "removeToken") { let _ = db.run("UPDATE household_members SET paperless_token_encrypted=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?", [tagvico.db.t(id), tagvico.db.t(w.household)])? }
     if person.is_some() || (tagvico.js.has(body, "paperlessUserId") && tagvico.js.is_null(body, "paperlessUserId")) {
         let _ = db.run("UPDATE household_members SET paperless_user_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=?", [tagvico.db.int_or_null(person), tagvico.db.t(id), tagvico.db.t(w.household)])?
+    }
+    if sealed.is_some() || tagvico.js.b(body, "removeToken") {
+        let copies = tagvico.bots.of_member(db, tagvico.conf.load(), w.household, id)?
+        if !copies.is_empty() { tagvico.conf.save(copies)? }
     }
     db.script("COMMIT")?
     let member: std.json.Value = .Null
@@ -453,15 +486,21 @@ fn profile_token(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.h
 }
 
 /// Installation settings: for the owner only.
-fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
+fn owner(a: Ask, c: tagvico.conf.Conf, db: tagvico.db.Conn, w: tagvico.household.Workspace) -> Option<Answer> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     let is_owner = w.role == "owner"
     if a.is("GET", "/api/settings/v3") || a.is("PATCH", "/api/settings/v3") {
         if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can manage installation settings.") }
-        return .Some(json(if a.method == "GET" { tagvico.settings.show(c) } else { tagvico.settings.change(a.json(262144)?)? }))
+        return .Some(json(if a.method == "GET" { tagvico.settings.show(c, tagvico.retired.is_key(db, c.get("API_KEY"))?) } else { tagvico.settings.change(db, a.json(262144)?)? }))
     }
     if a.is("GET", "/api/paperless-connection") || a.is("POST", "/api/paperless-connection") {
         if a.method == "POST" && !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can answer this.") }
-        return .Some(json(if a.method == "POST" { tagvico.answer.give(db, a.json(16384)?)? } else { tagvico.guard.home(db, c.paperless_url()).json() }))
+        if a.method == "POST" {
+            let body = a.json(8192)?
+            let inside = tagvico.js.get(body, "connection")
+            if !a.connection.is_empty() && tagvico.js.has(body, "connection") && !(inside.is_str() && tagvico.js.to_text(inside) == a.connection) { fail tagvico.Fault.new(409, "This page is about another Paperless connection than the answer. Reload the page.") }
+            return .Some(json(tagvico.answer.give(db, body)?))
+        }
+        return .Some(json({ tagvico.guard.home(db, c.paperless_url()).json() }))
     }
     if a.is("POST", "/api/blood/only-writer") {
         if !is_owner { fail tagvico.Fault.new(403, "Only the Tagvico owner can confirm this.") }

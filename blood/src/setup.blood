@@ -2,7 +2,7 @@
 namespace tagvico.setup
 
 /// Opens the database, makes it when it is new, and refuses one this version does not know.
-pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     let path = tagvico.conf.db_path()
     let there = std.sys.Fs.exists(path) catch { _e => fail tagvico.Fault.new(500, "Cannot read $path") }
     let db = tagvico.db.open(path, true)?
@@ -22,9 +22,9 @@ pub fn database() needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fai
     additions(db)?
 }
 
-/// What both versions add to the layout of schema 7: the tables for tags, and the entry that says
-/// which Paperless the records belong to.
-fn additions(db: tagvico.db.Conn) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+/// What both versions add to the layout of schema 7: the tables for tags, the entry that says
+/// which Paperless the records belong to, and what was retired with an earlier one.
+fn additions(db: tagvico.db.Conn) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { tagvico.Fault } {
     late_column(db)?
     tagvico.tags.tables(db)?
     tagvico.guard.make_home(db, tagvico.conf.load().paperless_url())?
