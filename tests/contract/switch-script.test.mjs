@@ -348,6 +348,25 @@ test('goes back only to a version that waits for the answer about the Paperless'
   address(old, 'http://old.example/api');
   await asBefore(old, state, await change(old, 'node', { broken: 'case "$*" in *paperless-connection*) exit 1 ;; esac' }), /Nothing was changed/);
 
+  // The container still sets a key that was made for an earlier Paperless. Only newer versions refuse it.
+  address(old, 'http://old.example/api');
+  docker('run', '--rm', '-v', `${old.volume}:/app/data`, IMAGE, 'node', '-e', "new (require('node:sqlite').DatabaseSync)('/app/data/documents.db').prepare('INSERT INTO retired_credentials (digest, retired_at) VALUES (?, 1)').run(require('node:crypto').createHash('sha256').update('api-key:key-of-the-old-paperless').digest('hex'))");
+  const file = path.join(old.dir, 'compose.yml');
+  const plain = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, plain.replace('    environment:\n', '    environment:\n      API_KEY: key-of-the-old-paperless\n'));
+  old.compose('up', '-d');
+  await until('Blood with the old key', () => speaks(old) === 'blood');
+  const withKey = id(old);
+  const kept = await change(old, 'node');
+  await asBefore(old, state, kept, /made for an earlier Paperless[\s\S]*Nothing was changed/);
+  assert.ok(!kept.text.includes('key-of-the-old-paperless'), 'the key itself is not shown');
+  assert.equal(id(old), withKey);
+  // With another key the old version is fine again.
+  fs.writeFileSync(file, plain);
+  const without = await change(old, 'node');
+  assert.equal(without.code, 0, without.text);
+  assert.equal((await change(old, 'blood')).code, 0);
+
   // A version that asks as well may go on, and the question stays.
   address(old, 'http://new.example/api');
   const updated = await change(old, 'node', { env: { TEST_IMAGE: IMAGE } });

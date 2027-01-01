@@ -23,7 +23,8 @@ into a `tagvico-backup-…` folder and compares the copy with the original. Then
 version and waits until it answers. It finds the real volume through Docker, also when the
 container was removed. If anything goes wrong on the way, the version that ran before runs again
 and the script says what happened. `.env` is changed only at the very end and in one step, so it
-is always either the old or the new one.
+is always either the old or the new one. Other files in the folder stay as they are, whatever their
+name.
 
 The copy contains your keys, so keep it private and delete it when you no longer need it.
 
@@ -40,11 +41,14 @@ for a little over a minute before it writes; the page says so.
 That is all. Everything you did in the Blood version is there. If the current version does not
 answer, the Blood version runs again. `status` instead of `node` shows which version is set.
 
-There is one case in which the script refuses. If you changed the Paperless address and nobody has
-said yet whether it is the same Paperless, only a current version newer than 3.5.1 waits for that
-answer. An older one would write to the new Paperless with the records of the old one. Then nothing
-is changed, and you have three ways on: answer the question in Tagvico, set the old address again, or
-update the current version first.
+The script refuses to go back to version 3.5.1 or older in two cases, because only newer ones know
+about them. Nothing is changed then, and updating the current version first always helps.
+
+- You changed the Paperless address and nobody has said yet whether it is the same Paperless. 3.5.1
+  would write to the new Paperless with the records of the old one. Answer the question in Tagvico, or
+  set the old address again.
+- You said that it is a different Paperless, and your Compose file or `.env` still sets an API key or a
+  bot account from before. 3.5.1 would accept it again. Set a new one.
 
 To go back to a copy, run this in the same folder. It replaces everything Tagvico has stored
 since:
@@ -56,9 +60,12 @@ docker compose run --rm -T --no-deps --entrypoint sh tagvico-ai \
 docker compose up -d
 ```
 
+Files that the script makes: a folder `tagvico-backup-…` for each change to Blood, the image
+`tagvico-ai:local-blood`, and for a moment a copy of `.env` beside it under a new name.
+
 Without the script: put `COMPOSE_FILE=docker-compose.yml:docker-compose.blood.yml` in `.env` and run
-`docker compose up -d --build`. To go back, remove the line and run `docker compose up -d`, but not
-while Tagvico asks whether the Paperless is the same one; only the script checks that for you. If your
+`docker compose up -d --build`. To go back, remove the line and run `docker compose up -d`, but not in
+the two cases above; only the script checks them for you. If your
 Compose file is somewhere else, copy `docker-compose.blood.yml` next to it and also set
 `TAGVICO_SOURCE` to the checkout.
 
@@ -69,6 +76,15 @@ use the same lock file, `.tagvico.lock`, and the second one refuses to start. Th
 normal case, where you change between the versions with one folder. Releases up to 3.5.1 do not
 know the lock. The Blood version notices them when it starts, because they keep the database open;
 if you start such a release later on the same folder, nothing stops it.
+
+It does not matter how the folder is written in `TAGVICO_DATA_DIR`: spaces at the ends, a relative
+path, a slash at the end, a symbolic link and an empty value lead to the same lock. If the variable
+is set in an `.env` file instead of the container's settings, the current version locks that folder as
+well. The Blood version refuses to start when `data/.env` names another folder, and says so.
+
+Three things the lock cannot see: `documents.db` itself being a link or a mount into another folder,
+a copy of the folder, and a current version started without `scripts/start-production.js` (as
+`pnpm dev` does) after the Blood version. None of them happens with the containers from the guide.
 
 The current version has to start everywhere, also on systems without file locks. There, two small
 files take the place of the lock. The Blood version leaves `.tagvico-blood.running` while it runs, and
@@ -86,6 +102,12 @@ stop all work with documents and ask the owner whether this is the same Paperles
   `documents.db.before-new-paperless-….bak` in the data folder. Then everything about documents starts
   empty. Users, settings and prompts stay. The page says how to go back to the copy.
 
+After "a different Paperless", the API key and the Paperless tokens of people and bots from before are
+refused for good, in both versions. The page shows a new API key once. If the key comes from the
+settings of your container, set a new one there. People add their token again under Household. The
+Blood version has no bots, but it also takes the old tokens out of their lists, so that they do not work
+again after you change back.
+
 Every answer ends what is still open from before: a page or a program that was loaded earlier gets
 409 instead of changing a document. Scripts send the `X-Tagvico-Connection` header they got with a
 record back with every change (or `connection` in the JSON body). `/api/scan/now` works without it.
@@ -96,8 +118,12 @@ record because of a request. Only its start still tidies up its own unfinished w
 - suggestions that were being prepared (`staging`) become `failed`, and those that were being applied
   (`applying`) are `pending` again;
 - `processing_status` entries that say `processing` become `failed`;
-- tables that are missing are created: `paperless_identity`, `tag_exceptions` and
-  `tag_ai_assignments`.
+- tables that are missing are created: `paperless_identity`, `retired_credentials`, `tag_exceptions`
+  and `tag_ai_assignments`.
+
+Tagvico finds a changed address by itself, and it also asks when the entry in the table
+`paperless_identity` is gone. It cannot notice when somebody deletes the whole table by hand. Then it
+makes a new one for the address that is set, so do not do that.
 
 **Paperless** can be shared by installations with different folders. Here the rules are:
 

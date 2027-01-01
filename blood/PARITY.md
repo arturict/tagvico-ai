@@ -26,13 +26,16 @@ pages.
 | One version at a time per data folder, with and without file locks | works | both, in both directions, and 120 starts at the same moment |
 | One Paperless per data folder: with another address everything stops until the owner answers | works | both, and one answer counts for both |
 | A change says for which Paperless it was made; old pages, approvals and late answers get 409 | works | both |
+| After "a different Paperless": old API key and tokens stay refused, a new key is shown once | works | both, and after changing the version in either direction |
+| While the question is open: tokens of people are not checked, sent or stored, and the list of Paperless users is not loaded | works | both |
 | Ignore and trigger tags of any owner, tags nobody can see | works | both |
 | One Blood version at a time per Paperless; reads only until confirmed | works; a current version with another folder cannot be seen | two Blood versions on one Paperless |
 | Changing between versions with the same data | works | node to Blood to node, and the script on real containers with failures |
 | Anthropic, Azure, ChatGPT, Codex, Copilot, TypeSafe | missing | |
-| Telegram and Discord bots, action reminders | missing | |
+| Telegram and Discord bots, action reminders | missing; their account lists are kept, without tokens of an earlier Paperless | lists: node to Blood to node |
 | OCR rescue | missing; its queue is kept | |
-| Manual processing, tag clean-up, webhook, dashboard | missing | |
+| Webhook | missing, always answers 501; so its `url` is not compared with the Paperless address either | both (different answers) |
+| Manual processing, tag clean-up, dashboard | missing | |
 | Owner suggestions, external API lookup, flex and batch modes | missing | |
 | Choosing a model per conversation | missing | |
 | Telemetry, bundled documentation, API description | missing | |
@@ -49,6 +52,11 @@ Rules that both versions follow since pull request #85. The same checks run agai
   answers 503.
 - Every answer makes a new connection id. Work that started before stops: it is asked before every
   single request and in the same database statement that stores a record.
+- A connection id is exactly 32 characters, `0-9` and `a-f`. If the header and the body of a request
+  name different ones, it gets 409.
+- After "a different Paperless", digests of the old API key and tokens stay in the table
+  `retired_credentials`. They are refused wherever they come from, also from the container's settings. A token
+  works again only when a person enters it again and the new Paperless accepts it.
 - Numbers of suggestions and tag exceptions are random and never given twice.
 - A change is sent to Paperless once. Without a clear answer the document is read again: the change
   is there, or the suggestion waits for a person.

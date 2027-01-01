@@ -808,7 +808,7 @@ test('a page from before a change of the archive does nothing in the new one', a
   const { data: kim } = await call('POST', '/api/household/members', { displayName: 'Kim', role: 'member' });
   const kims = `/api/household/members/${kim.id}/paperless`;
   const token = async () => ({ token: await paperlessToken() });
-  const hasToken = async () => (await call('GET', '/api/navigation/household')).data.members.find((member) => member.id === kim.id).paperlessConfigured;
+  const hasToken = async () => (await call('PATCH', `/api/household/members/${kim.id}`, { displayName: 'Kim' })).data.paperless_configured;
   const first = connection;
   const from = [archive.writes.length, other.writes.length];
   const quiet = () => assert.deepEqual([...archive.writes.slice(from[0]), ...other.writes.slice(from[1])], []);

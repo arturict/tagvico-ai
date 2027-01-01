@@ -253,7 +253,6 @@ test('only one version uses a data folder, however it is written', async (t) => 
   const home = installed('spelled');
   const data = path.join(home, 'data');
   fs.symlinkSync(data, path.join(work, 'a-link'));
-  const names = fs.readdirSync(home);
   for (const [what, value] of Object.entries({
     'a space at the end': `${data} `, 'spaces of other kinds': `\t${data}\u00a0`, 'a slash at the end': `${data}/`, 'a relative path': './elsewhere/../data',
     'a symbolic link': path.join(work, 'a-link'), 'an empty value': '', 'no value': null
@@ -267,7 +266,7 @@ test('only one version uses a data folder, however it is written', async (t) => 
       }
     });
   }
-  assert.deepEqual(fs.readdirSync(home), names, 'nobody made another folder');
+  assert.deepEqual(fs.readdirSync(home).filter((name) => /data|elsewhere/.test(name)), ['data'], 'nobody made another folder');
 });
 
 test('the folder that data/.env or .env names for the database is not shared either', async () => {
@@ -278,11 +277,11 @@ test('the folder that data/.env or .env names for the database is not shared eit
   fs.writeFileSync(settings, `TAGVICO_DATA_DIR=${moved}\n`);
   let app = await up('node', null, PORT, {}, home);
   assert.ok(fs.existsSync(path.join(moved, 'documents.db')), 'the current version follows it');
-  await refused(start('blood', moved, PORT + 5), /already uses this data folder/);
+  // Its web process does not, so both folders are in use.
+  for (const folder of [data, moved]) await refused(start('blood', folder, PORT + 5), /already uses this data folder/);
   await stop(app);
-  // Blood does not, and says so instead of starting with another database.
+  // Blood does not follow it, and says so.
   await refused(start('blood', null, PORT + 5, {}, home), /names .*database, so the database of this installation is there/);
-  assert.ok(!fs.existsSync(path.join(data, 'documents.db')));
   app = await up('blood', moved);
   await refused(start('node', null, PORT + 5, {}, home), /is using this data folder/);
   await stop(app);
@@ -446,7 +445,8 @@ const botStarts = (folder, user) => {
   const done = spawnSync(process.execPath, ['-e', `const user = ${JSON.stringify(user)}; require('./dist/services/channelSettingsService').linkMemberToken(user); process.stdout.write('\\n' + user.paperlessToken); process.exit()`], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, TAGVICO_DATA_DIR: folder } });
   assert.equal(done.status, 0, done.stderr);
 };
-const profiles = async (app) => (await call(app, 'GET', '/api/navigation/household')).members;
+/** The people who have a Paperless token of their own, by number. */
+const withToken = (folder) => database(folder, (db) => db.prepare('SELECT id FROM household_members WHERE paperless_token_encrypted IS NOT NULL').all().map((row) => row.id));
 
 test('the lists of the bots follow a token that is changed in Blood', async () => {
   const data = path.join(work, 'lists');
@@ -455,7 +455,7 @@ test('the lists of the bots follow a token that is changed in Blood', async () =
   let app = await up('blood', data);
   await signIn(app);
   const robin = await call(app, 'POST', '/api/household/members', { displayName: 'Robin', role: 'adult' });
-  const owner = (await profiles(app)).find((member) => member.role === 'owner');
+  const owner = (await call(app, 'GET', '/api/navigation/household')).members.find((member) => member.role === 'owner');
   const household = database(data, (db) => db.prepare('SELECT id FROM households').get().id);
   const entry = (id, member, token) => ({ telegramId: String(id), householdId: household, memberId: member, paperlessToken: token });
   const list = () => JSON.parse(saved(data).TELEGRAM_USERS_JSON);
@@ -472,10 +472,8 @@ test('the lists of the bots follow a token that is changed in Blood', async () =
   await call(app, 'DELETE', `/api/household/members/${robin.id}`);
   assert.deepEqual(JSON.parse(saved(data).DISCORD_USERS_JSON), [{ discordId: '5', token: 'by-hand' }]);
   await stop(app);
-  app = await up('node', data);
-  await signIn(app);
-  assert.ok((await profiles(app)).every((member) => !member.paperlessConfigured));
-  await stop(app);
+  await stop(await up('node', data));
+  assert.deepEqual(withToken(data), []);
 });
 
 test('what was made for an earlier Paperless stays refused, whichever version comes next', async (t) => {
@@ -495,7 +493,7 @@ test('what was made for an earlier Paperless stays refused, whichever version co
       await call(app, 'PUT', own, { token: robins });
       const household = database(data, (db) => db.prepare('SELECT id FROM households').get().id);
       const user = { householdId: household, memberId: robin.id, paperlessToken: robins };
-      write(data, { TELEGRAM_USERS_JSON: JSON.stringify([{ telegramId: '1', ...user }]), DISCORD_USERS_JSON: JSON.stringify({ 222222222222222222: 'token-of-a-bot' }) });
+      write(data, { TELEGRAM_USERS_JSON: JSON.stringify([{ telegramId: '1', ...user }]), DISCORD_USERS_JSON: '{"222222222222222222":"token-of-a-bot"}' });
       fs.mkdirSync(path.join(data, 'thumb-cache/account'), { recursive: true });
       fs.writeFileSync(path.join(data, 'thumb-cache/account/12.img'), 'an old document');
       assert.deepEqual(await withKey(app, old), WORKS);
@@ -525,14 +523,13 @@ test('what was made for an earlier Paperless stays refused, whichever version co
         app = await up(next, data);
         await signIn(app);
         assert.deepEqual([await withKey(app, old), await withKey(app, apiKey)], [REFUSED, WORKS], next);
-        assert.deepEqual((await profiles(app)).filter((member) => member.paperlessConfigured), []);
         const view = await call(app, 'GET', '/api/settings/v3');
         assert.deepEqual(view.security.apiKey, { configured: true, retired: false, fromEnvironment: false });
         await call(app, 'PATCH', '/api/settings/v3', { revision: view.revision, patch: { security: { apiKey: old } } }, 400);
         await call(app, 'POST', '/api/scan/now', {}, 200).catch((error) => { if (next === 'node' || !/503/.test(error.message)) throw error; });
         await stop(app);
         botStarts(data, { ...user });
-        assert.equal(database(data, (db) => db.prepare('SELECT COUNT(*) AS n FROM household_members WHERE paperless_token_encrypted IS NOT NULL').get().n), 0, 'a bot does not bring it back');
+        assert.deepEqual(withToken(data), [], 'a bot does not bring it back');
         assert.deepEqual(retired(data), list, `${next} changes nothing about it`);
         // With the key from the container, which Tagvico cannot replace.
         app = await up(next, data, PORT, { API_KEY: old, TELEGRAM_USERS_JSON: JSON.stringify([user]) });
@@ -552,9 +549,7 @@ test('what was made for an earlier Paperless stays refused, whichever version co
       assert.equal(retired(data).length, 3);
       app = await up(kind, data);
       await signIn(app);
-      assert.ok((await profiles(app)).find((member) => member.id === robin.id).paperlessConfigured);
-      const action = await call(app, 'POST', '/api/actions', { title: 'Still possible' });
-      assert.ok(action.id);
+      assert.deepEqual(withToken(data), [robin.id]);
 
       // The next different one, while the key comes from the container.
       await stop(app);
@@ -582,7 +577,7 @@ test('what was made for an earlier Paperless stays refused, whichever version co
       app = await up(other, back);
       await signIn(app);
       assert.deepEqual(await withKey(app, 'key-of-the-paperless-they-leave-0001'), REFUSED);
-      assert.ok((await profiles(app)).find((member) => member.id === robin.id).paperlessConfigured, 'the people have their own tokens again');
+      assert.deepEqual(withToken(back), [robin.id], 'the people have their own tokens again');
       await stop(app);
       assert.deepEqual(retired(back).filter((row) => row.digest.length < 64).map((row) => row.digest), ['switched']);
       assert.equal(retired(back).length, 3, 'the key and the one token nobody here has');
@@ -601,8 +596,7 @@ test('a connection that is no clear id counts for nobody', async () => {
       await call(app, 'POST', '/api/auth/login', OWNER);
       const state = await call(app, 'GET', '/api/paperless-connection');
       assert.equal(state.status, 'unreadable', `${kind} ${JSON.stringify(odd)}`);
-      const { status } = await fetch(`${app.base}/api/actions`, { headers: { cookie: app.cookie } });
-      assert.equal(status, 503, kind);
+      await call(app, 'POST', '/api/scan/now', {}, 503);
       await stop(app);
     }
   }

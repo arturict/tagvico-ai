@@ -132,16 +132,22 @@ undo() {
   exit 1
 }
 
-# Whether Blood waits for somebody to say if a new address is the same Paperless as before, or
-# nobody can tell.
-question() {
+# Sets "why" to the reason if the current version must not go on from here. Versions after 3.5.1 wait
+# for the answer about a new Paperless address as Blood does, and refuse what was made for an earlier
+# Paperless. An older one would do neither.
+too_old() {
+  why=
   says=$(for_version blood run --rm --no-deps -T --entrypoint timeout "$service" 30 ./tagvico paperless-connection 2>/dev/null) || says=
-  case "$says" in *"paperless-connection: ok"* | *"paperless-connection: none"*) return 1 ;; *) return 0 ;; esac
+  case "$says" in
+    *"paperless-connection: ok"*"retired-credentials: still-set"*) why=$still_set ;;
+    *"paperless-connection: ok"* | *"paperless-connection: none"*) return 1 ;;
+    *) why=$unanswered ;;
+  esac
+  ! for_version node run --rm --no-deps -T --entrypoint sh "$service" -c 'grep -q assertSameConnection dist/services/paperlessConnection.js && [ -f dist/services/retiredCredentials.js ]' >/dev/null 2>&1
 }
-# Current versions after 3.5.1 wait for that answer too. An older one would go on at once and write
-# to the documents of the new Paperless what belongs to those of the old one.
-waits_too() { for_version node run --rm --no-deps -T --entrypoint sh "$service" -c 'grep -q assertSameConnection dist/services/paperlessConnection.js' >/dev/null 2>&1; }
-unanswered="The Paperless address was changed, and nobody has said yet whether it is still the same Paperless. The current version you would go back to is too old to wait for that answer, so it would write to the wrong documents. Do one of these first: open Tagvico and answer the question there; or set the old Paperless address again; or update the current version to one newer than 3.5.1, for example with: COMPOSE_FILE='$own' docker compose pull $service."
+update="update the current version to one newer than 3.5.1, for example with: COMPOSE_FILE='$own' docker compose pull $service."
+unanswered="The Paperless address was changed, and nobody has said yet whether it is still the same Paperless. The current version you would go back to is too old to wait for that answer, so it would write to the wrong documents. Do one of these first: open Tagvico and answer the question there; or set the old Paperless address again; or $update"
+still_set="The settings of your container (API_KEY, or the accounts of the bots) still hold a key or token that was made for an earlier Paperless. The current version you would go back to is too old to refuse it, so it would open the new Paperless to whoever has it. Do one of these first: change it in your Compose file or .env; or $update"
 
 change_to() {
   target=$1
@@ -167,7 +173,7 @@ change_to() {
   draft_settings "$keep" "$from_source" || { drop_draft; refuse "The setting in $settings could not be prepared. You need to be its owner and to have some free disk space."; }
   drop_draft
   trap - INT TERM HUP
-  if [ "$target" = node ] && question && ! waits_too; then refuse "$unanswered"; fi
+  if [ "$target" = node ] && too_old; then refuse "$why"; fi
   # This takes minutes the first time, and Tagvico goes on running meanwhile.
   [ "$target" = node ] || for_version blood build "$service" || refuse "The Blood version could not be built."
 
@@ -188,7 +194,7 @@ change_to() {
   [ -n "$place" ] || undo "The data folder $folder is not on a volume of its own, so it could get lost."
   [ "$before" != running ] || for_version "$now" stop "$service" || undo "Tagvico could not be stopped."
   # Somebody may have changed the address until it stopped.
-  if [ "$target" = node ] && question && ! waits_too; then undo "$unanswered"; fi
+  if [ "$target" = node ] && too_old; then undo "$why"; fi
 
   if [ "$target" = blood ]; then
     copying=$(mktemp -d "tagvico-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX") || { copying=; undo "The folder for a copy of your data could not be made."; }
