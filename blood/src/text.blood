@@ -28,6 +28,25 @@ pub fn clip(s: str, max: u64) -> str {
     s[0..std.num.min(i, s.len())].clone()
 }
 
+/// Without the spaces at both ends, all of those the current version's `trim()` knows too. The
+/// library's own trims ASCII only, and then the two versions could mean different things.
+pub fn trimmed(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    let more = true
+    while more && from < to {
+        more = false
+        for x in SPACES {
+            if from < to && s[from..to].starts_with(x) { from += x.len(); more = true }
+            if from < to && s[from..to].ends_with(x) { to -= x.len(); more = true }
+        }
+    }
+    s[from..to].clone()
+}
+
+const SPACES: [str; 25] = [" ", "\t", "\n", "\u{b}", "\u{c}", "\r", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}",
+    "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}"]
+
 /// Trimmed, with every run of whitespace turned into one space.
 pub fn squash(s: str) -> str {
     let out = ""
@@ -173,4 +192,8 @@ test "reads the date spellings documents use and rejects the rest" {
     assert document_date("éééééééééé").is_none()
     assert http_date("Thu, 31 Dec 2026 10:43:13 GMT") == 1798713793
     assert http_date("nonsense") == 0
+}
+
+test "trims what the current version trims" {
+    assert trimmed("\u{feff} \u{a0}/data \u{3000}\t\u{b}") == "/data" && trimmed(" \n\u{2028} ") == "" && trimmed("") == "" && trimmed("a b") == "a b" && trimmed(" ü ") == "ü"
 }

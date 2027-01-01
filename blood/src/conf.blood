@@ -62,6 +62,18 @@ pub fn is_off(v: str) -> bool {
 pub fn env_path() -> str needs { Boot } { std.path.join(Boot.data_dir(), ".env") }
 pub fn db_path() -> str needs { Boot } { std.path.join(Boot.data_dir(), "documents.db") }
 
+/// Refuses when the current version would keep its database elsewhere. Without TAGVICO_DATA_DIR
+/// from the host it follows the one in `data/.env`; the settings stay here, the database does not.
+/// Following it too would need two locks, so this version says what to do instead.
+pub fn one_folder() needs { Boot, std.sys.Fs } fails { tagvico.Fault } {
+    if !tagvico.text.trimmed(Boot.env("TAGVICO_DATA_DIR")).is_empty() { return }
+    let other = tagvico.text.trimmed(load().saved_value("TAGVICO_DATA_DIR") ?? "")
+    if other.is_empty() { return }
+    let here = (try std.sys.Fs.resolve(Boot.data_dir())).ok()
+    if here.is_some() && here == (try std.sys.Fs.resolve(std.path.normalize(other))).ok() { return }
+    fail tagvico.Fault.new(409, "TAGVICO_DATA_DIR in ${env_path()} names $other, so the database of this installation is there. The Blood version works only with settings and database in one folder. Set TAGVICO_DATA_DIR for the container or the program instead, or take that line out. Nothing was changed.")
+}
+
 pub fn load() -> Conf needs { Boot, std.sys.Fs } {
     let text: str = (try std.sys.Fs.read_text(env_path())).ok() ?? ""
     Conf { saved: parse_env(text) }
@@ -81,12 +93,11 @@ pub fn Conf.saved_pairs(c: Conf) -> Vec<(str, str)> { c.saved.clone() }
 /// The value in effect for `name`, or `""`.
 pub fn Conf.get(c: Conf, name: str) -> str needs { Boot } {
     if ai_key(name) && is_on(c.saved_value("TAGVICO_UI_MANAGED_AI_SELECTION") ?? "") {
-        if c.saved_value(name) is .Some(v) { return v.trim() }
+        if c.saved_value(name) is .Some(v) { return tagvico.text.trimmed(v) }
     }
-    let injected = Boot.env(name).trim()
+    let injected = tagvico.text.trimmed(Boot.env(name))
     if !injected.is_empty() { return injected }
-    let v: str = c.saved_value(name) ?? ""
-    v.trim()
+    tagvico.text.trimmed(c.saved_value(name) ?? "")
 }
 
 pub fn Conf.or(c: Conf, name: str, fallback: str) -> str needs { Boot } {
@@ -95,7 +106,7 @@ pub fn Conf.or(c: Conf, name: str, fallback: str) -> str needs { Boot } {
 }
 
 /// Whether the host set `name`, so a value saved from Settings would have no effect.
-pub fn injected(name: str) -> bool needs { Boot } { !Boot.env(name).trim().is_empty() }
+pub fn injected(name: str) -> bool needs { Boot } { !tagvico.text.trimmed(Boot.env(name)).is_empty() }
 
 pub fn Conf.on(c: Conf, name: str, fallback: bool) -> bool needs { Boot } {
     let v = c.get(name)
@@ -384,6 +395,16 @@ test "a limit holds unless it is clearly off" {
     provide { Boot.With([], "/data", "/web") } {
         for (v, on) in [("", false), ("no", false), ("FALSE", false), ("0", false), ("off", false), ("yes", true), ("true", true), ("1", true), ("on", true), ("ja", true)] {
             assert (Conf { saved: [("RESTRICT_TO_EXISTING_DOCUMENT_TYPES", v.clone())] }).limited("RESTRICT_TO_EXISTING_DOCUMENT_TYPES") == on
+        }
+    }
+}
+
+test "knows when the database is in another folder" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        for d in ["/data/x", "/other"] { std.sys.Fs.make_dir_all(d)? }
+        for (line, host, ok) in [("A=1", "", true), ("TAGVICO_DATA_DIR=", "", true), ("TAGVICO_DATA_DIR=/data/x/../", "", true), ("TAGVICO_DATA_DIR=/other", "", false), ("TAGVICO_DATA_DIR=/new", "  ", false), ("TAGVICO_DATA_DIR=/other", "/data", true)] {
+            write_private("/data/.env", "$line\n")?
+            provide { Boot.With([("TAGVICO_DATA_DIR", host.clone())], "/data", "/web") } { assert (try one_folder()).is_ok() == ok }
         }
     }
 }

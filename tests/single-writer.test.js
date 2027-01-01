@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { lockFolder } = require('../scripts/single-writer');
+const { dataFolders, lockDataFolders, lockFolder } = require('../scripts/single-writer');
 
 const quiet = { warn() {} };
 const hasFlock = spawnSync('flock', ['--version']).status === 0;
@@ -129,4 +129,55 @@ test('where no mark can be left, only a folder that Blood used is refused', { sk
   fs.writeFileSync(path.join(dir, '.tagvico-blood.json'), '{}');
   fs.chmodSync(dir, 0o555);
   try { assert.throws(() => lockFolder(dir, quiet), /used this data folder/); } finally { fs.chmodSync(dir, 0o755); }
+});
+
+/** Runs `work` as if Tagvico was started in `cwd` with these variables. */
+function startedIn(cwd, variables, work) {
+  const [place, before] = [process.cwd(), { ...process.env }];
+  for (const name of ['TAGVICO_DATA_DIR', 'TAGVICO_TEST_DATA_ROOT', 'TAGVICO_BUILD_DATA_ROOT']) delete process.env[name];
+  Object.assign(process.env, variables);
+  process.chdir(cwd);
+  try { return work(); } finally {
+    process.chdir(place);
+    for (const name of Object.keys(process.env)) if (!(name in before)) delete process.env[name];
+    Object.assign(process.env, before);
+  }
+}
+
+test('locks the folder of the database, however it is written', { skip: !hasFlock }, (t) => {
+  const cwd = fs.realpathSync(folder(t));
+  fs.mkdirSync(path.join(cwd, 'data'));
+  fs.symlinkSync('data', path.join(cwd, 'link'));
+  const real = path.join(cwd, 'data');
+  for (const value of [real, `${real} `, ` ${real}\u00a0`, `${real}/`, `${real}//.`, 'data', './data/', 'data ', 'other/../data', path.join(cwd, 'link'), 'link/', '', '  ', undefined]) {
+    const fds = startedIn(cwd, value === undefined ? {} : { TAGVICO_DATA_DIR: value }, () => lockDataFolders(quiet));
+    const kept = spawnSync('flock', ['-x', '-n', path.join(real, '.tagvico.lock'), 'true']).status;
+    for (const fd of fds) fs.closeSync(fd);
+    assert.equal(fds.length, 1, JSON.stringify(value));
+    assert.equal(kept, 1, `Blood is kept out with ${JSON.stringify(value)}`);
+  }
+  assert.deepEqual(fs.readdirSync(cwd).sort(), ['data', 'link'], 'no folder with a space at the end is left');
+});
+
+test('locks the folder that data/.env or a .env beside the program names', { skip: !hasFlock }, (t) => {
+  const cwd = fs.realpathSync(folder(t));
+  const at = (...names) => path.join(cwd, ...names);
+  fs.mkdirSync(at('data'));
+  const found = (variables = {}) => startedIn(cwd, variables, () => dataFolders());
+  // What the server process itself does, in its own process.
+  const ask = (variables = {}) => startedIn(cwd, variables, () => spawnSync(process.execPath, ['-e', `require(${JSON.stringify(path.resolve(__dirname, '../dist/config/config'))});
+    process.stdout.write(require(${JSON.stringify(path.resolve(__dirname, '../dist/services/dataDirectory'))}).resolveDataDirectory())`], { encoding: 'utf8' }).stdout.split('\n').at(-1));
+  assert.deepEqual(found(), [at('data')]);
+  fs.writeFileSync(at('data', '.env'), `TAGVICO_DATA_DIR='${at('moved')} '\n`);
+  assert.equal(ask(), at('moved'), 'the database is there');
+  assert.deepEqual(found(), [at('data'), at('moved')]);
+  assert.deepEqual(found({ TAGVICO_DATA_DIR: '' }), [at('data'), at('moved')]);
+  assert.deepEqual(found({ TAGVICO_DATA_DIR: 'data' }), [at('data')], 'the host wins');
+  assert.equal(ask({ TAGVICO_DATA_DIR: 'data' }), at('data'));
+  fs.writeFileSync(at('.env'), 'PLACE=web\nTAGVICO_DATA_DIR=./$PLACE\n');
+  assert.deepEqual(found(), [at('data'), at('moved'), at('web')]);
+  assert.equal(process.env.PLACE, undefined, 'the look changes nothing');
+  const fds = startedIn(cwd, {}, () => lockDataFolders(quiet));
+  for (const name of ['data', 'moved', 'web']) assert.equal(spawnSync('flock', ['-x', '-n', at(name, '.tagvico.lock'), 'true']).status, 1, name);
+  for (const fd of fds) fs.closeSync(fd);
 });

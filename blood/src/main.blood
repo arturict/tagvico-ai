@@ -37,6 +37,7 @@ fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 /// Prepares the data folder, serves until told to stop, and answers the exit code.
 fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, tagvico.net.Http, tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State } fails { tagvico.Fault } {
+    tagvico.conf.one_folder()?
     std.sys.Fs.make_dir_all(tagvico.conf.Boot.data_dir()) catch { e => fail tagvico.Fault.new(500, "Cannot use ${tagvico.conf.Boot.data_dir()}: ${e.kind}") }
     // Before anything is read or written: the folder must be ours alone.
     let folder = tagvico.guard.take_folder()?
@@ -91,6 +92,7 @@ fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys
 /// `tagvico paperless-connection`: prints whether the question about the Paperless is open, for
 /// `scripts/switch-version.sh`. It reads only, and works while Tagvico runs.
 fn connection() -> u8 needs { std.sys.Fs, std.sys.Stdio, tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    tagvico.conf.one_folder()?
     let status = "none"
     if std.sys.Fs.exists(tagvico.conf.db_path()) catch { _e => true } {
         let db = tagvico.db.open(tagvico.conf.db_path())?
@@ -102,14 +104,14 @@ fn connection() -> u8 needs { std.sys.Fs, std.sys.Stdio, tagvico.db.Sqlite, tagv
 }
 
 fn pick(vars: Vec<(str, str)>, name: str, fallback: str) -> str {
-    for (k, v) in vars { if k == name && !v.trim().is_empty() { return v.trim().clone() } }
+    for (k, v) in vars { if k == name { let t = tagvico.text.trimmed(v); if !t.is_empty() { return t } } }
     fallback.clone()
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots } {
     let vars = tagvico.conf.process_env()
     let port = (try std.text.parse_i64(pick(vars, "TAGVICO_AI_PORT", pick(vars, "PORT", "3000")))).ok() ?? 0
-    let data = pick(vars, "TAGVICO_DATA_DIR", "data")
+    let data = std.path.normalize(pick(vars, "TAGVICO_DATA_DIR", "data"))
     let web = pick(vars, "TAGVICO_WEB_DIR", "web")
     if std.sys.Env.arg(0) is .Some(what) {
         if !(what == "paperless-connection") { log("Unknown command $what"); return 2 }

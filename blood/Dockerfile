@@ -50,7 +50,8 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
     CMD curl -f "http://localhost:${TAGVICO_AI_PORT:-3000}/health" || exit 1
 
-ENV TAGVICO_DATA_DIR=/app/data \
-    TAGVICO_WEB_DIR=/app/web
+# TAGVICO_DATA_DIR is not set here, as in the image of the current version. Without it the folder
+# is /app/data, and Blood can tell when data/.env names another one.
+ENV TAGVICO_WEB_DIR=/app/web
 
 CMD ["./tagvico"]

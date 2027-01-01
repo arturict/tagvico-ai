@@ -11,6 +11,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { createRequire } = require('node:module');
 const { spawnSync } = require('node:child_process');
 
 const TAKEN = 'The Blood version of Tagvico is using this data folder. Stop it first; two versions must never write to the same data.';
@@ -50,7 +51,7 @@ function markFolder(folder) {
  * every process that inherits it. Throws only when Blood uses the folder. Returns null where
  * locks are not available: Tagvico then starts without one, as it did before this lock existed.
  */
-function lockFolder(folder = process.env.TAGVICO_DATA_DIR || path.join(process.cwd(), 'data'), log = console) {
+function lockFolder(folder, log = console) {
   let fd;
   let trouble;
   try {
@@ -73,4 +74,36 @@ function lockFolder(folder = process.env.TAGVICO_DATA_DIR || path.join(process.c
   return null;
 }
 
-module.exports = { lockFolder };
+/**
+ * Every folder this version is about to keep data in, found by the function that also places the
+ * database. Usually that is one. Without TAGVICO_DATA_DIR from the host, the two processes take it
+ * from data/.env, and the web process from a .env beside the program first, so there can be more.
+ */
+function dataFolders() {
+  const { resolveDataDirectory } = require('../dist/services/dataDirectory');
+  const first = resolveDataDirectory();
+  if (process.env.TAGVICO_DATA_DIR?.trim()) return [first];
+  const host = { ...process.env };
+  const folder = (value) => {
+    if (!value?.trim()) return [];
+    process.env.TAGVICO_DATA_DIR = value;
+    return [resolveDataDirectory()];
+  };
+  const found = [first];
+  try {
+    found.push(...folder(require('dotenv').parse(fs.readFileSync(path.join(first, '.env'))).TAGVICO_DATA_DIR));
+  } catch { /* nothing is saved yet */ }
+  try {
+    delete process.env.TAGVICO_DATA_DIR;
+    createRequire(require.resolve('next/package.json'))('@next/env').loadEnvConfig(process.cwd(), false, { info() {}, error() {} }, true);
+    found.push(...folder(process.env.TAGVICO_DATA_DIR));
+  } catch { /* Next then reads no such file either */ }
+  for (const name of Object.keys(process.env)) if (!(name in host)) delete process.env[name];
+  Object.assign(process.env, host);
+  return [...new Set(found)];
+}
+
+/** Locks all of them, and returns the descriptors that hold the locks. */
+const lockDataFolders = (log = console) => dataFolders().map((folder) => lockFolder(folder, log)).filter((fd) => fd !== null);
+
+module.exports = { dataFolders, lockDataFolders, lockFolder };
