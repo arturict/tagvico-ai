@@ -102,6 +102,44 @@ const layout = (folder) => database(folder, (db) => db.prepare("SELECT type, nam
 const rows = (folder) => database(folder, (db) => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()
   .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row)).sort()])));
 
+/**
+ * Files documents while only the tag "Invoice" is allowed. Other names wait for a person, but only
+ * when Tagvico files without asking and the model is sure of the tags.
+ */
+async function keepsUnknownTags(app, folder) {
+  const change = async (patch) => call(app, 'PATCH', '/api/settings/v3', { revision: (await call(app, 'GET', '/api/settings/v3')).revision, patch });
+  const waiting = () => database(folder, (db) => db.prepare('SELECT suggested_name, document_id, status FROM tag_exceptions ORDER BY suggested_name').all().map((row) => Object.values(row)));
+  const usual = { ...filing };
+  const sure = { ...filing.confidence };
+  const ids = [];
+  const file = async (writeMode, tags, confidence = sure) => {
+    await change({ automation: { writeMode } });
+    Object.assign(filing, { tags, confidence });
+    ids.push(await upload(`list-${app.kind}-${ids.length}`, `A letter for the list of tags, ${app.kind} number ${ids.length}.`));
+    await call(app, 'POST', '/api/scan/now', {});
+    return ids.at(-1);
+  };
+  if (!(await tagNames()).includes('Invoice')) await paperless('/tags/', { method: 'POST', body: { name: 'Invoice' } });
+  await change({ tags: { controlled: true, groups: [{ id: 'finance', name: 'Finance', enabled: true, tags: ['Invoice'] }] } });
+  try {
+    await file('review', ['Invoice', 'Lake']);
+    assert.deepEqual(waiting(), [], 'not with Review first');
+    const filed = await file('automatic', ['Invoice', 'Beach']);
+    assert.deepEqual(waiting(), [['Beach', filed, 'pending']]);
+    assert.equal((await paperless(`/documents/${filed}/`)).tags.length, 1);
+    assert.ok(!(await tagNames()).includes('Beach'));
+    await file('automatic', ['River'], { ...sure, tags: 0.1 });
+    assert.equal(waiting().length, 1, 'not when the model is not sure of the tags');
+    const unsure = await file('automatic', ['Sand'], { tags: 0.9 });
+    assert.deepEqual(waiting(), [['Beach', filed, 'pending'], ['Sand', unsure, 'pending']], 'also when everything else waits');
+  } finally {
+    Object.assign(filing, usual);
+    for (const row of (await call(app, 'GET', '/api/review-queue')).suggestions.filter((entry) => ids.includes(entry.document_id))) await call(app, 'POST', `/api/review-queue/${row.id}`, { action: 'reject' });
+    await change({ automation: { writeMode: 'review' }, tags: { controlled: false, groups: [] } });
+    for (const id of ids) await paperless(`/documents/${id}/`, { method: 'DELETE' });
+  }
+}
+
 /** Rows that need documents, bots or months of use to appear by themselves. */
 const SEED = `
 INSERT INTO failed_documents (document_id, title, failed_reason, source) VALUES (9001, 'Unlesbar – Ä', 'ocr_empty', 'ai');
@@ -214,6 +252,7 @@ test('goes to Blood and back without losing anything', async (t) => {
     const { approvals } = await call(app, 'GET', '/api/approvals');
     await call(app, 'POST', `/api/approvals/${approvals[0].id}`, { decision: 'approved' });
     assert.ok((await tagNames()).includes('SwitchTag'), 'node carries out what was proposed in Blood');
+    await keepsUnknownTags(app, data);
     await call(app, 'POST', `/api/history/${doc}/restore`, {});
     assert.equal((await paperless(`/documents/${doc}/`)).title, 'switch-0001', 'node undoes what Blood filed');
     await stop(app);
@@ -714,6 +753,8 @@ test('Blood writes only while it can prove its claim', async (t) => {
     await call(first, 'POST', `/api/review-queue/${suggestion.id}`, { action: 'apply' });
     assert.equal((await paperless(`/documents/${doc}/`)).title, filing.title);
   });
+
+  await t.test('names outside a fixed list of tags wait for a person', () => keepsUnknownTags(first, folders[0]));
 
   await t.test('it lets go of a claim that somebody put on a document', async () => {
     const [own] = (await claimTags()).filter((tag) => isClaim(tag) && !others.some((other) => other.id === tag.id));

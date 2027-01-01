@@ -21,7 +21,7 @@ pages.
 | Household profiles, roles, own Paperless tokens | works | both |
 | Chat with 13 tools, changes only after approval | works, answer arrives in one piece | both (2 of the tools) |
 | OpenAI-compatible endpoints | works | both |
-| OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services; the request for Ollama was sent by hand to `qwen3.5:4b` |
+| OpenRouter, OpenAI, Ollama, Ollama Cloud, OpenCode Go | written, same protocol | never tried against the real services. Filing with Ollama: both, with a fake Ollama |
 | Health, thumbnails, scripts with `x-api-key` | works | both (key: Blood by hand) |
 | One version at a time per data folder, with and without file locks | works | both, in both directions, and 120 starts at the same moment |
 | One Paperless per data folder: with another address everything stops until the owner answers | works | both, and one answer counts for both |
@@ -63,6 +63,11 @@ Rules that both versions follow since pull request #85. The same checks run agai
 - The address, the write mode and the ignore tags are read again after the model has answered.
 - Names are looked up and created first. Then the document is read again, and the change goes out at
   once. What a person changed since the analysis stays; tags and fields are added to what is there.
+- Filing with Ollama asks for a context that holds the whole request, up to `TOKEN_LIMIT`, and turns
+  thinking off. The chat uses the context that Ollama is set to, 4,096 tokens by default; to change
+  that, start Ollama with `OLLAMA_CONTEXT_LENGTH`.
+- With a fixed list of tags, names outside it are kept in the table `tag_exceptions` when a document is
+  filed in automatic mode. They are not kept with Review first, or when the model is not sure of the tags.
 - In automatic mode, fields the model is not sure of wait in the inbox. No confidence, an empty one
   and zero mean the same, also for the date. If nothing is sure, the document counts as waiting,
   not as filed.

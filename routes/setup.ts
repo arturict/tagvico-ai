@@ -86,7 +86,7 @@ const totpService = require('../services/totpService');
 const { assertMayProcess } = require('../services/filingRules');
 const { forModel } = require('../services/modelGate');
 const { compareMetadata } = require('../services/metadataDiff');
-const { assertSameConnection, assertStillConnected, bindPaperless, connectionId, currentArchive } = require('../services/paperlessConnection');
+const { ConnectionChangedError, assertSameConnection, assertStillConnected, bindPaperless, connectionId, currentArchive } = require('../services/paperlessConnection');
 const { CONNECTION_HEADER } = require('../contracts/connection');
 const { paperlessStatus } = require('../services/paperlessHttp');
 const { PublicError } = require('../services/safeError');
@@ -912,6 +912,8 @@ router.get('/history', async (_req: Req, res: Res) => {
  *                 error:
  *                   type: string
  *                   example: "Authentication required"
+ *       409:
+ *         description: A person has to say first which Paperless is connected
  *       500:
  *         description: Server error
  *         content:
@@ -973,6 +975,7 @@ router.get('/api/history', async (req: Req, res: Res) => {
       data: filteredDocs
     });
   } catch (error) {
+    if (error instanceof ConnectionChangedError) return sendPaperlessError(res, error);
     console.error('[ERROR] loading history data:', error);
     res.status(500).json({ error: 'Error loading history data' });
   }
@@ -988,6 +991,7 @@ router.get('/api/history/filters', async (_req: Req, res: Res) => {
     allTags.sort((left: NamedItem, right: NamedItem) => byName(left.name, right.name));
     res.json({ tags: allTags, correspondents: correspondents.sort(byName) });
   } catch (error) {
+    if (error instanceof ConnectionChangedError) return sendPaperlessError(res, error);
     console.error('[ERROR] loading history filters:', error);
     res.status(500).json({ error: 'Error loading history filters' });
   }

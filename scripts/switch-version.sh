@@ -31,7 +31,8 @@ holds() {
 access() { ls -ldn "$1" | awk '{ print $1, $3, $4 }'; }
 
 # Writes the draft with these values of COMPOSE_FILE and TAGVICO_SOURCE; an empty one is left out.
-# Every other line stays, and so do the owner and the permissions.
+# Every other line stays, and so do the owner and the permissions. Only when the last line has no end
+# does it get one, because a setting follows it.
 draft_settings() {
   [ ! -L "$settings" ] && { [ -f "$settings" ] || [ ! -e "$settings" ]; } || return 1
   draft=$(mktemp "$settings.XXXXXX") || return 1
@@ -44,7 +45,7 @@ draft_settings() {
 [ -z "${COMPOSE_FILE:-}" ] || refuse "COMPOSE_FILE is set in this shell and would win over .env. Unset it first."
 files=
 if [ -e .env ]; then
-  files=$(sed -n 's/^COMPOSE_FILE=//p' .env) || refuse "$PWD/.env could not be read."
+  files=$(sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null) || refuse "$PWD/.env could not be read."
   files=$(printf '%s\n' "$files" | tail -n 1 | tr -d "\"'")
 fi
 own=$(printf '%s' "$files" | tr ':' '\n' | grep -v 'docker-compose\.blood\.yml$' | paste -sd: -)
@@ -162,6 +163,7 @@ change_to() {
   for_version node config -q && for_version blood config -q || refuse "Docker Compose cannot use these files."
   # Two changes at the same time would take the container away from each other.
   if command -v flock >/dev/null 2>&1; then
+    [ -r "${own%%:*}" ] || refuse "The Compose file ${own%%:*} could not be read."
     exec 9< "${own%%:*}"
     flock -n -E 75 9 2>/dev/null || [ $? != 75 ] || refuse "Somebody is changing the version right now."
   fi

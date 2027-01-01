@@ -181,3 +181,28 @@ test('locks the folder that data/.env or a .env beside the program names', { ski
   for (const name of ['data', 'moved', 'web']) assert.equal(spawnSync('flock', ['-x', '-n', at(name, '.tagvico.lock'), 'true']).status, 1, name);
   for (const fd of fds) fs.closeSync(fd);
 });
+
+test('says so when the server and the web pages keep their data in different folders', (t) => {
+  const cwd = fs.realpathSync(folder(t));
+  const at = (...names) => path.join(cwd, ...names);
+  fs.mkdirSync(at('data'));
+  const said = (variables = {}) => {
+    const lines = [];
+    for (const fd of startedIn(cwd, variables, () => lockDataFolders({ warn: (line) => lines.push(line) }))) fs.closeSync(fd);
+    return lines.filter((line) => /two folders/.test(line));
+  };
+  const name = (file, value) => fs.writeFileSync(file, `TAGVICO_DATA_DIR=${value}\n`);
+  assert.deepEqual(said(), []);
+  name(at('data', '.env'), at('moved'));
+  const [line, ...more] = said();
+  assert.deepEqual(more, []);
+  assert.ok(line.includes(`the server in ${at('moved')}, the web pages in ${at('data')}.`), line);
+  assert.deepEqual(said({ TAGVICO_DATA_DIR: 'data' }), [], 'the host decides for both');
+  name(at('.env'), at('moved'));
+  assert.deepEqual(said(), [], 'both files name the same folder');
+  fs.rmSync(at('data', '.env'));
+  assert.equal(said().length, 1, 'only the web process reads this file');
+  fs.symlinkSync('data', at('link'));
+  name(at('.env'), at('link'));
+  assert.deepEqual(said(), [], 'another name of the same folder');
+});

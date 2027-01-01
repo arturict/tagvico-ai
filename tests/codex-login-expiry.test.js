@@ -6,6 +6,8 @@ const { EventEmitter } = require('node:events');
 const test = require('node:test');
 
 test('abandoned Codex device login expires server-side and permits a fresh challenge', async (t) => {
+  // The clock moves only when the test says so.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const originalSpawn = childProcess.spawn;
   const originalTimeout = process.env.CODEX_LOGIN_TIMEOUT_MS;
   const originalGrace = process.env.CODEX_TERMINATION_GRACE_MS;
@@ -30,7 +32,9 @@ test('abandoned Codex device login expires server-side and permits a fresh chall
   const service = require(servicePath);
   t.after(async () => {
     const active = await service.login('chatgptDeviceCode');
-    await service.cancel(active.loginId);
+    const cancelled = service.cancel(active.loginId);
+    t.mock.timers.tick(25);
+    await cancelled;
     childProcess.spawn = originalSpawn;
     if (originalTimeout === undefined) delete process.env.CODEX_LOGIN_TIMEOUT_MS;
     else process.env.CODEX_LOGIN_TIMEOUT_MS = originalTimeout;
@@ -40,13 +44,16 @@ test('abandoned Codex device login expires server-side and permits a fresh chall
   });
 
   const first = await service.login('chatgptDeviceCode');
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.mock.timers.tick(49);
+  assert.deepEqual(killed, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(killed, ['SIGTERM']);
 
   const whileTerminating = await service.login('chatgptDeviceCode');
   assert.equal(whileTerminating.loginId, first.loginId);
   assert.equal(whileTerminating.completed, false);
 
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  t.mock.timers.tick(25);
 
   assert.deepEqual(service.loginStatus(first.loginId), {
     loginId: first.loginId,

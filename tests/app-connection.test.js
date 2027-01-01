@@ -145,6 +145,12 @@ test('after a new address nothing happens until a person says which Paperless it
     assert.equal(result.status, 409, `${name}: ${result.status} ${JSON.stringify(result.json)}`);
     assert.match(JSON.stringify(result.json), /same Paperless/, name);
   }
+  // Both need the names of the tags from Paperless.
+  for (const route of ['/api/history', '/api/history/filters']) {
+    const { status, json } = await app.api(route);
+    assert.equal(status, 409, `${route}: ${status} ${JSON.stringify(json)}`);
+    assert.match(json.error, /same Paperless/, route);
+  }
   const session = await app.call('/api/companion');
   const chat = await app.call('/api/companion', { sessionId: session.json.sessionId, messages: [{ id: '1', role: 'user', parts: [{ type: 'text', text: 'What is in document 1?' }] }] });
   assert.equal(chat.status, 409, chat.text);

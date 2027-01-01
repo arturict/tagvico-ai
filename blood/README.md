@@ -93,6 +93,11 @@ first, then looks for the other one, and does not start if it is there. After a 
 system you may have to delete one of them; the message at the start says which, and that you should
 first make sure that the other version is stopped.
 
+One gap is left, at the very first start of the Blood version on a folder. If the current version can
+neither lock that folder nor create a file in it, the Blood version can only notice it by its open
+database. When both start at the same moment, before that database is open, both can run. So stop the
+current version before you start the Blood version for the first time; the script does that for you.
+
 **One data folder belongs to one Paperless.** What Tagvico stores names documents by number, and the
 same number is another document in another archive. If you change the Paperless address, both versions
 stop all work with documents and ask the owner whether this is the same Paperless as before.
@@ -157,9 +162,6 @@ so do not start it while the original still works.
   today. Plain HTTP in your own network works.
 - Blood calls its own cryptography and TLS unaudited. A crash inside the language stops the whole
   process; Docker starts it again.
-- **Ollama reads 4,096 tokens per request by default.** The current version asks for more when a
-  document needs it; this one cannot. Start Ollama with `OLLAMA_CONTEXT_LENGTH=16384` (needs more
-  memory), otherwise a part of a long request can be lost.
 
 ## Work on it
 

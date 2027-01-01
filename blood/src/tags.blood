@@ -117,6 +117,15 @@ fn resolve(api: tagvico.paperless.Api, name: str, create: bool) -> i64 needs { t
     tagvico.js.n(api.post("/tags/", tagvico.js.obj([("name", tagvico.js.text(name))]))?, "id")
 }
 
+/// Keeps names outside the controlled vocabulary for a person to decide about.
+pub fn report_unknown(db: tagvico.db.Conn, c: tagvico.conf.Conf, doc: i64, suggestions: Vec<str>) needs { tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    let p = policy(c)
+    if !p.enabled { return }
+    for name in enforce(p, suggestions).unknown {
+        let _ = db.run("INSERT OR IGNORE INTO tag_exceptions (id, document_id, suggested_name, normalized_name) VALUES (${tagvico.db.NEW_ID}, ?, ?, ?)", [.I(doc), tagvico.db.t(name), tagvico.db.t(key(name))])?
+    }
+}
+
 /// The tag ids for a document's suggestions, creating tags only where Settings allow it. Unknown
 /// names of a controlled vocabulary wait for a person instead.
 pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, suggestions: Vec<str>) -> Vec<i64> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
@@ -124,11 +133,7 @@ pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless
     let checked = enforce(p, suggestions)
     let create = !p.enabled && !c.limited("RESTRICT_TO_EXISTING_TAGS")
     let ids: Vec<i64> = []
-    if p.enabled {
-        for name in checked.unknown {
-            let _ = db.run("INSERT OR IGNORE INTO tag_exceptions (id, document_id, suggested_name, normalized_name) VALUES (${tagvico.db.NEW_ID}, ?, ?, ?)", [.I(doc), tagvico.db.t(name), tagvico.db.t(key(name))])?
-        }
-    }
+    report_unknown(db, c, doc, suggestions)?
     for name in checked.valid {
         let id = resolve(api, name, create)?
         if p.enabled {

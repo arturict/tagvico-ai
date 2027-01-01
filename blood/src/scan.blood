@@ -43,7 +43,7 @@ fn candidates(c: tagvico.conf.Conf, api: tagvico.paperless.Api, tags: Vec<std.js
 pub enum End { Skipped, Staged, Filed, Failed }
 
 /// Files one document. Ignore tags hold for every way a document gets here.
-fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names, id: i64, title: str, source: str) -> End needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs, std.sys.Stdio } fails { tagvico.Fault } {
+fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names, id: i64, title: str, source: str) -> End needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
     if !tagvico.history.is_open(db, id)? { return .Skipped }
     // Read again for each document, so a change to Review first stops automatic writes at once.
     let c = same_connection(api)?
@@ -89,10 +89,14 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
     let known: Vec<std.json.Value> = if c.on("ACTIVATE_CUSTOM_FIELDS", true) { api.all("/custom_fields/")? } else { [] }
     let p = tagvico.review.proposal(c, known, found.document, doc)
     let (sure, rest) = tagvico.review.split(c, p, tagvico.ai.held(found.document, tagvico.ai.threshold(c)))
+    // The proposal only has the names a controlled vocabulary allows. In automatic mode the others
+    // are kept for a person, unless the model is not sure of the tags.
+    let suggested = tagvico.js.texts(tagvico.js.arr(found.document, "tags"))
     // With nothing the model is sure of, the whole suggestion waits, as with Review first.
     if held == 0 && tagvico.review.is_nothing(sure) && !tagvico.js.keys(rest).is_empty() {
         held = tagvico.review.reserve(db, id, title, source)?
         if held == 0 { tagvico.history.status(db, id, title, "complete")?; return .Skipped }
+        if tagvico.js.has(sure, "tags") { tagvico.tags.report_unknown(db, c, id, suggested)? }
     }
     let review = held > 0
     if review {
@@ -111,6 +115,7 @@ fn one(db: tagvico.db.Conn, api: tagvico.paperless.Api, names: tagvico.ai.Names,
             log("Document $id waits for review: ${e.message}")
             return .Staged
         }
+        if tagvico.js.has(sure, "tags") { tagvico.tags.report_unknown(db, c, id, suggested)? }
         tagvico.history.add_metrics(db, id, found.metrics)?
         tagvico.history.processed(db, id, title)?
         log("Document $id was filed")
