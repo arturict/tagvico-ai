@@ -29,14 +29,14 @@ export const WORDS = {
     kostenvoranschlag kraft krank krankenkasse krankenversicherung krankheit kunde kurs kündigung lager leistungen mahn mahnung mai mail malerarbeiten
     malerei meldung meldungspflicht miete mieten mieter mietrecht mietvertrag mietzins mit mitteilung mobilfunk mobilität modell monat märz nach nachweis
     nebenkosten neue neuemission neuer neues neuordnung nicht november nutzung objekt obligatorische offen offene offert offerte ohne oktober pausale
-    periode pflicht planung police policen policewechsel polizei polizeinreichung polizen post preis preisänderung prämie prämien quittung rechnung
-    rechnungen recht reinigung reise renovation renovierung reparatur resident richtpreis rück satz schreiben schrift schul schulausflug schulden schule
-    schulisch schweiz schweizer selbstbehalt september sport steuer steuerbescheid steuererklärung steuern steuerveranlagung strom stromrechnung
-    stromversorgung telefon telefonie telekom telekommunikation temporäre termin treppen treppenhaus umlage unbezahlt unbezahlte und veranlagung
-    veranstaltung verbrauch verbraucher verbrauchsanzeige verein verhältnis verlängerung vermietung vermögen verpflegung verpflichtung versand
-    versicherung versicherungen versicherungspolice versorger versorgung vertrag vertrags verwaltung verzug verzögert verzögerter verzögerung vom von wand
-    wartung wasser wechsel wegen wesen wohn wohnbau wohnen wohnimmobilie wohnung wohnungs zahl zahlung zahlungen zahlungserinnerung zahlungsverzug zeiten
-    zeitraum ziel zum zur zweimalige zwischen zürich ändern änderung änderungen über`),
+    periode personal pflicht planung police policen policewechsel polizei polizeinreichung polizen post preis preisänderung prämie prämien quittung
+    rechnung rechnungen recht reinigung reise renovation renovierung reparatur resident richtpreis rück satz schreiben schrift schul schulausflug schulden
+    schule schulisch schweiz schweizer selbstbehalt september sport steuer steuerbescheid steuererklärung steuern steuerveranlagung strom stromrechnung
+    stromversorgung telefon telefonie telekom telekommunikation temporäre termin treppen treppenhaus umlage unbezahlt unbezahlte und unternehmen
+    veranlagung veranstaltung verbrauch verbraucher verbrauchsanzeige verein verhältnis verlängerung vermietung vermögen verpflegung verpflichtung versand
+    versicherung versicherungen versicherungspolice versorger versorgung versorgungsunternehmen vertrag vertrags verwaltung verzug verzögert verzögerter
+    verzögerung vom von wand wartung wasser wechsel wegen wesen wohn wohnbau wohnen wohnimmobilie wohnung wohnungs zahl zahlung zahlungen
+    zahlungserinnerung zahlungsverzug zeiten zeitraum ziel zum zur zweimalige zwischen zürich ändern änderung änderungen über`),
   fr: list(`abonnement acompte administratif administration affaires alimentation annuel annuelle annulation année août appartement assurance assurances
     automobile aux avec avenant avis avril bail bancaire bulletin calendrier cantine cantonal chantier charges chauffage chiffre circulaire civil civile
     commande communal communale communales commune communication consommation contrat contrôle convocation courante courrier cours créance créances dans
@@ -44,13 +44,13 @@ export const WORDS = {
     eau eaux electricité enfant enfants entretien est estimation exceptionnelle facturation facture factures famille fermure finances financier financière
     fiscal fiscale fiscalité fixe fournitures février garantie gestion habitat habitation horaires hygiène immobilier immobilière immobilières impaye
     impayé impayée impayés impôt impôts indéterminé indéterminée information informations informative invitation janvier juillet juin la le les lettre
-    locale locatif location logement logements louer loyer loyers maison mars mensuel mensuelle mobilières mutation médical médicaux ménage ménages non
-    note notification nouveau nouvelle novembre obligation octobre offre paiement paiements par parental parentale parents payer payé payée placements
-    police pour premier prime privée prélèvement public publics publique publiques périodique rappel rebondissement relance remise rendez renouvellement
-    renouvelé rentrée responsabilité restauration revenu revenus risque risques règlement règlements résidence résidentiel résidentielle résiliation
-    réunion réunions sanitaire sans santé scolaire scolaires scolarité septembre service services ses social sociale soins solde suisse sur tarifs
-    taxation taxe taxes telecom transport travaux trimestre trimestriel trimestrielle téléphone une utilité utilités valeurs vous voyage échéance école
-    éducation électricité énergie équipement`),
+    locale locateur locatif location logement logements louer loyer loyers maison mars mensuel mensuelle mobilières mois mutation médical médicaux ménage
+    ménages non note notification nouveau nouvelle novembre obligation octobre offre paiement paiements par parental parentale parents payer payé payée
+    placements police pour premier prime privée proprietaire propriétaire prélèvement public publics publique publiques périodique rappel rebondissement
+    relance remise rendez renouvellement renouvelé rentrée responsabilité restauration revenu revenus risque risques règlement règlements résidence
+    résidentiel résidentielle résiliation réunion réunions sanitaire sans santé scolaire scolaires scolarité septembre service services ses social sociale
+    soins solde suisse sur tarifs taxation taxe taxes telecom transport travaux trimestre trimestriel trimestrielle téléphone une utilité utilités valeurs
+    vous voyage échéance école éducation électricité énergie équipement`),
   it: list(`abbinamento abbonamenti abbonamento abitazione acconti acconto acqua affitto agosto alla alle amministrazione anno annuale annuali annuo aprile
     assicurativa assicurativo assicurazione assicurazioni attività auto automobile automobili avvisi avviso bolletta bollette casa cellulare cellulari
     center commerciale comunale comunali comune comunicazione comunicazioni con condominio consumo contanti conto contratti contratto contribuente
@@ -63,6 +63,6 @@ export const WORDS = {
     privata privato protezione provisionaria provisorio provvisoria provvisorio pubblica pubbliche pubblico pulizia quota quote rata rate rateali
     residenziale residenziali responsabilità ricevuta richiesta rinnovi rinnovo riparazione riparazioni ristrutturazione rivestimento salute sanitaria
     scadenza scadenze scuola servizi servizio settembre sociale sollecito sostituzione spese sport sportiva sportive sportivi sportivo stabile stabili
-    stima sul sulla svizzera svizzero tassa tassazione tasse telecom telecomunicazione telecomunicazioni telefonia telefoniche telefonico telefono
-    trasporti trasporto tributi trimestrale una uno utenza utenze veicolare veicoli veicolo vendita verniciatura viaggio`)
+    stima sul sulla svizzera svizzero tassa tassazione tasse telecom telecomunicazione telecomunicazioni telefonia telefoniche telefonici telefonico
+    telefono trasporti trasporto tributi trimestrale una uno utenza utenze veicolare veicoli veicolo vendita verniciatura viaggio`)
 };
