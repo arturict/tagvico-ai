@@ -10,7 +10,7 @@ hero:
     alt: Tagvico AI
   actions:
     - theme: brand
-      text: Install v3.5.1
+      text: Install v3.6.0
       link: /installation
     - theme: alt
       text: Explore features
@@ -55,10 +55,10 @@ coexistence guidance.
 
 This page tracks the latest stable v3 patch release. The version menu keeps
 older major-version guides available, while [Release notes](./release-notes)
-shows exactly what changed in v3.5.
+shows exactly what changed in v3.6.
 
 ::: tip Production defaults
-Pin the immutable `3.5.1` image, back up the data volume before upgrades, and start new installations in
+Pin the immutable `3.6.0` image, back up the data volume before upgrades, and start new installations in
 **Review first** mode. Companion writes are always approval-gated regardless
 of the metadata processing mode.
 :::

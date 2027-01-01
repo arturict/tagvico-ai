@@ -1,6 +1,6 @@
 # Project status
 
-**Status:** stable v3. The latest stable release is `3.5.1`.
+**Status:** stable v3. The latest stable release is `3.6.0`.
 
 ## Stable v3 contract
 
@@ -12,9 +12,13 @@ version. v3.4.1 was a dependency-security patch (a critical Next.js remote code
 execution advisory and other high/critical `npm audit` findings). v3.5.0 added
 Sign in with ChatGPT (ChatGPT plan provider), a chat-first start page with a
 Needs you page and per-person pages, a Channels settings tab, and a redesigned
-interface. The current v3.5.1 release is a security and maintenance patch with a
-faster chat start and clearer setup errors. Neither release changes the data
-schema, and both keep the v3 compatibility contract. The following are commitments for the complete v3
+interface. v3.5.1 was a security and maintenance patch with a
+faster chat start and clearer setup errors. The current v3.6.0 release makes
+scans and the idle server leaner, updates the AI models, and ties a data folder
+to one Paperless. It adds two small tables and keeps the schema version, so
+v3.5.1 still starts on the same folder. All of them keep the v3 compatibility
+contract. A rewrite in the Blood language ships in the repository as a
+pre-alpha; it is not part of this contract. The following are commitments for the complete v3
 release line:
 
 - Existing v2 and v3 data volumes are upgraded with versioned, idempotent SQLite
@@ -45,7 +49,7 @@ by the provider and can change independently of Tagvico.
 
 - Check the [GitHub releases page](https://github.com/arturict/tagvico-ai/releases)
   before installing or upgrading. The current recommendation is to pin
-  `ghcr.io/arturict/tagvico-ai:3.5.1` rather than `latest` for explicit change
+  `ghcr.io/arturict/tagvico-ai:3.6.0` rather than `latest` for explicit change
   control and unambiguous rollback.
 - Back up the complete `tagvico_ai_data` volume before every upgrade.
 - Start in **Review first** and test representative, non-sensitive documents

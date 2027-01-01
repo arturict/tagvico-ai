@@ -16,7 +16,7 @@ the release-image example below for a clean install.
 ```yaml
 services:
   tagvico-ai:
-    image: ghcr.io/arturict/tagvico-ai:3.5.1
+    image: ghcr.io/arturict/tagvico-ai:3.6.0
     container_name: tagvico-ai
     restart: unless-stopped
     cap_drop:
@@ -85,7 +85,7 @@ for i in $(seq 1 30); do curl --fail --silent --show-error http://localhost:8080
 ```
 
 Open `http://localhost:8080/setup` on the Docker host after the health check
-succeeds. Expect HTTP `200`, `status: "healthy"`, `version: "3.5.1"`
+succeeds. Expect HTTP `200`, `status: "healthy"`, `version: "3.6.0"`
 and `configured: false` before setup. A container can be running while the
 application is still starting. If the check fails, follow
 [Startup and network checks](./troubleshooting#startup-and-network-checks).
@@ -309,7 +309,7 @@ docker run -d \
   -e TAGVICO_AI_BIND_ADDRESS=127.0.0.1 \
   -e TAGVICO_TELEMETRY_ENDPOINT=https://telemetry.tagvico.arturf.ch/v1/heartbeat \
   -v tagvico_ai_data:/app/data \
-  ghcr.io/arturict/tagvico-ai:3.5.1
+  ghcr.io/arturict/tagvico-ai:3.6.0
 ```
 
 For a remote browser, replace the published address with

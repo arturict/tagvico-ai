@@ -1,6 +1,6 @@
 # What the Blood version can do
 
-Compared with Tagvico 3.5.1. "Both" means the same black-box check in `tests/contract` passes
+Compared with Tagvico 3.6.0. "Both" means the same black-box check in `tests/contract` passes
 against both versions, with a real throwaway Paperless-ngx 2.20.15 and a fake AI endpoint. Anything
 that is missing answers HTTP 501 with "… is not available in the Blood version yet", or 404 for
 pages.
