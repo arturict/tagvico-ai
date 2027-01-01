@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type Member = { id: string; name: string };
 
@@ -15,7 +16,7 @@ export function ActionsHeader({ members, canCreate }: { members: Member[]; canCr
     setError('');
     const data = new FormData(form);
     try {
-      const response = await fetch('/api/actions', {
+      const response = await apiFetch('/api/actions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

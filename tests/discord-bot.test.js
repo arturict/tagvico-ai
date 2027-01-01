@@ -216,15 +216,28 @@ test('chunkTelegramText splits below 4000 characters', () => {
 // Requester-bound button IDs
 // ============================================================
 
-test('discord_doc button customId encodes userId for binding', () => {
-  // The customId must match discord_doc:<docId>:<userId>
+test('a document button of another Paperless connection, or without one, downloads nothing', async () => {
+  const { documentButton } = require('../dist/services/companionBotInternals');
+  const { connectionState } = require('../dist/services/paperlessConnection');
   const userId = '123456789012345678';
-  const docId = 42;
-  const customId = `discord_doc:${docId}:${userId}`;
-  const match = customId.match(/^discord_doc:(\d+):(\d{17,20})$/);
-  assert.ok(match, 'customId should match expected format');
-  assert.equal(Number(match[1]), docId);
-  assert.equal(match[2], userId);
+  const service = new discordBot.DiscordBotService();
+  service.users = new Map([[userId, { discordId: userId, paperlessToken: 'tok', paperlessUrl: 'http://paperless/api' }]]);
+  const downloads = [];
+  service.paperlessFor = () => ({ downloadDocument: async (id) => { downloads.push(id); return { buffer: Buffer.from('pdf'), filename: 'a.pdf' }; } });
+  const tap = async (customId) => {
+    let reply;
+    await service.handleButton({
+      user: { id: userId }, channel: { type: 1 }, channelId: userId, customId,
+      reply: async (value) => { reply = value; }, deferReply: async () => {}, editReply: async (value) => { reply = value; }
+    });
+    return reply.content;
+  };
+  assert.equal(documentButton(42), `42:${connectionState().connection}`);
+  assert.match(await tap(`discord_doc:42:${userId}`), /too old/, 'a button of version 3.5.1');
+  assert.match(await tap(`discord_doc:${userId}:42:${'0'.repeat(32)}`), /too old/);
+  assert.deepEqual(downloads, []);
+  assert.match(await tap(`discord_doc:${userId}:${documentButton(42)}`), /document 42/);
+  assert.deepEqual(downloads, [42]);
 });
 
 test('discord_approval button customId encodes action and userId', () => {
@@ -238,15 +251,6 @@ test('discord_approval button customId encodes action and userId', () => {
   assert.equal(match[3], userId);
 });
 
-test('foreign userId in button customId does not match requesting user', () => {
-  const requestingUser = '111111111111111111';
-  const buttonOwner = '222222222222222222';
-  const customId = `discord_doc:42:${buttonOwner}`;
-  const match = customId.match(/^discord_doc:(\d+):(\d{17,20})$/);
-  assert.ok(match);
-  assert.notEqual(match[2], requestingUser, 'button owner should differ from requesting user');
-});
-
 test('document button handler rejects a foreign user before Paperless access', async () => {
   const service = new discordBot.DiscordBotService();
   service.users = new Map([['111111111111111111', {
@@ -258,7 +262,7 @@ test('document button handler rejects a foreign user before Paperless access', a
     user: { id: '111111111111111111' },
     channel: { type: 1 },
     channelId: '111111111111111111',
-    customId: 'discord_doc:42:222222222222222222',
+    customId: 'discord_doc:222222222222222222:42:abc',
     reply: async (value) => { reply = value; },
   });
   assert.match(reply.content, /another user/i);
@@ -435,15 +439,16 @@ test('slash clear removes only the current user-channel history', async () => {
   service.users = new Map([[userId, {
     discordId: userId, paperlessToken: 'tok', paperlessUrl: 'http://paperless/api',
   }]]);
-  service.histories.set(`${userId}:dm-one`, [{ question: 'q', answer: 'a' }]);
-  service.histories.set(`${userId}:dm-two`, [{ question: 'q2', answer: 'a2' }]);
+  const [one, two] = ['dm-one', 'dm-two'].map((channel) => service.historyKey(userId, channel));
+  service.histories.set(one, [{ question: 'q', answer: 'a' }]);
+  service.histories.set(two, [{ question: 'q2', answer: 'a2' }]);
   let reply;
   await service.handleSlashCommand({
     user: { id: userId }, channel: { type: 1 }, channelId: 'dm-one',
     commandName: 'clear', reply: async (value) => { reply = value; },
   });
-  assert.equal(service.histories.has(`${userId}:dm-one`), false);
-  assert.equal(service.histories.has(`${userId}:dm-two`), true);
+  assert.equal(service.histories.has(one), false);
+  assert.equal(service.histories.has(two), true);
   assert.match(reply.content, /cleared/i);
 });
 
@@ -736,17 +741,25 @@ test('redactSecrets removes bot tokens from log text and ignores short values', 
   const internals = require('../dist/services/companionBotInternals');
   const token = '7654321:AAExampleBotTokenValue';
   const text = `request to https://api.telegram.org/bot${token}/getFile failed`;
-  const redacted = internals.redactSecrets(text, [token, 'abc']);
-  assert.ok(!redacted.includes(token));
-  assert.ok(redacted.includes('[redacted]'));
-  assert.ok(redacted.includes('abc') === false || text.includes('abc') === false);
+  const redacted = internals.redactSecrets(`${text} abc`, [token, 'abc']);
+  assert.equal(redacted, 'request to https://api.telegram.org/bot[redacted]/getFile failed abc');
 });
 
-test('Discord document buttons never exceed 25 even with a large configured maximum', () => {
-  // 25 documents = 5 rows of 5 buttons, the Discord API maximum for one message.
-  const documents = Array.from({ length: 40 }, (_, index) => ({ id: index + 1, title: `Doc ${index + 1}` }));
-  const capped = documents.slice(0, Math.min(40 || 8, 25));
-  assert.equal(capped.length, 25);
+test('a Discord message never carries more than 25 document buttons', async () => {
+  const configModule = require('../dist/config/config');
+  const previous = configModule.discord.maxDocuments;
+  configModule.discord.maxDocuments = 40;
+  try {
+    const service = new discordBot.DiscordBotService();
+    const sent = [];
+    const documents = Array.from({ length: 40 }, (_, index) => ({ id: index + 1, title: `Doc ${index + 1}` }));
+    await service.sendTextWithDocumentButtons({ send: async (payload) => sent.push(payload) }, '100000000000000003', 'Found', documents, false);
+    const rows = sent.at(-1).components.map((row) => row.toJSON().components);
+    assert.deepEqual(rows.map((row) => row.length), [5, 5, 5, 5, 5]);
+    assert.match(rows[0][0].custom_id, /^discord_doc:100000000000000003:1:[0-9a-f]{32}$/);
+  } finally {
+    configModule.discord.maxDocuments = previous;
+  }
 });
 
 // ============================================================
@@ -798,4 +811,45 @@ test('createDailyReminderTracker sends once per case, recipient, and day', () =>
   assert.equal(tracker.shouldSend('222', 'c1', '2026-09-01'), true); // other recipient
   assert.equal(tracker.shouldSend('111', 'c2', '2026-09-01'), true); // other case
   assert.equal(tracker.shouldSend('111', 'c1', '2026-09-02'), true); // next day resets
+});
+
+test('Discord tries again after a network failure, but not after a refused token', async (t) => {
+  const { Client } = require('discord.js');
+  const originalLogin = Client.prototype.login;
+  const original = { ...config.discord };
+  const service = new discordBot.DiscordBotService();
+  service.stopWatchingSettings = () => {};
+  t.after(async () => {
+    Client.prototype.login = originalLogin;
+    Object.assign(config.discord, original);
+    await service.stop();
+  });
+  Object.assign(config.discord, {
+    enabled: 'yes', botToken: 'x'.repeat(60), actionReminders: 'no',
+    usersJson: JSON.stringify([{ discordId: '111111111111111111', paperlessToken: 'tok', paperlessUrl: 'http://paperless/api' }])
+  });
+  const until = async (condition) => {
+    for (let waited = 0; !condition() && waited < 5_000; waited += 5) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  let logins = 0;
+  service.reconnectDelayMs = 10;
+  Client.prototype.login = async () => {
+    logins += 1;
+    if (logins < 3) throw Object.assign(new Error('getaddrinfo ENOTFOUND discord.com'), { code: 'ENOTFOUND' });
+    return 'ok';
+  };
+  service.start();
+  await until(() => logins === 3);
+  assert.equal(logins, 3);
+  assert.equal(service.running, true);
+  await service.stop();
+
+  logins = 0;
+  service.reconnectDelayMs = 10;
+  Client.prototype.login = async () => { logins += 1; throw Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' }); };
+  service.start();
+  await until(() => !service.running);
+  assert.equal(logins, 1);
+  assert.equal(service.reconnectTimer, null, 'a refused token is not tried again');
+  assert.equal(service.heartbeatTimer, null);
 });

@@ -9,19 +9,21 @@ import {
   tagUnificationDecisionSchema,
   tagUnificationExecuteSchema
 } from '../contracts/tagUnification';
+import { forModel } from './modelGate';
+import { assertStillConnected, bindPaperless } from './paperlessConnection';
 import paperlessService from './paperlessService';
 import tagUnificationInference from './tagUnificationInference';
 import tagUnificationStore from './tagUnificationStore';
+import { errorText as errorMessage } from './safeError';
 
 type PaperlessDocument = { id: number; tags?: number[]; title?: string };
 type PaperlessTag = { id: number; name: string; document_count?: number };
 
 interface PaperlessDependency {
-  getTags(): Promise<PaperlessTag[]>;
+  getTags(options?: { throwOnError?: boolean }): Promise<PaperlessTag[]>;
   getTag(id: number): Promise<PaperlessTag | null>;
   getDocumentsByTag(id: number): Promise<PaperlessDocument[]>;
-  getDocument(id: number): Promise<PaperlessDocument>;
-  patchDocument(id: number, patch: { tags: number[] }): Promise<{ ok: boolean; error?: string }>;
+  changeDocument(id: number, change: (current: PaperlessDocument) => { tags?: number[] }, options: { evenIfExcluded: boolean }): Promise<{ before: PaperlessDocument; after: PaperlessDocument }>;
   deleteUnusedTag(id: number): Promise<PaperlessTag>;
 }
 
@@ -61,7 +63,7 @@ interface StoreDependency {
   list(filters?: { runId?: string; limit?: number }): TagUnificationSuggestion[];
   get(id: string): TagUnificationSuggestion | null;
   decide(id: string, decision: 'approved' | 'rejected', actor: string): TagUnificationSuggestion | null;
-  beginPhase(id: string, phase: 'move' | 'delete'): TagUnificationSuggestion | null;
+  beginPhase(id: string, phase: 'move' | 'delete', interrupted?: boolean): TagUnificationSuggestion | null;
   finishPhase(id: string, phase: 'move' | 'delete'): TagUnificationSuggestion | null;
   failPhase(id: string, phase: 'move' | 'delete', error: string): TagUnificationSuggestion | null;
   audit(input: {
@@ -75,10 +77,6 @@ interface StoreDependency {
     error?: string;
   }): void;
   auditTrail(suggestionId: string): unknown[];
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function snapshotTags(tags: PaperlessTag[]): PaperlessTagSnapshot[] {
@@ -136,6 +134,16 @@ function safeSuggestions(
   return suggestions;
 }
 
+// Next.js may load this module once per route, so the set lives on the process.
+const shared = globalThis as typeof globalThis & { tagvicoTagPhases?: Set<string> };
+const activePhases = shared.tagvicoTagPhases ||= new Set<string>();
+
+/** A phase cut off by a restart is shown as failed, so that it can be retried. */
+function presented(suggestion: TagUnificationSuggestion): TagUnificationSuggestion {
+  if (!['moving', 'deleting'].includes(suggestion.status) || activePhases.has(suggestion.id)) return suggestion;
+  return { ...suggestion, status: 'failed', lastError: 'Tagvico stopped during this step. Retry it to finish.' };
+}
+
 export function createTagUnificationService(dependencies: {
   paperless?: PaperlessDependency;
   inference?: InferenceDependency;
@@ -145,9 +153,11 @@ export function createTagUnificationService(dependencies: {
   const inference = dependencies.inference || tagUnificationInference;
   const store = dependencies.store || tagUnificationStore;
 
-  async function analyze(input: unknown) {
+  const analyze = (input: unknown) => forModel(() => runAnalysis(input));
+
+  async function runAnalysis(input: unknown) {
     const parsed = tagUnificationAnalyzeSchema.parse(input);
-    const tags = snapshotTags(await paperless.getTags());
+    const tags = snapshotTags(await paperless.getTags({ throwOnError: true }));
     if (tags.length > 2000) {
       throw new Error('This installation has more than 2,000 tags. Tag analysis is capped to prevent an unexpectedly large AI request.');
     }
@@ -168,6 +178,7 @@ export function createTagUnificationService(dependencies: {
       if (result.snapshotHash !== snapshotHash) {
         throw new Error('The AI analysis did not use the current tag snapshot.');
       }
+      assertStillConnected();
       const suggestions = store.completeRun(runId, safeSuggestions(tags, result.output));
       return { runId, suggestions, tagsAnalyzed: tags.length };
     } catch (error) {
@@ -177,14 +188,14 @@ export function createTagUnificationService(dependencies: {
   }
 
   function list() {
-    return store.list({ limit: 100 });
+    return store.list({ limit: 100 }).map(presented);
   }
 
   function get(id: string) {
     const suggestion = store.get(id);
     if (!suggestion) throw new Error('Tag unification suggestion not found.');
     return {
-      suggestion,
+      suggestion: presented(suggestion),
       audit: store.auditTrail(id)
     };
   }
@@ -224,40 +235,44 @@ export function createTagUnificationService(dependencies: {
     let moved = 0;
     let skipped = 0;
     for (const listedDocument of documents) {
-      const document = await paperless.getDocument(listedDocument.id);
-      const currentTags = Array.isArray(document.tags) ? document.tags.map(Number) : [];
-      if (!currentTags.includes(source.id)) {
+      const documentId = listedDocument.id;
+      let change: { before: PaperlessDocument; after: PaperlessDocument };
+      try {
+        // Every document has to move, or the old tag could never be deleted. So
+        // this approved step includes documents with an ignore tag.
+        change = await paperless.changeDocument(documentId, ({ tags: current }) => {
+          const tags = (current || []).map(Number);
+          return tags.includes(source.id) ? { tags: [...new Set(tags.filter((tagId) => tagId !== source.id).concat(target.id))] } : {};
+        }, { evenIfExcluded: true });
+      } catch (error) {
+        const reason = errorMessage(error);
+        store.audit({
+          suggestionId: suggestion.id,
+          actor,
+          phase: 'move',
+          action: 'replace_document_tag',
+          documentId,
+          outcome: 'failed',
+          payload: { fromTagId: source.id, toTagId: target.id },
+          error: reason
+        });
+        throw new Error(`Document ${documentId} could not be updated: ${reason}`, { cause: error });
+      }
+      if (!(change.before.tags || []).map(Number).includes(source.id)) {
         skipped += 1;
         store.audit({
           suggestionId: suggestion.id,
           actor,
           phase: 'move',
           action: 'replace_document_tag',
-          documentId: document.id,
+          documentId,
           outcome: 'skipped',
           payload: { reason: 'source-already-absent' }
         });
         continue;
       }
-      const nextTags = [...new Set(
-        currentTags.filter((tagId) => tagId !== source.id).concat(target.id)
-      )];
-      const result = await paperless.patchDocument(document.id, { tags: nextTags });
-      if (!result.ok) {
-        store.audit({
-          suggestionId: suggestion.id,
-          actor,
-          phase: 'move',
-          action: 'replace_document_tag',
-          documentId: document.id,
-          outcome: 'failed',
-          payload: { fromTagId: source.id, toTagId: target.id },
-          error: result.error || 'Paperless rejected the tag update.'
-        });
-        throw new Error(`Document ${document.id} could not be updated: ${result.error || 'Paperless rejected the update.'}`);
-      }
-      const verified = await paperless.getDocument(document.id);
-      const verifiedTags = Array.isArray(verified.tags) ? verified.tags.map(Number) : [];
+      // Paperless answers a change with the document as it is now.
+      const verifiedTags = (change.after.tags || []).map(Number);
       if (verifiedTags.includes(source.id) || !verifiedTags.includes(target.id)) {
         const verificationError = 'Paperless did not persist the exact source-to-target tag replacement.';
         store.audit({
@@ -265,12 +280,12 @@ export function createTagUnificationService(dependencies: {
           actor,
           phase: 'move',
           action: 'verify_document_tag',
-          documentId: document.id,
+          documentId,
           outcome: 'failed',
           payload: { fromTagId: source.id, toTagId: target.id },
           error: verificationError
         });
-        throw new Error(`Document ${document.id}: ${verificationError}`);
+        throw new Error(`Document ${documentId}: ${verificationError}`);
       }
       moved += 1;
       store.audit({
@@ -278,7 +293,7 @@ export function createTagUnificationService(dependencies: {
         actor,
         phase: 'move',
         action: 'replace_document_tag',
-        documentId: document.id,
+        documentId,
         outcome: 'success',
         payload: { fromTagId: source.id, toTagId: target.id }
       });
@@ -330,9 +345,15 @@ export function createTagUnificationService(dependencies: {
     return { deleted: true, alreadyDeleted: false };
   }
 
-  async function execute(id: string, input: unknown, actor: string) {
+  const execute = (id: string, input: unknown, actor: string) => bindPaperless({}, () => runPhase(id, input, actor));
+
+  async function runPhase(id: string, input: unknown, actor: string) {
     const { phase } = tagUnificationExecuteSchema.parse(input);
-    const claimed = store.beginPhase(id, phase);
+    assertStillConnected();
+    if (activePhases.has(id)) throw new Error('This unification phase is already running.');
+    // Only this process runs phases. One the database still calls running was
+    // cut off by a restart, and both phases are safe to run again.
+    const claimed = store.beginPhase(id, phase, true);
     if (!claimed) throw new Error('Tag unification suggestion not found.');
     if (phase === 'move' && ['moved', 'completed'].includes(claimed.status)) {
       return { suggestion: claimed, idempotent: true };
@@ -340,6 +361,7 @@ export function createTagUnificationService(dependencies: {
     if (phase === 'delete' && claimed.status === 'completed') {
       return { suggestion: claimed, idempotent: true };
     }
+    activePhases.add(id);
     try {
       const result = phase === 'move'
         ? await moveDocuments(claimed, actor)
@@ -361,6 +383,8 @@ export function createTagUnificationService(dependencies: {
       });
       store.failPhase(id, phase, message);
       throw error;
+    } finally {
+      activePhases.delete(id);
     }
   }
 

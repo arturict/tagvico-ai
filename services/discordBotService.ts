@@ -50,8 +50,14 @@ import {
   chunkDiscordText,
   sanitizedFilename,
   answerDocumentQuestion,
+  buttonDocument,
+  conversationKey,
+  documentButton,
+  OUTDATED_BUTTON,
+  failureReply,
+  MEANT_FOR_ANOTHER_PAPERLESS,
   buildActionApprovalPayload,
-  classifyPaperlessUpload,
+  fileUpload,
   createUserRateLimiter,
   collectDueReminders,
   formatReminderText,
@@ -62,8 +68,10 @@ import {
   ChatTurn,
   PaperlessDocument,
 } from './companionBotInternals';
+import { bindPaperless } from './paperlessConnection';
 import { TelegramPaperlessClient } from './telegramPaperlessClient';
-import { encryptSecret } from './secretBox';
+import { linkMemberToken } from './channelSettingsService';
+import { sentBeforeSwitch } from './retiredCredentials';
 
 const config = require('../config/config');
 const AIServiceFactory = require('./aiServiceFactory');
@@ -117,6 +125,15 @@ function cleanDiscordMention(value: string): string {
 // Maximum 10 MiB default (hard maximum also 10 MiB per spec)
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 const HARD_MAX_FILE_BYTES = 10 * 1024 * 1024;
+const FIRST_RECONNECT_MS = 5_000;
+const MAX_RECONNECT_MS = 5 * 60_000;
+
+/** A wrong token or missing permission needs a person; anything else may pass. */
+function loginWasRejected(error: unknown): boolean {
+  const details = error as { code?: unknown; status?: unknown } | null;
+  return details?.status === 401 || ['TokenInvalid', 'DisallowedIntents', 'InvalidIntents'].includes(String(details?.code));
+}
+
 const NO_MENTIONS: MessageMentionOptions = { parse: [], repliedUser: false };
 
 // ---------------------------------------------------------------------------
@@ -184,6 +201,8 @@ class DiscordBotService {
   private stopWatchingSettings: (() => void) | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private botToken = '';
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectDelayMs = FIRST_RECONNECT_MS;
 
   private reportConnected(): void {
     const tag = this.client?.user?.tag;
@@ -301,11 +320,7 @@ class DiscordBotService {
         delete user.memberId;
         continue;
       }
-      actionCenter.setPaperlessToken(
-        user.householdId,
-        user.memberId,
-        encryptSecret(user.paperlessToken)
-      );
+      linkMemberToken(user);
     }
 
     // Create client with minimum required intents.
@@ -320,7 +335,9 @@ class DiscordBotService {
       allowedMentions: NO_MENTIONS,
     });
 
-    this.client.on(Events.ClientReady, async (ready) => {
+    const client = this.client;
+    client.on(Events.ClientReady, async (ready) => {
+      this.reconnectDelayMs = FIRST_RECONNECT_MS;
       console.log(`[Discord] Logged in as ${ready.user.tag} for ${this.users.size} allowlisted user(s)`);
       this.reportConnected();
       await this.registerSlashCommands(botToken, ready.user.id).catch((error) =>
@@ -329,13 +346,13 @@ class DiscordBotService {
     });
 
     this.client.on(Events.InteractionCreate, (interaction: Interaction) => {
-      this.handleInteraction(interaction).catch((error) =>
+      bindPaperless({}, () => this.handleInteraction(interaction)).catch((error) =>
         console.warn(`[Discord] Interaction error: ${errorMessage(error)}`)
       );
     });
 
     this.client.on(Events.MessageCreate, (message: Message) => {
-      this.handleMessage(message).catch((error) =>
+      bindPaperless({}, () => this.handleMessage(message)).catch((error) =>
         console.warn(`[Discord] Message error: ${errorMessage(error)}`)
       );
     });
@@ -350,12 +367,20 @@ class DiscordBotService {
     this.client.on(Events.ShardResume, () => this.reportConnected());
 
     this.running = true;
-    this.client.login(botToken).catch((error) => {
+    client.login(botToken).catch(async (error) => {
+      if (this.client !== client) return; // stopped or replaced in the meantime
       console.warn(`[Discord] Login failed: ${redactSecrets(errorMessage(error), [botToken])}`);
-      this.reportError('Discord rejected the login', error);
-      this.running = false;
-      this.client?.destroy();
-      this.client = null;
+      const rejected = loginWasRejected(error);
+      this.reportError(rejected ? 'Discord rejected the login' : 'Cannot reach Discord', error);
+      await this.stop();
+      if (rejected) return;
+      // The machine may have started before its network was up.
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.start();
+      }, this.reconnectDelayMs);
+      this.reconnectTimer.unref?.();
+      this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_MS);
     });
     // Keeps the reported state fresh; a gateway that went quiet stops being "connected".
     this.heartbeatTimer = setInterval(() => {
@@ -375,6 +400,10 @@ class DiscordBotService {
 
   async stop(): Promise<void> {
     this.running = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -431,7 +460,7 @@ class DiscordBotService {
   }
 
   private historyKey(userId: string, channelId: string): string {
-    return `${userId}:${channelId}`;
+    return conversationKey(`${userId}:${channelId}`);
   }
 
   private isHomeChannel(channelId: string): boolean {
@@ -459,6 +488,7 @@ class DiscordBotService {
     // In DMs: always allowed for allowlisted users
     if (inDm) {
       if (!user) return; // silently ignore unknown users
+      if (await this.wasForAnotherPaperless(message)) return;
       await this.handleDmMessage(message, user);
       return;
     }
@@ -468,11 +498,19 @@ class DiscordBotService {
     if (inHome) {
       if (!user) return;
       if (!(await this.isBotAddressed(message))) return;
+      if (await this.wasForAnotherPaperless(message)) return;
       await this.handleHomeChannelMessage(message, user);
       return;
     }
 
     // All other channels: silently ignore
+  }
+
+  /** Discord delivers messages later when the connection was away. */
+  private async wasForAnotherPaperless(message: Message): Promise<boolean> {
+    if (!sentBeforeSwitch(Number(message.createdTimestamp))) return false;
+    await this.sendText(message.channel, MEANT_FOR_ANOTHER_PAPERLESS);
+    return true;
   }
 
   /** Returns true when the bot was explicitly @mentioned. */
@@ -744,7 +782,7 @@ class DiscordBotService {
       console.warn(`[Discord] Document question failed: ${errorMessage(error)}`);
       await this.sendText(
         message.channel,
-        'I could not complete that document request. Please try again.'
+        failureReply(error, 'I could not complete that document request. Please try again.')
       );
       return;
     }
@@ -862,6 +900,8 @@ class DiscordBotService {
       });
       buffer = Buffer.from(response.data);
     } catch (error) {
+      // Without `cause`: the request error carries the signed attachment URL.
+      // eslint-disable-next-line preserve-caught-error
       throw new Error(`Failed to download attachment: ${errorMessage(error)}`);
     }
 
@@ -909,10 +949,11 @@ class DiscordBotService {
       return;
     }
 
-    const result = await classifyPaperlessUpload(
+    const documentId = consumed.documentId;
+    const result = await fileUpload(
       this.ai(),
       paperless,
-      consumed.documentId,
+      documentId,
       (error) => console.warn(`[Discord] Document note was not added: ${errorMessage(error)}`)
     );
     await this.sendTextWithDocumentButtons(
@@ -993,19 +1034,31 @@ class DiscordBotService {
           content: 'This proposal is no longer pending or could not be processed.',
         });
       }
+      // A decided proposal must not look as if it still waits for an answer.
+      await interaction.message?.edit({ components: [] }).catch(() => {});
       return;
     }
 
     // --- Document download buttons ---
-    const docMatch = data.match(/^discord_doc:(\d+):(\d{17,20})$/);
+    const docMatch = data.match(/^discord_doc:(\d{17,20}):(\d+:\w+)$/);
+    // Buttons from before they said which Paperless they are about.
+    if (!docMatch && data.startsWith('discord_doc:')) {
+      await interaction.reply({ content: OUTDATED_BUTTON, flags: MessageFlags.Ephemeral });
+      return;
+    }
     if (docMatch) {
       // Reject foreign user or replayed interaction
-      const originator = docMatch[2];
+      const originator = docMatch[1];
       if (originator !== userId) {
         await interaction.reply({
           content: 'This download button belongs to another user.',
           flags: MessageFlags.Ephemeral,
         });
+        return;
+      }
+      const documentId = buttonDocument(docMatch[2]);
+      if (documentId === null) {
+        await interaction.reply({ content: OUTDATED_BUTTON, flags: MessageFlags.Ephemeral });
         return;
       }
       if (!this.downloadLimiter.tryConsume(userId)) {
@@ -1015,7 +1068,6 @@ class DiscordBotService {
         });
         return;
       }
-      const documentId = Number(docMatch[1]);
       // Home channel downloads must be ephemeral
       await interaction.deferReply({ flags: inHome ? MessageFlags.Ephemeral : undefined });
       try {
@@ -1120,7 +1172,7 @@ class DiscordBotService {
             const label = `📄 ${safeText(doc.title) || `Document ${doc.id}`}`.slice(0, 80);
             row.addComponents(
               new ButtonBuilder()
-                .setCustomId(`discord_doc:${doc.id}:${requestingUserId}`)
+                .setCustomId(`discord_doc:${requestingUserId}:${documentButton(doc.id)}`)
                 .setLabel(label)
                 .setStyle(ButtonStyle.Secondary)
             );

@@ -96,7 +96,7 @@ test('answers map to the shared analysis document with probabilities as confiden
     document_type: '',
     document_date: '2026-08-04',
     language: 'de',
-    confidence: { title: 0.93, tags: 0.81, correspondent: 0.98, document_type: 0, custom_fields: 0, owner: 0 }
+    confidence: { title: 0.93, tags: 0.81, correspondent: 0.98, document_type: 0, document_date: 0.97, custom_fields: 0, owner: 0 }
   });
 });
 
@@ -128,6 +128,7 @@ test('text assist answers are parsed tolerantly and bounded', () => {
 
 test('any text provider can be called next to the active provider, and Jev itself is refused', async () => {
   const text = require('../dist/services/textGenerationService');
+  const { forModel } = require('../dist/services/modelGate');
   assert.ok(text.textProviderIds().includes('codex') && text.textProviderIds().includes('ollama'));
   assert.ok(!text.textProviderIds().includes('typesafe'));
   await assert.rejects(text.generateWith('typesafe', 'hi'), /not a text-generating provider/);
@@ -142,13 +143,13 @@ test('any text provider can be called next to the active provider, and Jev itsel
   try {
     Object.assign(process.env, { OPENROUTER_API_KEY: 'test-key', OPENROUTER_MODEL: 'vendor/model-a', OLLAMA_API_URL: 'http://ollama.test:11434' });
     delete process.env.OPENROUTER_BASE_URL;
-    const result = await text.generateWith('openrouter', 'prompt');
+    const result = await forModel(() => text.generateWith('openrouter', 'prompt'));
     assert.deepEqual(result, { text: '{"title":"T"}', promptTokens: 11, completionTokens: 3 });
     assert.equal(calls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(calls[0].authorization, 'Bearer test-key');
     assert.equal(calls[0].body.model, 'vendor/model-a');
 
-    await text.generateWith('ollama', 'prompt', { model: 'qwen-override' });
+    await forModel(() => text.generateWith('ollama', 'prompt', { model: 'qwen-override' }));
     assert.equal(calls[1].url, 'http://ollama.test:11434/v1/chat/completions');
     assert.equal(calls[1].body.model, 'qwen-override');
   } finally {

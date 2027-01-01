@@ -240,7 +240,12 @@ export function mapAnswersToDocument(
   }
 
   const dates = [...extractDateCandidates(content).keys()];
-  const documentDate = answers.document_date?.choice || (dates.length === 1 ? dates[0] : '');
+  const dateAnswer = answers.document_date;
+  const documentDate = dateAnswer?.choice || (dates.length === 1 ? dates[0] : '');
+  // Like the title: the only date in the text need not be the date of the document.
+  const dateProbability = dateAnswer?.choice
+    ? Number(dateAnswer.probabilities?.[dateAnswer.choice] ?? 0)
+    : dates.length === 1 ? 0.5 : 0;
 
   return {
     title,
@@ -254,6 +259,7 @@ export function mapAnswersToDocument(
       tags: accepted.length ? clamp(Math.min(...accepted.map((entry) => entry.probability))) : 0,
       correspondent: clamp(correspondent.probability),
       document_type: clamp(documentType.probability),
+      document_date: clamp(dateProbability),
       custom_fields: 0,
       owner: 0
     }

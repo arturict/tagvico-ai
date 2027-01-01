@@ -12,6 +12,10 @@ test('restriction prompt replaces tag and correspondent placeholders', () => {
   assert.doesNotMatch(result, /%RESTRICTED_/);
 });
 
+test('restriction prompt accepts tag names as the scan passes them', () => {
+  assert.match(RestrictionPromptService.processRestrictionsInPrompt('Tags: %RESTRICTED_TAGS%', ['invoice', 'A$& Co'], []), /^Tags: invoice, A\$& Co/);
+});
+
 test('restriction prompt handles missing placeholders and empty data', () => {
   assert.match(RestrictionPromptService.processRestrictionsInPrompt('Analyze this.', [], [], {}), /^Analyze this\./);
   assert.match(RestrictionPromptService.processRestrictionsInPrompt('Tags: %RESTRICTED_TAGS%', [], [], {}), /^Tags: /);

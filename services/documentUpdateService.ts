@@ -1,223 +1,210 @@
 // services/documentUpdateService.ts
 //
-// Turns one AI analysis into the Paperless update for a document. Scheduled
-// scans (server.ts) and manual scans and webhooks (routes/setup.ts) share it,
-// so the confidence guard, the owner rule and the custom-field validation
-// cannot differ between the ways a document reaches Tagvico.
+// Turns one AI analysis into the update of a Paperless document, in two steps:
+//
+//   buildProposal()  what the analysis suggests, by name. Reads only.
+//   applyProposal()  writes it. This is the first moment anything is created
+//                    or changed in Paperless.
+//
+// Scans, webhooks and bot uploads write the proposal at once in automatic mode;
+// in "Review first" it waits in the queue and the same applyProposal() runs
+// after the approval. So the rules cannot differ between the ways a document
+// reaches Tagvico.
+
+import { assertMayProcess } from './filingRules';
+import { sameValue } from './paperlessWrite';
+import { errorText as errorMessage } from './safeError';
 
 const config = require('../config/config');
 const paperlessService = require('./paperlessService');
 const controlledTaggingService = require('./controlledTaggingService');
 const customFieldsService = require('./customFieldsService');
 const ownerProfileService = require('./ownerProfileService');
+const tagGroupService = require('./tagGroupService');
 
-interface SourceDocument { id: number; title: string; created?: string; owner?: number }
-interface Analysis {
-  document: {
-    held_for_review?: string[];
-    tags?: unknown;
-    title?: string;
-    document_date?: string;
-    document_type?: string;
-    custom_fields?: Record<string, { field_name?: string; value?: string }>;
-    correspondent?: string;
-    language?: string;
-  };
-}
-interface DocumentUpdate {
+type JsonRecord = Record<string, unknown>;
+interface PaperlessDocument extends JsonRecord {
+  id?: number;
+  title?: string | null;
+  created?: string | null;
+  owner?: number | null;
   tags?: number[];
-  title?: string;
-  created?: string;
-  document_type?: number;
-  custom_fields?: unknown[];
-  correspondent?: number;
-  language?: string;
-  owner?: number;
+  correspondent?: number | null;
+  custom_fields?: Array<{ field: number; value: unknown }>;
 }
-interface NamedResource { name: string }
+interface Analysis { document?: JsonRecord }
+/** Suggested values by Paperless field. `unclear` lists what could not be read for certain. */
+type Proposal = JsonRecord & { unclear?: string[] };
 
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+function cleanText(value: unknown): string | null {
+  return String(value ?? '').trim() || null;
+}
 
-async function buildUpdateData(analysis: Analysis, doc: SourceDocument, content = ''): Promise<DocumentUpdate> {
-  const updateData: DocumentUpdate = {};
-  const heldFields = Array.isArray(analysis?.document?.held_for_review)
-    ? analysis.document.held_for_review
+const writes = (setting: string) => config.limitFunctions?.[setting] !== 'no';
+const isHeld = (analysis: Analysis, field: string) =>
+  Array.isArray(analysis.document?.held_for_review) && (analysis.document.held_for_review as unknown[]).includes(field);
+
+async function suggestedOwner(analysis: Analysis, doc: PaperlessDocument, content: string): Promise<number | null> {
+  if (config.activateOwnerAssignment === 'no' || doc.owner) return null;
+  try {
+    const users = await paperlessService.getUsers();
+    const match = ownerProfileService.findOwnerMatch({ content, analysis, doc, users, rawProfiles: config.ownerProfiles });
+    return match?.id || null;
+  } catch (error) {
+    // An owner is optional and must not discard an otherwise useful result.
+    console.warn('[WARN] Could not prepare an owner suggestion:', errorMessage(error));
+    return null;
+  }
+}
+
+/**
+ * What the analysis would change, under the current settings. Names stay names:
+ * looking them up can create them, so that waits for applyProposal(). A value
+ * the document already has is left out, and a date or amount that can be read
+ * in two ways goes to `unclear` for a person instead of being guessed.
+ */
+async function buildProposal(analysis: Analysis, doc: PaperlessDocument, content = ''): Promise<Proposal> {
+  const suggested = analysis.document || {};
+  const proposal: Proposal = {};
+  const unclear: string[] = [];
+
+  if (writes('activateTagging')) {
+    proposal.tags = tagGroupService.enforceSuggestions(suggested.tags).valid;
+  } else if (config.addAIProcessedTag === 'yes') {
+    proposal.tags = tagGroupService.cleanTags(String(config.addAIProcessedTags).split(','));
+  }
+
+  const title = cleanText(suggested.title);
+  if (writes('activateTitle') && title && title !== cleanText(doc.title)) proposal.title = title;
+
+  const dateText = cleanText(suggested.document_date);
+  if (dateText) {
+    const created = paperlessService.normalizeDocumentDate(dateText);
+    if (!created) unclear.push(`Date: ${dateText}`);
+    else if (created !== String(doc.created || '').slice(0, 10)) proposal.created = created;
+  }
+
+  const documentType = cleanText(suggested.document_type);
+  if (writes('activateDocumentType') && documentType) proposal.document_type = documentType;
+
+  if (writes('activateCustomFields') && suggested.custom_fields) {
+    const { usable, unusable } = await customFieldsService.checkSuggestions(suggested.custom_fields);
+    if (Object.keys(usable).length) proposal.custom_fields = usable;
+    unclear.push(...unusable);
+  }
+
+  const correspondent = cleanText(suggested.correspondent);
+  if (writes('activateCorrespondents') && correspondent && !doc.correspondent) proposal.correspondent = correspondent;
+
+  const language = cleanText(suggested.language);
+  if (language) proposal.language = language;
+
+  const owner = await suggestedOwner(analysis, doc, content);
+  if (owner) proposal.owner = owner;
+
+  if (unclear.length) proposal.unclear = unclear;
+  return proposal;
+}
+
+/**
+ * Parts a proposal into what may be written without asking and what a person
+ * has to look at, because the model was not sure or the value is unclear.
+ */
+function splitByConfidence(proposal: Proposal, analysis: Analysis): { certain: Proposal; held: Proposal } {
+  const certain: Proposal = {};
+  const held: Proposal = {};
+  for (const [field, value] of Object.entries(proposal)) {
+    // The tag that marks processed documents is a setting, not a suggestion.
+    const isSuggestion = field !== 'tags' || writes('activateTagging');
+    if (field === 'unclear' || (isSuggestion && isHeld(analysis, field === 'created' ? 'document_date' : field))) held[field] = value;
+    else certain[field] = value;
+  }
+  // An owner is never set without a person unless the operator allowed it, and
+  // asking about it for every document would flood the queue.
+  delete held.owner;
+  if (Array.isArray(held.tags) && !held.tags.length) delete held.tags;
+  delete held.language;
+  return { certain, held };
+}
+
+/** A name Paperless refuses is left out; any other failure ends the write, so nothing gets lost unnoticed. */
+async function lookUp(kind: string, find: () => Promise<{ id: number } | null>): Promise<number | undefined> {
+  try {
+    return (await find())?.id;
+  } catch (error) {
+    if ((error as { response?: { status?: number } })?.response?.status !== 400) throw error;
+    console.warn(`[WARN] Paperless does not accept the suggested ${kind}.`);
+    return undefined;
+  }
+}
+
+interface CustomValue { key: string; name: string; suggested: unknown; field: number; value: unknown }
+
+/** The proposal with the ids Paperless has for its names. Creates missing names when the settings allow it. */
+async function resolveNames(documentId: number, proposal: Proposal, current: PaperlessDocument): Promise<{ update: JsonRecord; customValues: CustomValue[] }> {
+  const update: JsonRecord = {};
+  if (Object.hasOwn(proposal, 'tags')) {
+    const { tagIds, errors } = await controlledTaggingService.processSuggestions(documentId, proposal.tags);
+    if (errors?.length) console.warn(`[WARN] ${errors.length} tag(s) of document ${documentId} could not be used.`);
+    update.tags = tagIds || [];
+  }
+  if (cleanText(proposal.title)) update.title = cleanText(proposal.title);
+  if (cleanText(proposal.created)) update.created = cleanText(proposal.created);
+  const documentType = cleanText(proposal.document_type);
+  if (documentType) update.document_type = await lookUp('document type', () => paperlessService.getOrCreateDocumentType(documentType));
+  const customValues: CustomValue[] = proposal.custom_fields
+    ? await customFieldsService.convertSuggestions(proposal.custom_fields, (name: string) => paperlessService.findExistingCustomField(name))
     : [];
-
-  // Only process tags if tagging is activated and tags are not held for review
-  if (config.limitFunctions?.activateTagging !== 'no' && !heldFields.includes('tags')) {
-    const { tagIds, errors } = await controlledTaggingService.processSuggestions(doc.id, analysis.document.tags);
-    if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
-    }
-    updateData.tags = tagIds;
-  } else if (config.limitFunctions?.activateTagging === 'no' && config.addAIProcessedTag === 'yes') {
-    // Add AI processed tags to the document (processTags function awaits a tags array)
-    // get tags from .env file and split them by comma and make an array
-    console.log('[DEBUG] Tagging is deactivated but AI processed tag will be added');
-    const tags = config.addAIProcessedTags.split(',');
-    const { tagIds, errors } = await paperlessService.processTags(tags);
-    if (errors.length > 0) {
-      console.warn('[ERROR] Some tags could not be processed:', errors);
-    }
-    updateData.tags = tagIds;
-    console.log('[DEBUG] Tagging is deactivated');
-  } else if (heldFields.includes('tags')) {
-    console.log('[DEBUG] Tags held for review, skipping auto-apply');
+  const correspondent = cleanText(proposal.correspondent);
+  // An existing correspondent stays, so a new one is not even created.
+  if (correspondent && !current.correspondent) {
+    update.correspondent = await lookUp('correspondent', () => paperlessService.getOrCreateCorrespondent(correspondent));
   }
-
-  // Only process title if title generation is activated and title is not held for review
-  if (config.limitFunctions?.activateTitle !== 'no' && !heldFields.includes('title')) {
-    updateData.title = analysis.document.title || doc.title;
-  } else if (heldFields.includes('title')) {
-    console.log('[DEBUG] Title held for review, skipping auto-apply');
-  }
-
-  // Add created date regardless of settings as it's a core field (unless held)
-  if (!heldFields.includes('document_date')) {
-    updateData.created = analysis.document.document_date || doc.created;
-  } else {
-    updateData.created = doc.created;
-    console.log('[DEBUG] Document date held for review, keeping original');
-  }
-
-  // Only process document type if document type classification is activated and not held
-  if (config.limitFunctions?.activateDocumentType !== 'no' && analysis.document.document_type && !heldFields.includes('document_type')) {
-    try {
-      const documentType = await paperlessService.getOrCreateDocumentType(analysis.document.document_type);
-      if (documentType) {
-        updateData.document_type = documentType.id;
-      }
-    } catch (error) {
-      console.error(`[ERROR] Error processing document type:`, error);
-    }
-  }
-  
-  // Only process custom fields if custom fields detection is activated and not held
-  if (config.limitFunctions?.activateCustomFields !== 'no' && analysis.document.custom_fields && !heldFields.includes('custom_fields')) {
-    const customFields = analysis.document.custom_fields;
-    const processedFields = [];
-
-    // Discover the live field list so we can validate model output against
-    // the declared Paperless type. Failures here are non-fatal — the
-    // legacy lookup-by-name path is still used as a fallback.
-    let liveFields = [];
-    try {
-      liveFields = await customFieldsService.listFields();
-    } catch (error) {
-      console.warn('[WARN] Custom field discovery failed, continuing with legacy lookup:', errorMessage(error));
-    }
-
-    // Validate + drop invalid values. The model output is sanitized
-    // against the live type list first; whatever passes is then turned
-    // into a Paperless-friendly { field, value } array. Values for
-    // fields the discovery step didn't return (e.g. legacy / unknown)
-    // fall through to the existing name lookup.
-    const { dropped: sanitizedDropped } = customFieldsService.sanitize(
-      liveFields,
-      customFields
-    );
-    if (sanitizedDropped.length > 0) {
-      console.warn(
-        `[WARN] Dropped ${sanitizedDropped.length} custom field(s) that did not match their declared type`
-      );
-    }
-
-    // Get existing custom fields
-    const existingFields = await paperlessService.getExistingCustomFields(doc.id);
-    console.log(`[DEBUG] Found existing fields:`, existingFields);
-
-    // Keep track of which fields we've processed to avoid duplicates
-    const processedFieldIds = new Set();
-
-    // First, add any new/updated fields
-    for (const key in customFields) {
-      const customField = customFields[key];
-
-      if (!customField.field_name || !customField.value?.trim()) {
-        console.log(`[DEBUG] Skipping empty/invalid custom field`);
-        continue;
-      }
-
-      const fieldDetails = await paperlessService.findExistingCustomField(customField.field_name);
-      if (fieldDetails?.id) {
-        const trimmedValue = customField.value.trim();
-        const liveField = liveFields.find(
-          (f: NamedResource) => String(f.name).toLowerCase() === String(fieldDetails.name).toLowerCase()
-        );
-        if (liveField) {
-          // Re-check the value against the declared type after trimming.
-          const reason = customFieldsService.validateValue(liveField, trimmedValue);
-          if (reason) {
-            console.warn(
-              `[WARN] Custom field "${liveField.name}" value rejected: ${reason}`
-            );
-            continue;
-          }
-        }
-        processedFields.push({
-          field: fieldDetails.id,
-          value: trimmedValue
-        });
-        processedFieldIds.add(fieldDetails.id);
-      }
-    }
-
-    // Then add any existing fields that weren't updated
-    for (const existingField of existingFields) {
-      if (!processedFieldIds.has(existingField.field)) {
-        processedFields.push(existingField);
-      }
-    }
-
-    if (processedFields.length > 0) {
-      updateData.custom_fields = processedFields;
-    }
-  } else if (heldFields.includes('custom_fields')) {
-    console.log('[DEBUG] Custom fields held for review, skipping auto-apply');
-  }
-
-  // Only process correspondent if correspondent detection is activated and not held
-  if (config.limitFunctions?.activateCorrespondents !== 'no' && analysis.document.correspondent && !heldFields.includes('correspondent')) {
-    try {
-      const correspondent = await paperlessService.getOrCreateCorrespondent(analysis.document.correspondent);
-      if (correspondent) {
-        updateData.correspondent = correspondent.id;
-      }
-    } catch (error) {
-      console.error(`[ERROR] Error processing correspondent:`, error);
-    }
-  } else if (heldFields.includes('correspondent')) {
-    console.log('[DEBUG] Correspondent held for review, skipping auto-apply');
-  }
-
-  // Always include language if provided as it's a core field
-  if (analysis.document.language) {
-    updateData.language = analysis.document.language;
-  }
-
-  if (config.activateOwnerAssignment !== 'no' && !doc.owner && !heldFields.includes('owner')) {
-    try {
-      const users = await paperlessService.getUsers();
-      const ownerMatch = ownerProfileService.findOwnerMatch({
-        content,
-        analysis,
-        doc,
-        users,
-        rawProfiles: config.ownerProfiles
-      });
-      if (ownerMatch) {
-        updateData.owner = ownerMatch.id;
-        console.log(`[DEBUG] Assigned owner ${ownerMatch.username} to document ${doc.id} via profile match`, ownerMatch.matched);
-      }
-    } catch (error) {
-      console.error('[ERROR] Error assigning owner profile:', errorMessage(error));
-    }
-  } else if (heldFields.includes('owner')) {
-    console.log('[DEBUG] Owner held for review, skipping auto-apply');
-  }
-
-  return updateData;
+  if (cleanText(proposal.language)) update.language = cleanText(proposal.language);
+  if (typeof proposal.owner === 'number' && !current.owner) update.owner = proposal.owner;
+  return { update, customValues };
 }
 
-module.exports = { buildUpdateData };
+interface Applied {
+  before: PaperlessDocument;
+  after: PaperlessDocument;
+  /** Suggestions left out because somebody changed the same field since the analysis. */
+  overtaken: Proposal;
+}
+
+/**
+ * Writes a proposal. The AI request or the approval can take long, and so can
+ * creating names, so the values are put together from the document as it is
+ * right before the write and keep what changed since. `analysed` is the document
+ * the AI saw, when no person looked at the proposal: then a field somebody
+ * edited in the meantime stays as it is too.
+ */
+async function applyProposal(documentId: number, proposal: Proposal, { analysed }: { analysed?: PaperlessDocument } = {}): Promise<Applied> {
+  // First, so that no name is created for a document Tagvico may not touch.
+  const known: PaperlessDocument = await paperlessService.getDocument(documentId, 'id,tags,correspondent,owner');
+  await assertMayProcess(known);
+  const { update, customValues } = await resolveNames(documentId, proposal, known);
+  const overtaken: Proposal = {};
+  const { before, after } = await paperlessService.changeDocument(documentId, (current: PaperlessDocument) => {
+    const edited = (field: string, now: unknown, seen: unknown, wanted: unknown) =>
+      Boolean(analysed) && !sameValue(field, now, seen) && !sameValue(field, now, wanted);
+    const updates = { ...update };
+    for (const field of ['title', 'created', 'document_type']) {
+      if (updates[field] === undefined || !edited(field, current[field], analysed?.[field], updates[field])) continue;
+      delete updates[field];
+      overtaken[field] = proposal[field];
+    }
+    const valueOf = (document: PaperlessDocument | undefined, field: number) =>
+      document?.custom_fields?.find((entry) => Number(entry.field) === Number(field))?.value;
+    const editedValues = customValues.filter(({ field, value }) => edited('value', valueOf(current, field), valueOf(analysed, field), value));
+    if (editedValues.length) {
+      overtaken.custom_fields = Object.fromEntries(editedValues.map(({ key, name, suggested }) => [key, { field_name: name, value: suggested }]));
+    }
+    const values = customValues.filter((entry) => !editedValues.includes(entry));
+    if (values.length) updates.custom_fields = customFieldsService.mergeValues(values, current.custom_fields);
+    return paperlessService.addSuggested(current, updates);
+  });
+  return { before, after, overtaken };
+}
+
+export { applyProposal, buildProposal, splitByConfidence };

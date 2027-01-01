@@ -7,6 +7,10 @@ export type CaseStatus = 'suggested' | 'open' | 'waiting' | 'done' | 'dismissed'
 export type CasePriority = 'low' | 'normal' | 'high' | 'urgent';
 export type CaseSource = 'manual' | 'ai' | 'paperless' | 'telegram';
 
+// Joined rows with decoded JSON columns; the shape depends on the query.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type JsonRow = Record<string, any>;
+
 export interface ActionCaseInput {
   paperlessDocumentId: number;
   title: string;
@@ -84,7 +88,7 @@ const DONE_AT_SQL = `COALESCE((
   WHERE e.case_id = ac.id AND e.event_type = 'case.updated' AND json_extract(e.payload_json, '$.status') = 'done'
 ), ac.updated_at)`;
 
-function parseRow(row: Record<string, unknown>): Record<string, any> {
+function parseRow(row: Record<string, unknown>): JsonRow {
   return {
     ...row,
     paperlessDocumentId: row.paperless_document_id,
@@ -149,12 +153,12 @@ export function listCases(householdId: string, filters: { status?: string; assig
   return rows.map(parseRow);
 }
 
-export function getCase(householdId: string, caseId: string): Record<string, any> | null {
+export function getCase(householdId: string, caseId: string): JsonRow | null {
   const row = db.prepare(`SELECT ac.*, hm.display_name AS assignee_name, CASE WHEN ac.status = 'done' THEN ${DONE_AT_SQL} END AS done_at FROM action_cases ac LEFT JOIN household_members hm ON hm.id = ac.assignee_member_id WHERE ac.id = ? AND ac.household_id = ?`).get(caseId, householdId) as Record<string, unknown> | undefined;
   if (!row) return null;
   const steps = db.prepare('SELECT * FROM action_steps WHERE case_id = ? ORDER BY position, created_at').all(caseId);
   const events = db.prepare('SELECT * FROM action_events WHERE case_id = ? ORDER BY created_at DESC LIMIT 100').all(caseId) as Array<Record<string, unknown>>;
-  return { ...parseRow(row), steps, events: events.map((entry) => ({ ...entry, payload: JSON.parse(String(entry.payload_json || '{}')) })) } as Record<string, any>;
+  return { ...parseRow(row), steps, events: events.map((entry) => ({ ...entry, payload: JSON.parse(String(entry.payload_json || '{}')) })) } as JsonRow;
 }
 
 export function createCase(householdId: string, actorMemberId: string | null, input: ActionCaseInput) {
@@ -390,7 +394,7 @@ export function createApproval(householdId: string, sessionId: string | null, me
 
 export function getApproval(householdId: string, approvalId: string) {
   const row = db.prepare('SELECT * FROM agent_approvals WHERE id=? AND household_id=?').get(approvalId, householdId) as Record<string, unknown> | undefined;
-  return row ? ({ ...row, payload: JSON.parse(String(row.payload_json)), result: row.result_json ? JSON.parse(String(row.result_json)) : null } as Record<string, any>) : null;
+  return row ? ({ ...row, payload: JSON.parse(String(row.payload_json)), result: row.result_json ? JSON.parse(String(row.result_json)) : null } as JsonRow) : null;
 }
 
 export function decideApproval(householdId: string, approvalId: string, memberId: string, decision: 'approved' | 'rejected') {
@@ -452,7 +456,7 @@ export function markSynced(householdId: string, caseId: string, fingerprint: str
 
 export function listSyncTargets(limit = 250) {
   return db.prepare(`
-    SELECT ac.id AS case_id, ac.household_id, ac.sync_status,
+    SELECT ac.id AS case_id, ac.household_id, ac.sync_status, ac.created_at,
       COALESCE(ac.assignee_member_id, (
         SELECT hm.id FROM household_members hm WHERE hm.household_id=ac.household_id AND hm.active=1
         ORDER BY CASE WHEN hm.paperless_token_encrypted IS NOT NULL THEN 0 ELSE 1 END,
@@ -461,5 +465,5 @@ export function listSyncTargets(limit = 250) {
     FROM action_cases ac
     WHERE ac.status NOT IN ('dismissed')
     ORDER BY COALESCE(ac.last_synced_at, '1970-01-01') ASC LIMIT ?
-  `).all(Math.max(1, Math.min(Number(limit) || 250, 1000))) as Array<{ case_id: string; household_id: string; member_id: string | null; sync_status: string }>;
+  `).all(Math.max(1, Math.min(Number(limit) || 250, 1000))) as Array<{ case_id: string; household_id: string; member_id: string | null; sync_status: string; created_at: string }>;
 }

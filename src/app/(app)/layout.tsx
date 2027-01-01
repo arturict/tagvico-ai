@@ -1,4 +1,4 @@
-import { requireUser } from '@/lib/server/auth';
+import { pageConnection, requireUser } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 import { getHouseholdNavigation } from '@/lib/server/household-navigation';
 import { AppNavigationShell } from '@/components/app-navigation-shell';
@@ -20,6 +20,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     username={user.username}
     workspaceRole={workspace.role}
     initialWriteMode={settings.automation.writeMode}
+    initialConnection={pageConnection()}
     initialNavigation={navigation}
     initialSessions={sessions}
   >

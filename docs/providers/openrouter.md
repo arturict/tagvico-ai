@@ -10,7 +10,7 @@ accounts.
 ```env
 AI_PROVIDER=openrouter
 OPENROUTER_API_KEY=sk-or-...
-OPENROUTER_MODEL=anthropic/claude-sonnet-4.5
+OPENROUTER_MODEL=openai/gpt-6-luna
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
 ```
 

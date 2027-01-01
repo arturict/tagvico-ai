@@ -2,7 +2,6 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
 const axios = require('axios');
 const setupService = require('../dist/services/setupService');
 
@@ -64,60 +63,44 @@ test('Ollama setup accepts only a verified tool call from the selected model', a
   );
 });
 
-test('Azure setup retries operator-defined reasoning-style deployments with max_tokens', async (t) => {
-  const previousOpenAIBaseUrl = process.env.OPENAI_BASE_URL;
-  delete process.env.OPENAI_BASE_URL;
-  t.after(() => {
-    if (previousOpenAIBaseUrl === undefined) delete process.env.OPENAI_BASE_URL;
-    else process.env.OPENAI_BASE_URL = previousOpenAIBaseUrl;
-  });
+/** Answers every request of the OpenAI SDK and keeps what was sent. */
+function captureFetch(t, answer) {
+  const originalFetch = global.fetch;
   const requests = [];
-  const server = http.createServer((request, response) => {
-    let body = '';
-    request.setEncoding('utf8');
-    request.on('data', (chunk) => {
-      body += chunk;
-    });
-    request.on('end', () => {
-      requests.push(JSON.parse(body));
-      response.setHeader('Content-Type', 'application/json');
-      if (requests.length === 1) {
-        response.statusCode = 400;
-        response.end(JSON.stringify({
-          error: { message: "Unsupported parameter: 'max_completion_tokens'" }
-        }));
-        return;
-      }
-      response.end(JSON.stringify({
-        choices: [{
-          message: {
-            tool_calls: [{
-              function: {
-                name: 'confirm_tagvico_tool_support',
-                arguments: '{"supported":true}'
-              }
-            }]
-          }
-        }]
-      }));
-    });
-  });
-  t.after(() => server.close());
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
+  global.fetch = async (url, init) => {
+    requests.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) });
+    return Response.json(answer);
+  };
+  t.after(() => { global.fetch = originalFetch; });
+  return requests;
+}
+const TOOL = 'confirm_tagvico_tool_support';
+const chatAnswer = { choices: [{ message: { tool_calls: [{ function: { name: TOOL, arguments: '{"supported":true}' } }] } }] };
 
-  assert.equal(
-    await setupService.validateAzureConfig(
-      'azure-test-key',
-      `http://127.0.0.1:${address.port}`,
-      'gpt-5-operator-name',
-      '2024-10-21'
-    ),
-    true
-  );
-  assert.equal(requests.length, 2);
-  assert.equal(requests[0].max_completion_tokens, 2048);
-  assert.equal(requests[0].max_tokens, undefined);
-  assert.equal(requests[1].max_completion_tokens, undefined);
-  assert.equal(requests[1].max_tokens, 64);
+test('OpenAI setup checks a model on the API its tools work on', async (t) => {
+  const requests = captureFetch(t, {
+    ...chatAnswer,
+    output: [{ type: 'function_call', name: TOOL, arguments: '{"supported":true}' }]
+  });
+  assert.equal(await setupService.validateOpenAIConfig('test-key', 'gpt-6-luna'), true);
+  assert.match(requests[0].url, /\/chat\/completions$/);
+  assert.equal(requests[0].body.reasoning_effort, 'none');
+
+  assert.equal(await setupService.validateOpenAIConfig('test-key', 'gpt-6.2-sol'), true);
+  assert.match(requests[1].url, /\/responses$/);
+  assert.deepEqual(requests[1].body.reasoning, { effort: 'low' });
+  assert.equal(requests[1].body.store, false);
+  assert.equal(requests[1].body.tools[0].name, TOOL);
+});
+
+test('OpenCode requests carry the session header, other endpoints do not', async (t) => {
+  const requests = captureFetch(t, chatAnswer);
+  assert.equal(await setupService.validateCustomConfig('https://opencode.ai/zen/go/v1', 'test-key', 'glm-5.3-flash'), true);
+  assert.ok(requests[0].headers.get('x-opencode-session'));
+  assert.match(requests[0].headers.get('user-agent'), /^tagvico\/\d/);
+
+  assert.equal(await setupService.validateCustomConfig('http://proxy.internal/v1', 'test-key', 'any-model'), true);
+  assert.equal(requests[1].headers.get('x-opencode-session'), null);
+  assert.equal((await setupService.validateCustomConfig('https://opencode.ai.example.test/v1', 'k', 'm')), true);
+  assert.equal(requests[2].headers.get('x-opencode-session'), null, 'a look-alike host is not OpenCode');
 });

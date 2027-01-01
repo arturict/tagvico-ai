@@ -1,4 +1,5 @@
 const express = require('express');
+const { errorText: errorMessage } = require('../services/safeError');
 type RequestValue = string | number | boolean | null | undefined | string[] | number[] | UnknownRecord | UnknownRecord[];
 interface Req {
   body: Record<string, RequestValue>;
@@ -34,14 +35,12 @@ const router = express.Router();
 const os = require('node:os');
 const axios = require('axios');
 const { PAPERLESS_ACCEPT, PAPERLESS_API_VERSION, MINIMUM_PAPERLESS_VERSION } = require('../services/paperlessApi');
-const { describePaperlessConnectionError } = require('../services/connectionHint');
+const { describePaperlessConnectionError, describeRefusedHost } = require('../services/connectionHint');
+const { applySavedSettings } = require('../services/settingsRuntimeSync');
 const setupService = require('../services/setupService.js');
 const paperlessService = require('../services/paperlessService.js');
 const { loadThumbnail, normalizeDocumentId } = require('../services/thumbnailHelper');
-const openaiService = require('../services/openaiService.js');
-const ollamaService = require('../services/ollamaService.js');
-const azureService = require('../services/azureService.js');
-const anthropicService = require('../services/anthropicService.js');
+const providerRuntimeResolver = require('../services/providerRuntimeResolver');
 const codexService = require('../services/codexService.js');
 const codexAuthService = require('../services/codexAuthService.js');
 const chatgptPlanAuthService = require('../services/chatgptPlanAuthService.js').default;
@@ -54,23 +53,25 @@ const debugService = require('../services/debugService.js');
 const configFile = require('../config/config.js');
 const onboardingService = require('../services/onboardingService');
 const jwt = require('../services/jwtCompat');
-const bcrypt = require('bcryptjs');
-const cookieParser = require('cookie-parser');
+const { hashPassword, passwordMatches } = require('../services/passwordService');
 const { authenticateJWT, isAuthenticated } = require('./auth.js');
 const { getJwtSecret } = require('../services/authSecret');
 const { resolveDataDirectory } = require('../services/dataDirectory');
 const { allowsMutationOrigin } = require('../services/csrfOrigin');
 const { isLocalProxyRequest } = require('../services/proxyAddress');
 const JWT_SECRET = getJwtSecret();
-const customService = require('../services/customService.js');
 const config = require('../config/config.js');
 const providerCatalogService = require('../services/providerCatalogService');
+const providerRegistry = require('../services/providerRegistry');
+const { getDefaultModel, OPENCODE_BASE_URL } = providerCatalogService;
+const documentPipeline = require('../services/documentPipeline');
+const { isValidApiKey } = require('../services/apiKey');
+const { isRetiredApiKey, lastSwitch } = require('../services/retiredCredentials');
+const { runtimeEnvironmentValue } = require('../services/runtimeEnvironment');
 const dashboardMetrics = require('../services/dashboardMetrics');
 const reviewService = require('../services/reviewService');
 const reviewProgressService = require('../services/reviewProgressService');
 const historyService = require('../services/historyService');
-const { compareMetadata } = require('../services/metadataDiff');
-const { buildUpdateData } = require('../services/documentUpdateService');
 const ocrService = require('../services/ocrService');
 const reconciliationService = require('../services/reconciliationService');
 const telemetryService = require('../services/telemetryService');
@@ -82,6 +83,13 @@ const setupLimiter = createRateLimiter({ windowMs: 60_000, max: 10, keyPrefix: '
 const codexLoginLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 5, keyPrefix: 'codex-login' });
 const chatgptLoginLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, max: 10, keyPrefix: 'chatgpt-login' });
 const totpService = require('../services/totpService');
+const { assertMayProcess } = require('../services/filingRules');
+const { forModel } = require('../services/modelGate');
+const { compareMetadata } = require('../services/metadataDiff');
+const { assertSameConnection, assertStillConnected, bindPaperless, connectionId, currentArchive } = require('../services/paperlessConnection');
+const { CONNECTION_HEADER } = require('../contracts/connection');
+const { paperlessStatus } = require('../services/paperlessHttp');
+const { PublicError } = require('../services/safeError');
 const pendingMfaSecrets = new Map();
 
 type UnknownRecord = Record<string, unknown>;
@@ -97,18 +105,13 @@ function packageVersion(): string {
 
 type SetupProviderStatus = { ok: boolean; models: string[]; error?: string };
 interface NamedItem { id: number; name: string; model?: string; size?: number; modified_at?: string }
-interface DocumentData { id: number; title: string; created?: string; owner?: number; tags?: number[]; correspondent?: number; document_type?: number; custom_fields?: UnknownRecord[]; language?: string }
-interface AnalysisData {
-  error?: string;
-  document: { held_for_review?: string[]; tags: string[]; title?: string; document_date?: string; document_type?: string; custom_fields?: Record<string, { field_name?: string; value?: string }>; correspondent?: string; language?: string };
-  metrics: { promptTokens: number; completionTokens: number; totalTokens: number };
-}
-interface DocumentUpdate { tags?: number[]; title?: string; created?: string; document_type?: number; custom_fields?: UnknownRecord[]; correspondent?: number; language?: string; owner?: number }
 interface SaveOptions { currentConfig?: Record<string, string | undefined>; apiToken?: string; jwtToken?: string; processedCustomFields?: UnknownRecord[] }
-interface TokenMetric { promptTokens: number; completionTokens: number; totalTokens: number }
 
-const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+
+/** A failure while talking to Paperless: its own status when Tagvico refused, 502 otherwise. */
+const sendPaperlessError = (res: Res, error: unknown): Res => paperlessStatus(error) === 404
+  ? res.status(404).json({ error: 'Paperless does not have this document any more.' })
+  : res.status((error instanceof PublicError && (error as { status?: number }).status) || 502).json({ error: errorMessage(error) });
 
 const errorCode = (error: unknown): string | undefined => {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
@@ -125,7 +128,6 @@ const injectedEnvironmentValue = (name: string): string | undefined =>
   setupService.injectedEnvironmentValue(name);
 const {
   buildUiConfig,
-  normalizeArray,
   normalizeProviderPayload,
   parseBooleanFlag,
   processSystemPrompt,
@@ -243,10 +245,8 @@ require('dotenv').config({ path: require('path').join(resolveDataDirectory(), '.
  *           example: "#FF5733"
  */
 
-// API endpoints that should not redirect
-const API_ENDPOINTS = ['/health'];
 // Routes that don't require authentication
-let PUBLIC_ROUTES = [
+const PUBLIC_ROUTES = [
   '/health',
   '/api/health',
   '/login',
@@ -261,7 +261,6 @@ let PUBLIC_ROUTES = [
   '/api/codex',
   '/api/copilot'
 ];
-declare let runningTask: boolean;
 
 async function recoverCompletedSetup(): Promise<boolean> {
   const configured = await setupService.isConfigured();
@@ -272,6 +271,8 @@ async function recoverCompletedSetup(): Promise<boolean> {
   await setupService.savePartialConfig({ TAGVICO_AI_INITIAL_SETUP: 'yes' });
   return setupService.isConfigured();
 }
+
+const RETIRED_API_KEY = 'This API key was made for the Paperless that was connected before, so it is refused. Use the key that was shown after the change, or set a new one in Settings under People & security.';
 
 // Combined middleware to check authentication and setup
 router.use(async (req: Req, res: Res, next: Next) => {
@@ -298,20 +299,24 @@ router.use(async (req: Req, res: Res, next: Next) => {
   }
 
   // API key authentication
-  if (apiKey && apiKey === process.env.API_KEY) {
+  if (isValidApiKey(apiKey)) {
     req.user = { apiKey: true };
+  } else if (isRetiredApiKey(apiKey)) {
+    return res.status(401).json({ error: RETIRED_API_KEY });
   } else {
     // Fallback to JWT authentication
-    if (!token) {
-      return res.redirect('/login');
-    }
+    // Programs calling the API need an error, not the login page.
+    const refuse = (message: string) => req.path.startsWith('/api/')
+      ? res.status(401).json({ error: message })
+      : res.redirect('/login');
+    if (!token) return refuse('Authentication required');
 
     try {
       const decoded = jwt.verify(token, JWT_SECRET);
       req.user = decoded;
     } catch (error) {
       res.clearCookie('jwt');
-      return res.redirect('/login');
+      return refuse('The session is not valid any more. Sign in again.');
     }
   }
 
@@ -334,6 +339,41 @@ router.use(async (req: Req, res: Res, next: Next) => {
     return res.status(500).send('Internal Server Error');
   }
   
+  next();
+});
+
+// What a request reads from one Paperless never reaches another one, even when
+// the connection is changed while it runs. Setup is what makes the connection.
+router.use((req: Req, _res: Res, next: Next) => (
+  req.path.startsWith('/setup') || !currentArchive() ? next() : bindPaperless({}, next)
+));
+
+// What still works while a person has to say which Paperless this is.
+const WORKS_WITHOUT_PAPERLESS = /^\/(login|logout|setup|settings|api\/(paperless|chatgpt|codex|copilot|compatible|telemetry|mfa|key-regenerate|scan\/stop))(\/|$)/;
+
+// Changes that name no record and carry no document text, so they mean the same
+// for every Paperless. They keep working for programs that do not know about
+// connections. The webhook names a document, but Paperless itself sends it. The
+// key that it sends was made for this Paperless, because another one gets a new
+// key. A password says nothing like that, so after such a change only the key
+// works without a connection.
+const NAMES_NO_RECORD = /^\/(api\/(webhook\/document|scan\/now|reconciliation\/run|reset-all-documents|settings\/clear-tag-cache|tag-groups)|chat\/message|manual\/playground)\/?$/;
+
+/**
+ * Every answer says which connection it belongs to. Every change has to say
+ * for which one it was made, and a new route is no exception until it is listed
+ * above. While the question is open, it says at once why nothing happens.
+ */
+router.use((req: Req, res: Res, next: Next) => {
+  if (req.user && connectionId()) res.setHeader(CONNECTION_HEADER, connectionId());
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || WORKS_WITHOUT_PAPERLESS.test(req.path)) return next();
+  try {
+    assertStillConnected();
+    // Asked again now that the request is bound: the key may have been retired in between.
+    if (req.user?.apiKey && isRetiredApiKey(req.headers['x-api-key'])) throw new PublicError(RETIRED_API_KEY, 401);
+    const said = [req.get(CONNECTION_HEADER), req.body?.connection];
+    if (said.some(Boolean) || !NAMES_NO_RECORD.test(req.path) || (!req.user?.apiKey && lastSwitch() !== null)) assertSameConnection(...said);
+  } catch (error) { return sendPaperlessError(res, error); }
   next();
 });
 
@@ -533,19 +573,10 @@ router.post('/login', loginLimiter, async (req: Req, res: Res) => {
   const { username, password, otp } = req.body;
 
   try {
-    console.log('Login attempt for user:', username);   
     // Get user data - returns a single user object
     const user = await documentModel.getUser(username);
     
-    // Check if user was found and has required fields
-    if (!user || !user.password) {
-      console.log('[FAILED LOGIN] User not found or invalid data:', username);
-      return res.render('login', { error: 'Invalid credentials' });
-    }
-
-    // Compare passwords
-    const isValidPassword = await bcrypt.compare(password, user.password);
-    console.log('Password validation result:', isValidPassword);
+    const isValidPassword = await passwordMatches(password, user?.password);
 
     if (isValidPassword) {
       if (user.mfa_enabled && (!user.mfa_secret || !totpService.verify(user.mfa_secret, String(otp || '')))) {
@@ -615,86 +646,6 @@ router.post('/login', loginLimiter, async (req: Req, res: Res) => {
 router.get('/logout', (req: Req, res: Res) => {
   res.clearCookie('jwt');
   res.redirect('/login');
-});
-
-/**
- * @swagger
- * /sampleData/{id}:
- *   get:
- *     summary: Get sample data for a document
- *     description: |
- *       Retrieves sample data extracted from a document, including processed text content
- *       and any metadata that has been extracted or processed by the AI.
- *       
- *       This endpoint is commonly used for previewing document data in the UI before
- *       completing document processing or updating metadata.
- *     tags:
- *       - Documents
- *       - API
- *     security:
- *       - BearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema:
- *           type: integer
- *         description: Document ID to retrieve sample data for
- *         example: 123
- *     responses:
- *       200:
- *         description: Document sample data retrieved successfully
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 content:
- *                   type: string
- *                   description: Extracted text content from the document
- *                   example: "Invoice from Acme Corp. Total amount: $125.00, Due date: 2023-08-15"
- *                 metadata:
- *                   type: object
- *                   description: Any metadata that has been extracted from the document
- *                   properties:
- *                     title:
- *                       type: string
- *                       example: "Acme Corp Invoice - August 2023"
- *                     tags:
- *                       type: array
- *                       items:
- *                         type: string
- *                       example: ["Invoice", "Finance"]
- *                     correspondent:
- *                       type: string
- *                       example: "Acme Corp"
- *       404:
- *         description: Document not found
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 error:
- *                   type: string
- *                   example: "Document not found"
- *       500:
- *         description: Server error
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/Error'
- */
-router.get('/sampleData/:id', async (req: Req, res: Res) => {
-  try {
-    //get all correspondents from one document by id
-    const document = await paperlessService.getDocument(req.params.id);
-    const correspondents = await paperlessService.getCorrespondentsFromDocument(document.id);
-
-  } catch (error) {
-    console.error('[ERRO] loading sample data:', error);
-    res.status(500).json({ error: 'Error loading sample data' });
-  }
 });
 
 router.get('/playground', protectApiRoute, retiredUiRoute('/manual'));
@@ -994,13 +945,13 @@ router.get('/api/history', async (req: Req, res: Res) => {
       limit: length,
       offset: start
     });
-    const allTags = await paperlessService.getTags();
+    const shownTags = historyPage.rows.flatMap((doc: UnknownRecord) => JSON.parse(String(doc.tags || '[]')).map(Number));
+    const allTags = await paperlessService.cachedTags(shownTags);
     const tagMap = new Map<number, NamedItem>(allTags.map((tag: NamedItem) => [tag.id, tag]));
 
     const filteredDocs = historyPage.rows.map((doc: UnknownRecord) => {
       const tagIds: string[] = doc.tags === '[]' ? [] : JSON.parse(String(doc.tags || '[]'));
       const resolvedTags = tagIds.map((id: string) => tagMap.get(parseInt(id))).filter((tag): tag is NamedItem => Boolean(tag));
-      const baseURL = (process.env.PAPERLESS_API_URL || '').replace(/\/api$/, '');
 
       resolvedTags.sort((a: NamedItem, b: NamedItem) => a.name.localeCompare(b.name));
 
@@ -1011,7 +962,7 @@ router.get('/api/history', async (req: Req, res: Res) => {
         created_at: doc.created_at,
         tags: resolvedTags,
         correspondent: doc.correspondent || 'Not assigned',
-        link: `${baseURL}/documents/${doc.document_id}/`
+        link: `${currentArchive()}/documents/${doc.document_id}/`
       };
     });
 
@@ -1029,14 +980,13 @@ router.get('/api/history', async (req: Req, res: Res) => {
 
 router.get('/api/history/filters', async (_req: Req, res: Res) => {
   try {
-    const [allTags, historyDocuments] = await Promise.all([
-      paperlessService.getTags(),
-      documentModel.getAllHistory()
+    const [allTags, correspondents] = await Promise.all([
+      paperlessService.cachedTags(),
+      documentModel.getHistoryCorrespondents()
     ]);
-    const allCorrespondents = [...new Set<string>(
-      historyDocuments.map((doc: UnknownRecord) => String(doc.correspondent || '')).filter(Boolean)
-    )].sort((left, right) => left.localeCompare(right));
-    res.json({ tags: allTags, correspondents: allCorrespondents });
+    const byName = new Intl.Collator().compare;
+    allTags.sort((left: NamedItem, right: NamedItem) => byName(left.name, right.name));
+    res.json({ tags: allTags, correspondents: correspondents.sort(byName) });
   } catch (error) {
     console.error('[ERROR] loading history filters:', error);
     res.status(500).json({ error: 'Error loading history filters' });
@@ -1133,7 +1083,7 @@ router.get('/api/history/:id/details', async (req: Req, res: Res) => {
   const events = historyService.getAllByDocumentId(documentId);
   if (!events.length) return res.status(404).json({ error: 'No history row for document' });
   const original = await documentModel.getOriginalData(documentId);
-  let originalSnapshot: Record<string, unknown> = {};
+  let originalSnapshot: Record<string, unknown>;
   try {
     originalSnapshot = JSON.parse(original?.snapshot_json || '{}');
   } catch {
@@ -1342,8 +1292,7 @@ router.get('/api/review/progress', isAuthenticated, (req: Req, res: Res) => {
  */
 router.post('/api/reset-all-documents', async (req: Req, res: Res) => {
   try {
-    const history = await documentModel.getAllHistory();
-    const ids = [...new Set(history.map((row: UnknownRecord) => Number(row.document_id)).filter(Number.isInteger))];
+    const ids = await documentModel.getHistoryDocumentIds();
     const queued = [];
     for (const id of ids) {
       if (await documentModel.requestRescan(id, 'history-bulk')) queued.push(id);
@@ -1473,14 +1422,39 @@ router.post('/api/reset-documents', async (req: Req, res: Res) => {
  *     security:
  *       - BearerAuth: []
  *       - ApiKeyAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: wait
+ *         schema:
+ *           type: boolean
+ *           default: true
+ *         description: |
+ *           With `false` the scan runs in the background and the answer comes at
+ *           once. Follow it with GET /api/processing-status.
  *     responses:
  *       200:
- *         description: Scan initiated successfully
+ *         description: The scan has ended
  *         content:
- *           text/plain:
+ *           application/json:
  *             schema:
- *               type: string
- *               example: "Task completed"
+ *               type: object
+ *               properties:
+ *                 visible: { type: integer, example: 120 }
+ *                 eligible: { type: integer, example: 3 }
+ *                 processed: { type: integer, example: 1 }
+ *                 stagedForReview: { type: integer, example: 2 }
+ *                 skipped: { type: integer, example: 117 }
+ *                 failed: { type: integer, example: 0 }
+ *                 stopped: { type: boolean, example: false }
+ *                 error:
+ *                   type: string
+ *                   description: Why the scan ended early, when it did
+ *       202:
+ *         description: The scan was started in the background
+ *       409:
+ *         description: A scan is already running, or setup is not complete
+ *       502:
+ *         description: Paperless cannot be reached
  *       401:
  *         description: Unauthorized - authentication required
  *         content:
@@ -1503,269 +1477,33 @@ router.post('/api/reset-documents', async (req: Req, res: Res) => {
  *                   example: "Error during document scan"
  */
 router.post('/api/scan/now', async (req: Req, res: Res) => {
-  const control = (global as typeof global & {
-    __tagvicoScanControl?: {
-      running: boolean;
-      stopRequested: boolean;
-      startedAt?: string | null;
-      source?: string | null;
-    };
-  }).__tagvicoScanControl;
-  if (control?.running) {
+  if (documentPipeline.scanControl.running) {
     return res.status(409).json({ error: 'A document scan is already running.' });
   }
-  if (control) {
-    control.running = true;
-    control.stopRequested = false;
-    control.startedAt = new Date().toISOString();
-    control.source = 'manual';
-  }
   try {
-    const isConfigured = await setupService.isConfigured();
-    if (!isConfigured) {
-      console.log('Setup not completed. Open /setup on the published Tagvico address, for example http://localhost:8080/setup with the documented Compose file.');
+    applySavedSettings();
+    if (!await setupService.isConfigured()) {
       return res.status(409).json({ error: 'Setup is not complete' });
     }
-
-    const userId = await paperlessService.getOwnUserID();
-    if (!userId) {
-      console.error('Failed to get own user ID. Abort scanning.');
-      return res.status(502).json({ error: 'Could not resolve the Paperless API user' });
+    if (!await paperlessService.getOwnUserID()) {
+      return res.status(502).json({ error: 'Paperless cannot be reached or did not accept the API token.' });
     }
-    
-    let [existingTags, documents, ownUserId, existingCorrespondentList, existingDocumentTypes] = await Promise.all([
-      paperlessService.getTags(),
-      paperlessService.getAllDocuments(),
-      paperlessService.getOwnUserID(),
-      paperlessService.listCorrespondentsNames(),
-      paperlessService.listDocumentTypesNames()
-    ]);
-
-    existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedItem) => correspondent.name);
-    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
-    const existingTagNames = existingTags.map((tag: NamedItem) => tag.name);
-
-    documents = await includeRequestedRescans(documents);
-    const result = {
-      visible: documents.length,
-      eligible: 0,
-      processed: 0,
-      stagedForReview: 0,
-      skipped: 0,
-      failed: 0,
-      stopped: false
-    };
-    for (const doc of documents) {
-      if (control?.stopRequested) {
-        result.stopped = true;
-        break;
-      }
-      if (
-        await documentModel.isDocumentProcessed(doc.id)
-        || await documentModel.isDocumentFailed(doc.id)
-        || await documentModel.isDocumentIgnored(doc.id)
-        || await reviewService.hasActiveSuggestion(doc.id)
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-      result.eligible += 1;
-      const outcome = await processAndSaveDocument(
-        doc,
-        existingTagNames,
-        existingCorrespondentList,
-        existingDocumentTypesList,
-        ownUserId
-      );
-      if (outcome === 'processed') result.processed += 1;
-      else if (outcome === 'staged') result.stagedForReview += 1;
-      else if (outcome === 'failed') result.failed += 1;
-      else result.skipped += 1;
+    const scan = documentPipeline.runScan('manual');
+    if (req.query.wait === 'false') {
+      // The result is stored for /api/processing-status.
+      scan.catch((error: unknown) => console.error('[ERROR] during manual document scan:', errorMessage(error)));
+      return res.status(202).json({ started: true });
     }
-    console.log('[INFO] Manual scan completed:', result);
-    return res.json(result);
+    const result = await scan;
+    return result
+      ? res.json(result)
+      : res.status(409).json({ error: 'A document scan is already running.' });
   } catch (error) {
-    console.error('[ERROR] during manual document scan:', error);
+    console.error('[ERROR] during manual document scan:', errorMessage(error));
+    if (error instanceof PublicError) return sendPaperlessError(res, error);
     return res.status(500).json({ error: 'Error during document scan' });
-  } finally {
-    if (control) {
-      control.running = false;
-      control.stopRequested = false;
-      control.startedAt = null;
-      control.source = null;
-    }
   }
 });
-
-async function processDocument(doc: DocumentData, existingTags: string[], existingCorrespondentList: string[], existingDocumentTypesList: string[], ownUserId: number, customPrompt: string | null = null) {
-  const isProcessed = await documentModel.isDocumentProcessed(doc.id);
-  if (isProcessed) return null;
-  if (await documentModel.isDocumentFailed(doc.id)) return null;
-  if (await documentModel.isDocumentIgnored(doc.id)) return null;
-  const reviewMode = reviewService.isReviewModeEnabled();
-  const reviewReservation = reviewMode
-    ? await reviewService.reserveSuggestion(doc, customPrompt ? 'webhook' : 'manual-scan')
-    : null;
-  if (reviewMode && !reviewReservation) return null;
-
-  await documentModel.setProcessingStatus(doc.id, doc.title, 'processing');
-  try {
-    const documentEditable = await paperlessService.getPermissionOfDocument(doc.id);
-    if (!documentEditable) {
-      console.log(`[DEBUG] Document belongs to: ${documentEditable}, skipping analysis`);
-      console.log(`[DEBUG] Document ${doc.id} not editable by Tagvico AI user, skipping analysis`);
-      if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, 'document is not editable');
-      return null;
-    }
-    console.log(`[DEBUG] Document ${doc.id} rights for AI User - processed`);
-
-    let [content, originalData] = await Promise.all([
-      paperlessService.getDocumentContent(doc.id),
-      paperlessService.getDocument(doc.id)
-    ]);
-
-    if (!content || content.length < config.minContentLength) {
-      console.log(`[DEBUG] Document ${doc.id} has insufficient OCR content, skipping analysis`);
-      await documentModel.setProcessingStatus(doc.id, doc.title, 'failed');
-      if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, 'insufficient OCR content');
-      return null;
-    }
-
-    if (content.length > 50000) content = content.substring(0, 50000);
-
-    const options: { restrictToExistingTags: boolean; restrictToExistingCorrespondents: boolean; externalApiData?: unknown } = {
-      restrictToExistingTags: config.restrictToExistingTags === 'yes',
-      restrictToExistingCorrespondents: config.restrictToExistingCorrespondents === 'yes'
-    };
-
-    if (config.externalApiConfig.enabled === 'yes') {
-      try {
-        const externalApiService = require('../services/externalApiService');
-        const externalData = await externalApiService.fetchData();
-        if (externalData !== null && externalData !== undefined) {
-          options.externalApiData = externalData;
-          console.log('[DEBUG] Retrieved external API data for prompt enrichment');
-        }
-      } catch (error) {
-        console.error('[ERROR] Failed to fetch external API data:', errorMessage(error));
-      }
-    }
-
-    const aiService = AIServiceFactory.getService();
-    const tagPolicy = tagGroupService.getConfig();
-    existingTags = tagPolicy.enabled ? tagPolicy.vocabulary : existingTags;
-    let analysis;
-    if (customPrompt) {
-      console.log('[DEBUG] Starting document analysis with custom prompt');
-      analysis = await aiService.analyzeDocument(content, existingTags, existingCorrespondentList, existingDocumentTypesList, doc.id, customPrompt, options);
-    } else {
-      analysis = await aiService.analyzeDocument(content, existingTags, existingCorrespondentList, existingDocumentTypesList, doc.id, null, options);
-    }
-    console.log('Response from AI service:', analysis);
-    if (analysis.error) throw new Error(`[ERROR] Document analysis failed: ${analysis.error}`);
-
-    if (reviewReservation) {
-      const suggestion = await reviewService.stageSuggestion(reviewReservation.id, {
-        doc,
-        analysis,
-        originalData,
-        content
-      });
-      if (!suggestion) throw new Error('Review reservation could not be staged');
-      await documentModel.setProcessingStatus(doc.id, doc.title, 'complete');
-      return { reviewSuggestion: suggestion };
-    }
-
-    await documentModel.setProcessingStatus(doc.id, doc.title, 'complete');
-    return { analysis, originalData, content };
-  } catch (error) {
-    if (reviewReservation) await reviewService.failSuggestion(reviewReservation.id, errorMessage(error));
-    throw error;
-  }
-}
-
-async function saveDocumentChanges(docId: number, updateData: DocumentUpdate, analysis: AnalysisData, originalData: DocumentData) {
-  await documentModel.saveOriginalSnapshot(docId, originalData);
-  const before = await paperlessService.getDocument(docId);
-  const after = await paperlessService.updateDocument(docId, { ...updateData });
-  if (!after) throw new Error(`Paperless-ngx rejected the metadata update for document ${docId}`);
-  const metrics = {
-    promptTokens: analysis.metrics.promptTokens || 0,
-    completionTokens: analysis.metrics.completionTokens || 0,
-    totalTokens: analysis.metrics.totalTokens || 0
-  };
-  const historySaved = historyService.addToHistory(
-    docId,
-    Array.isArray(after.tags) ? after.tags : updateData.tags || [],
-    after.title || updateData.title || null,
-    analysis.document.correspondent || null,
-    compareMetadata(before || {}, after || {}),
-    {
-      eventType: 'processed',
-      source: 'manual-scan',
-      metadata: after,
-      metrics
-    }
-  );
-  if (!historySaved) throw new Error(`Could not persist history for document ${docId}`);
-  const metricsSaved = await documentModel.addOpenAIMetrics(
-    docId,
-    metrics.promptTokens,
-    metrics.completionTokens,
-    metrics.totalTokens
-  );
-  if (!metricsSaved) throw new Error(`Could not persist token metrics for document ${docId}`);
-  await documentModel.addProcessedDocument(docId, after.title || updateData.title);
-}
-
-async function processAndSaveDocument(
-  doc: DocumentData,
-  existingTags: string[],
-  existingCorrespondents: string[],
-  existingDocumentTypes: string[],
-  ownUserId: number
-) {
-  for (let attempt = 1; attempt <= config.maxRetries; attempt += 1) {
-    try {
-      const result = await processDocument(doc, existingTags, existingCorrespondents, existingDocumentTypes, ownUserId);
-      if (!result || result.reviewSuggestion) {
-        await documentModel.completeRescanRequest(doc.id);
-        if (result?.reviewSuggestion) return 'staged';
-        return await documentModel.isDocumentFailed(doc.id) ? 'failed' : 'skipped';
-      }
-      const { analysis, originalData, content } = result;
-      const updateData = await buildUpdateData(analysis, doc, content);
-      await saveDocumentChanges(doc.id, updateData, analysis, originalData);
-      await documentModel.completeRescanRequest(doc.id);
-      return 'processed';
-    } catch (error) {
-      console.error(`[ERROR] processing document ${doc.id} (attempt ${attempt}/${config.maxRetries}):`, error);
-      if (attempt === config.maxRetries) {
-        await documentModel.addFailedDocument(doc.id, doc.title, 'ai_failed', 'ai', errorMessage(error));
-        await documentModel.setProcessingStatus(doc.id, doc.title, 'failed');
-        await documentModel.completeRescanRequest(doc.id);
-        return 'failed';
-      }
-    }
-  }
-  return 'failed';
-}
-
-async function includeRequestedRescans(documents: DocumentData[]) {
-  const merged = new Map(documents.map((document) => [Number(document.id), document]));
-  for (const request of await documentModel.getPendingRescanRequests(500)) {
-    const documentId = Number(request.document_id);
-    if (!Number.isInteger(documentId) || merged.has(documentId)) continue;
-    try {
-      const document = await paperlessService.getDocument(documentId);
-      if (document?.id) merged.set(documentId, document);
-      else await documentModel.completeRescanRequest(documentId);
-    } catch {
-      await documentModel.completeRescanRequest(documentId);
-    }
-  }
-  return [...merged.values()];
-}
 
 /**
  * @swagger
@@ -1864,27 +1602,9 @@ function persistWriteMode(payload: UnknownRecord, ensureDefault = false) {
   return ensureDefault ? reviewService.writeReviewConfig({}) : reviewService.loadReviewConfig();
 }
 
-function buildViewModel(config: UnknownRecord) {
-  return {
-    config,
-    providerCatalog: providerCatalogService.buildCatalog(config),
-    // Safe defaults so setup/settings EJS templates never hit a ReferenceError.
-    // Callers can override any of these via the render() options object.
-    success: null,
-    error: null,
-    settingsError: null
-  };
-}
-
 function resetRuntimeServices() {
   paperlessService.reset?.();
-  openaiService.reset?.();
-  ollamaService.reset?.();
-  azureService.reset?.();
-  anthropicService.reset?.();
-  codexService.reset?.();
-  copilotService.reset?.();
-  customService.reset?.();
+  providerRuntimeResolver.resetRuntimeServices();
 }
 
 async function provisionControlledTags() {
@@ -1950,23 +1670,23 @@ function buildConfigForSave(payload: Record<string, RequestValue>, options: Save
     OPENROUTER_BASE_URL: injectedEnvironmentValue('OPENROUTER_BASE_URL') || providerPayload.openrouterBaseUrl || currentConfig.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1',
     OPENROUTER_MODEL: providerPayload.provider === 'openrouter' ? providerPayload.selectedModel : currentConfig.OPENROUTER_MODEL || providerPayload.selectedModel,
     OPENAI_API_KEY: providerPayload.provider === 'openai' ? providerPayload.openaiApiKey : currentConfig.OPENAI_API_KEY || '',
-    OPENAI_MODEL: providerPayload.provider === 'openai' ? providerPayload.selectedModel : currentConfig.OPENAI_MODEL || 'gpt-6-luna',
-    ANTHROPIC_API_KEY: providerPayload.provider === 'anthropic' ? providerPayload.anthropicApiKey : currentConfig.ANTHROPIC_API_KEY || '',
-    ANTHROPIC_MODEL: providerPayload.provider === 'anthropic' ? providerPayload.selectedModel : currentConfig.ANTHROPIC_MODEL || 'claude-haiku-4-5',
+    OPENAI_MODEL: providerPayload.provider === 'openai' ? providerPayload.selectedModel : currentConfig.OPENAI_MODEL || getDefaultModel('openai'),
+    ANTHROPIC_API_KEY: currentConfig.ANTHROPIC_API_KEY || '',
+    ANTHROPIC_MODEL: currentConfig.ANTHROPIC_MODEL || '',
     CHATGPT_MODEL: providerPayload.provider === 'chatgpt' ? providerPayload.selectedModel : currentConfig.CHATGPT_MODEL || '',
-    CODEX_MODEL: providerPayload.provider === 'codex' ? providerPayload.selectedModel : currentConfig.CODEX_MODEL || 'gpt-5.4-mini',
+    CODEX_MODEL: providerPayload.provider === 'codex' ? providerPayload.selectedModel : currentConfig.CODEX_MODEL || getDefaultModel('codex'),
     AI_PROCESSING_MODE: ['standard', 'flex', 'batch'].includes(String(payload.aiProcessingMode)) ? String(payload.aiProcessingMode) : (currentConfig.AI_PROCESSING_MODE || 'standard'),
     OLLAMA_API_URL: providerPayload.ollamaUrl || currentConfig.OLLAMA_API_URL || 'http://localhost:11434',
     OLLAMA_API_KEY: providerPayload.provider === 'ollama' ? providerPayload.ollamaApiKey : currentConfig.OLLAMA_API_KEY || '',
-    OLLAMA_MODEL: providerPayload.provider === 'ollama' ? providerPayload.selectedModel : currentConfig.OLLAMA_MODEL || 'llama3.2',
+    OLLAMA_MODEL: providerPayload.provider === 'ollama' ? providerPayload.selectedModel : currentConfig.OLLAMA_MODEL || getDefaultModel('ollama'),
     OLLAMA_CLOUD_API_KEY: providerPayload.provider === 'ollama-cloud' ? providerPayload.ollamaCloudApiKey : currentConfig.OLLAMA_CLOUD_API_KEY || '',
     OLLAMA_CLOUD_API_URL: providerPayload.ollamaCloudUrl || currentConfig.OLLAMA_CLOUD_API_URL || 'https://ollama.com',
-    OLLAMA_CLOUD_MODEL: providerPayload.provider === 'ollama-cloud' ? providerPayload.selectedModel : currentConfig.OLLAMA_CLOUD_MODEL || 'gpt-oss:20b-cloud',
+    OLLAMA_CLOUD_MODEL: providerPayload.provider === 'ollama-cloud' ? providerPayload.selectedModel : currentConfig.OLLAMA_CLOUD_MODEL || getDefaultModel('ollama-cloud'),
     OPENCODE_API_KEY: providerPayload.provider === 'opencode' ? providerPayload.opencodeApiKey : currentConfig.OPENCODE_API_KEY || '',
-    OPENCODE_BASE_URL: providerPayload.opencodeBaseUrl || currentConfig.OPENCODE_BASE_URL || 'https://opencode.ai/zen/go/v1',
-    OPENCODE_MODEL: providerPayload.provider === 'opencode' ? providerPayload.selectedModel : currentConfig.OPENCODE_MODEL || 'deepseek-v4-flash',
+    OPENCODE_BASE_URL: providerPayload.opencodeBaseUrl || currentConfig.OPENCODE_BASE_URL || OPENCODE_BASE_URL,
+    OPENCODE_MODEL: providerPayload.provider === 'opencode' ? providerPayload.selectedModel : currentConfig.OPENCODE_MODEL || getDefaultModel('opencode'),
     COPILOT_GITHUB_TOKEN: providerPayload.provider === 'copilot' ? providerPayload.copilotGitHubToken : currentConfig.COPILOT_GITHUB_TOKEN || '',
-    COPILOT_MODEL: providerPayload.provider === 'copilot' ? providerPayload.selectedModel : currentConfig.COPILOT_MODEL || 'gpt-5.4-mini',
+    COPILOT_MODEL: providerPayload.provider === 'copilot' ? providerPayload.selectedModel : currentConfig.COPILOT_MODEL || getDefaultModel('copilot'),
     COMPATIBLE_BASE_URL: providerPayload.compatibleBaseUrl || currentConfig.COMPATIBLE_BASE_URL || '',
     COMPATIBLE_API_KEY: providerPayload.compatibleApiKey || currentConfig.COMPATIBLE_API_KEY || '',
     COMPATIBLE_MODEL: providerPayload.provider === 'compatible' ? providerPayload.selectedModel : currentConfig.COMPATIBLE_MODEL || '',
@@ -2116,6 +1836,11 @@ router.get('/setup', async (req: Req, res: Res) => {
  *                     type: string
  *                   description: Array of tag names assigned to the document
  *                   example: ["Invoice", "ACME Corp", "2023"]
+ *                 connection:
+ *                   type: string
+ *                   description: The Paperless connection this came from. Every change of the document has to send it back, here or as the X-Tagvico-Connection header.
+ *       400:
+ *         description: The id is not a document id
  *       401:
  *         description: Unauthorized - user not authenticated
  *         headers:
@@ -2129,57 +1854,46 @@ router.get('/setup', async (req: Req, res: Res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
- *       500:
- *         description: Server error or Paperless connection error
+ *       502:
+ *         description: Paperless did not answer, or not with the names of all tags and the correspondent
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
 router.get('/manual/preview/:id', async (req: Req, res: Res) => {
+  const documentId = normalizeDocumentId(req.params.id);
+  if (!documentId) return res.status(400).json({ error: 'Document id must be a positive integer' });
   try {
-    const documentId = req.params.id;
-    console.log('Fetching content for document:', documentId);
-    
-    const response = await fetch(
-      `${process.env.PAPERLESS_API_URL}/documents/${documentId}/`,
-      {
-        headers: {
-          'Authorization': `Token ${process.env.PAPERLESS_API_TOKEN}`,
-          Accept: PAPERLESS_ACCEPT
-        }
-      }
-    );
-    
-    if (!response.ok) {
-      throw new Error(`Failed to fetch document content: ${response.status} ${response.statusText}`);
-    }
-
-    const document = await response.json();
-    //map the tags to their names
-    document.tags = await Promise.all(document.tags.map(async (tag: number) => {
-      const tagName = await paperlessService.getTagTextFromId(tag);
-      return tagName;
-    }
-    ));
+    const document = await paperlessService.getDocument(documentId);
+    const tagIds: number[] = document.tags || [];
+    const names = new Map<number, string>(tagIds.length
+      ? (await paperlessService.getTags({ throwOnError: true })).map((tag: NamedItem) => [Number(tag.id), tag.name])
+      : []);
+    // The page saves the whole list, so a name that is missing here would take
+    // the tag off the document.
+    const unknown = tagIds.filter((id) => !names.has(Number(id)));
+    if (unknown.length) throw new PublicError(`Paperless did not return the name of tag ${unknown.join(', ')}. Load the document again.`, 502);
     const correspondent = document.correspondent
       ? await paperlessService.getCorrespondentNameById(document.correspondent)
       : null;
-    const owner = document.owner ? { id: document.owner } : null;
+    if (document.correspondent && !correspondent) throw new PublicError('Paperless did not return the correspondent. Load the document again.', 502);
 
+    const tags = tagIds.map((id) => names.get(Number(id)));
     res.json({
       content: document.content,
       title: document.title,
       id: document.id,
-      tags: document.tags,
+      tags,
       correspondent,
       documentType: document.document_type || null,
-      owner,
-      originalDocument: document
+      owner: document.owner ? { id: document.owner } : null,
+      connection: connectionId(),
+      originalDocument: { ...document, tags }
     });
   } catch (error) {
-    console.error('Content fetch error:', error);
-    res.status(500).json({ error: `Error fetching document content: ${errorMessage(error)}` });
+    console.error('[ERROR] Manual preview:', errorMessage(error));
+    return sendPaperlessError(res, error);
   }
 });
 
@@ -2291,8 +2005,8 @@ router.get('/manual/options', async (_req: Req, res: Res) => {
  *               $ref: '#/components/schemas/Error'
  */
 router.get('/manual/tags', async (req: Req, res: Res) => {
-  const getTags = await paperlessService.getTags();
-  res.json(getTags);
+  try { res.json(await paperlessService.getTags({ throwOnError: true })); }
+  catch (error) { sendPaperlessError(res, error); }
 });
 
 /**
@@ -2336,8 +2050,8 @@ router.get('/manual/tags', async (req: Req, res: Res) => {
  *               $ref: '#/components/schemas/Error'
  */
 router.get('/manual/documents', async (req: Req, res: Res) => {
-  const getDocuments = await paperlessService.getDocuments();
-  res.json(getDocuments);
+  try { res.json(await paperlessService.getDocuments()); }
+  catch (error) { sendPaperlessError(res, error); }
 });
 
 router.get('/api/provider-catalog', async (req: Req, res: Res) => {
@@ -2423,6 +2137,11 @@ async function probePaperlessInstance(baseUrl: string, timeout = 2500, token = '
         authenticated: false,
         error: `This Paperless-ngx instance does not support REST API version ${PAPERLESS_API_VERSION}. Tagvico requires Paperless-ngx ${MINIMUM_PAPERLESS_VERSION} or newer.`
       };
+    }
+
+    const refusedHost = describeRefusedHost(response.status, response.data, url);
+    if (refusedHost) {
+      return { url, ok: false, status: 400, version, apiVersion, requiresAuth: false, authenticated: false, error: refusedHost };
     }
 
     // Signal 1 + 4: header fingerprint or JSON resource listing.
@@ -2787,72 +2506,34 @@ router.get('/api/tagsCount', async (req: Req, res: Res) => {
   res.json(tags);
 });
 
-const documentQueue: DocumentData[] = [];
-let isProcessing = false;
-
-function extractDocumentId(url: string) {
-  const match = url.match(/\/documents\/(\d+)\//);
-  if (match && match[1]) {
-    return parseInt(match[1], 10);
-  }
-  throw new Error('Could not extract document ID from URL');
+async function processingStatus() {
+  const { running, startedAt, source, last } = documentPipeline.scanControl;
+  return { ...await documentModel.getCurrentProcessingStatus(), scan: { running, startedAt, source, last } };
 }
 
-async function processQueue(customPrompt?: string) {
-  if (customPrompt) {
-    console.log('Using custom prompt:', customPrompt);
-  }
+/** The document a webhook is about: a Paperless link, or the plain id. */
+function webhookDocumentId(body: Record<string, unknown>): number | null {
+  const fromUrl = /\/documents\/(\d+)(?:[/?#]|$)/.exec(String(body.url || ''))?.[1];
+  const id = Number(fromUrl ?? body.document_id);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
 
-  if (isProcessing || documentQueue.length === 0) return;
-  
-  isProcessing = true;
-  
-  try {
-    const isConfigured = await setupService.isConfigured();
-    if (!isConfigured) {
-      console.log('Setup not completed. Open /setup on the published Tagvico address, for example http://localhost:8080/setup with the documented Compose file.');
-      return;
-    }
-
-    const userId = await paperlessService.getOwnUserID();
-    if (!userId) {
-      console.error('Failed to get own user ID. Abort scanning.');
-      return;
-    }
-
-    const [existingTags, existingCorrespondentList, existingDocumentTypes, ownUserId] = await Promise.all([
-      paperlessService.getTags(),
-      paperlessService.listCorrespondentsNames(),
-      paperlessService.listDocumentTypesNames(),
-      paperlessService.getOwnUserID()
-    ]);
-
-    const existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
-
-    while (documentQueue.length > 0) {
-      const doc = documentQueue.shift();
-      if (!doc) continue;
-      
-      try {
-        const result = await processDocument(doc, existingTags, existingCorrespondentList, existingDocumentTypesList, ownUserId, customPrompt);
-        if (!result) continue;
-        if (result.reviewSuggestion) continue;
-
-        const { analysis, originalData, content } = result;
-        const updateData = await buildUpdateData(analysis, doc, content);
-        await saveDocumentChanges(doc.id, updateData, analysis, originalData);
-      } catch (error) {
-        console.error(`[ERROR] Failed to process document ${doc.id}:`, error);
-      }
-    }
-  } catch (error) {
-    console.error('[ERROR] Error during queue processing:', error);
-  } finally {
-    isProcessing = false;
-    
-    if (documentQueue.length > 0) {
-      processQueue();
-    }
+/**
+ * A link names its Paperless. Its own address and the one Tagvico uses often
+ * differ, so this only counts after somebody connected a different Paperless.
+ */
+function assertOwnLink(url: unknown): void {
+  const addressOf = (text: string) => {
+    try {
+      const { protocol, host, pathname } = new URL(text);
+      return /^https?:$/.test(protocol) ? `${host}${pathname.replace(/\/documents\/.*$/, '').replace(/\/+$/, '')}` : null;
+    } catch { return null; }
+  };
+  const address = addressOf(String(url || ''));
+  if (address === null || lastSwitch() === null) return;
+  const own = [currentArchive(), runtimeEnvironmentValue('PAPERLESS_PUBLIC_URL')].map(addressOf);
+  if (!own.includes(address)) {
+    throw new PublicError(`This document is in ${address}, but Tagvico is connected to ${own[0]}. If both are the same Paperless, enter its public address in Settings, Paperless.`, 409);
   }
 }
 
@@ -2860,14 +2541,14 @@ async function processQueue(customPrompt?: string) {
  * @swagger
  * /api/webhook/document:
  *   post:
- *     summary: Webhook for document updates
+ *     summary: Analyze a document as soon as Paperless has it
  *     description: |
- *       Processes incoming webhook notifications from Paperless-ngx about document
- *       changes, additions, or deletions. The webhook allows Tagvico AI to respond
- *       to document changes in real-time.
- *       
- *       When a new document is added or updated in Paperless-ngx, this endpoint can
- *       trigger automatic AI processing for metadata extraction.
+ *       For a Paperless-ngx workflow with a webhook action, for example on
+ *       "Document added". The document is queued and the answer comes at once.
+ *       It follows the same rules as a scan: in "Review first" mode the result
+ *       waits for approval.
+ *
+ *       Paperless repeats a webhook that is answered with an error.
  *     tags:
  *       - Documents
  *       - API
@@ -2880,114 +2561,70 @@ async function processQueue(customPrompt?: string) {
  *         application/json:
  *           schema:
  *             type: object
- *             required:
- *               - event_type
- *               - document_id
  *             properties:
- *               event_type:
+ *               url:
  *                 type: string
- *                 description: Type of event that occurred
- *                 enum: ["added", "updated", "deleted"]
- *                 example: "added"
+ *                 description: Link to the document. Paperless fills in {{doc_url}}.
+ *                 example: "https://paperless.example.com/documents/123/"
  *               document_id:
  *                 type: integer
- *                 description: ID of the affected document
+ *                 description: The document id, when there is no url
  *                 example: 123
- *               document_info:
- *                 type: object
- *                 description: Additional information about the document (optional)
- *                 properties:
- *                   title:
- *                     type: string
- *                     example: "Invoice"
+ *               prompt:
+ *                 type: string
+ *                 description: Instructions for this document only, instead of the saved prompt
  *     responses:
- *       200:
- *         description: Webhook processed successfully
+ *       202:
+ *         description: Document accepted for processing
  *         content:
  *           application/json:
  *             schema:
  *               type: object
  *               properties:
- *                 success:
- *                   type: boolean
- *                   example: true
  *                 message:
  *                   type: string
- *                   example: "Document event processed"
- *                 processing_queued:
- *                   type: boolean
- *                   description: Whether AI processing was queued for this document
- *                   example: true
+ *                   example: "Document accepted for processing"
+ *                 documentId:
+ *                   type: integer
+ *                   example: 123
+ *                 queuePosition:
+ *                   type: integer
+ *                   example: 1
  *       400:
- *         description: Invalid webhook payload
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 success:
- *                   type: boolean
- *                   example: false
- *                 error:
- *                   type: string
- *                   example: "Missing required fields: event_type, document_id"
+ *         description: The request names no document
  *       401:
- *         description: Unauthorized - invalid or missing API key
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 error:
- *                   type: string
- *                   example: "Unauthorized: Invalid API key"
- *       500:
- *         description: Server error processing webhook
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/Error'
+ *         description: |
+ *           Invalid or missing API key. After a person connected a different
+ *           Paperless, the key from before is refused.
+ *       404:
+ *         description: Paperless has no document with this id
+ *       409:
+ *         description: |
+ *           Setup is not complete, or a person has to say first which Paperless
+ *           is connected, or the url is not one of the connected Paperless
+ *       502:
+ *         description: Paperless cannot be reached
  */
 router.post('/api/webhook/document', async (req: Req, res: Res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const documentId = webhookDocumentId(body);
+  if (!documentId) {
+    return res.status(400).json({ error: 'Send the document as "url" (https://paperless.example.com/documents/123/) or as "document_id".' });
+  }
+  if (!await setupService.isConfigured()) return res.status(409).json({ error: 'Setup is not complete' });
   try {
-    const { url, prompt } = req.body;
-    let usePrompt = false;
-    if (!url) {
-      return res.status(400).send('Missing document URL');
-    }
-    
-    try {
-      const documentId = extractDocumentId(String(url));
-      const document = await paperlessService.getDocument(documentId);
-      
-      if (!document) {
-        return res.status(404).send(`Document with ID ${documentId} not found`);
-      }
-      
-      documentQueue.push(document);
-      if (prompt) {
-        usePrompt = true;
-        console.log('[DEBUG] Using custom prompt:', prompt);
-        await processQueue(String(prompt));
-      } else {
-        await processQueue();
-      }
-      
-      
-      res.status(202).send({
-        message: 'Document accepted for processing',
-        documentId: documentId,
-        queuePosition: documentQueue.length
-      });
-      
-    } catch (error) {
-      console.error('[ERROR] Failed to extract document ID or fetch document:', error);
-      return res.status(200).send('Invalid document URL format');
-    }
-    
+    assertOwnLink(body.url);
+    const document = await paperlessService.getDocument(documentId);
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    const queuePosition = documentPipeline.enqueueWebhookDocument({ id: documentId, title: document.title }, prompt || null);
+    return res.status(202).json({ message: 'Document accepted for processing', documentId, queuePosition });
   } catch (error) {
-    console.error('[ERROR] Error in webhook endpoint:', error);
-    res.status(200).send('Internal server error');
+    if ((error as { response?: { status?: number } })?.response?.status === 404) {
+      return res.status(404).json({ error: `Paperless has no document ${documentId}` });
+    }
+    console.error(`[ERROR] Webhook for document ${documentId}:`, errorMessage(error));
+    if (error instanceof PublicError) return sendPaperlessError(res, error);
+    return res.status(502).json({ error: 'Paperless cannot be reached or did not accept the API token.' });
   }
 });
 
@@ -3038,7 +2675,7 @@ async function loadDashboardSummary() {
     correspondentCount,
     documentCount,
     processedDocumentCount,
-    metrics,
+    tokens,
     processingTimeStats,
     tokenDistribution,
     documentTypes
@@ -3047,16 +2684,13 @@ async function loadDashboardSummary() {
     paperlessService.getCorrespondentCount(),
     paperlessService.getDocumentCount(),
     documentModel.getProcessedDocumentsCount(),
-    documentModel.getMetrics() as Promise<TokenMetric[]>,
+    documentModel.getTokenTotals(),
     documentModel.getProcessingTimeStats(),
     documentModel.getTokenDistribution(),
     documentModel.getDocumentTypeStats()
   ]);
 
-  const averagePromptTokens = metrics.length > 0 ? Math.round(metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.promptTokens, 0) / metrics.length) : 0;
-  const averageCompletionTokens = metrics.length > 0 ? Math.round(metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.completionTokens, 0) / metrics.length) : 0;
-  const averageTotalTokens = metrics.length > 0 ? Math.round(metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.totalTokens, 0) / metrics.length) : 0;
-  const tokensOverall = metrics.length > 0 ? metrics.reduce((acc: number, cur: TokenMetric) => acc + cur.totalTokens, 0) : 0;
+  const average = (sum: number) => tokens.count ? Math.round(sum / tokens.count) : 0;
 
   const paperless_data = {
     tagCount,
@@ -3068,11 +2702,11 @@ async function loadDashboardSummary() {
     documentTypes
   };
   const openai_data = {
-    averagePromptTokens,
-    averageCompletionTokens,
-    averageTotalTokens,
-    tokensOverall,
-    metricCount: metrics.length,
+    averagePromptTokens: average(tokens.prompt),
+    averageCompletionTokens: average(tokens.completion),
+    averageTotalTokens: average(tokens.total),
+    tokensOverall: tokens.total,
+    metricCount: tokens.count,
     model: configFile.aiModel,
     provider: configFile.aiProvider
   };
@@ -3083,7 +2717,7 @@ router.get('/api/dashboard', async (_req: Req, res: Res) => {
   try {
     const [summary, processing] = await Promise.all([
       loadDashboardSummary(),
-      documentModel.getCurrentProcessingStatus()
+      processingStatus()
     ]);
     res.json({
       summary,
@@ -3392,9 +3026,12 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *                   type: string
  *                 example: ["Invoice", "Finance", "Acme Corp"]
  *               id:
+ *                 type: integer
+ *                 description: The Paperless document the text belongs to. Its ignore tags are checked first, and the token usage is recorded for it.
+ *                 example: 123
+ *               connection:
  *                 type: string
- *                 description: Optional document ID for tracking metrics
- *                 example: "doc_123"
+ *                 description: Required, here or as the X-Tagvico-Connection header. The `connection` that /manual/preview answered with. Without it, or when Tagvico uses another Paperless now, the answer is 409.
  *     responses:
  *       200:
  *         description: Document analysis results
@@ -3403,24 +3040,13 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *             schema:
  *               type: object
  *               properties:
- *                 correspondent:
- *                   type: string
- *                   description: Detected correspondent name
- *                   example: "Acme Corp"
- *                 title:
- *                   type: string
- *                   description: Suggested document title
- *                   example: "Acme Corp Invoice - August 2023"
- *                 tags:
- *                   type: array
- *                   description: Suggested tags for the document
- *                   items:
- *                     type: string
- *                   example: ["Invoice", "Finance"]
- *                 documentType:
- *                   type: string
- *                   description: Detected document type
- *                   example: "Invoice"
+ *                 document:
+ *                   type: object
+ *                   description: Suggested title, tags, correspondent, document_type, document_date, language, custom_fields and confidence
+ *                   example: { "title": "Acme Corp Invoice - August 2023", "tags": ["Invoice"], "correspondent": "Acme Corp" }
+ *                 truncated:
+ *                   type: boolean
+ *                   description: True when the text was cut to the token limit
  *                 metrics:
  *                   type: object
  *                   description: Token usage metrics (when using OpenAI)
@@ -3440,53 +3066,54 @@ router.get('/debug/correspondents', async (req: Req, res: Res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
- *       500:
- *         description: Server error or AI provider not configured
+ *       404:
+ *         description: Paperless does not have a document with this id
+ *       409:
+ *         description: The document has an ignore tag, or the Paperless address changed since the preview. The text is not sent to an AI provider.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       502:
+ *         description: The AI provider or Paperless did not answer. The text names the reason without repeating the request.
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/manual/analyze', express.json(), async (req: Req, res: Res) => {
+  const { content, id } = req.body;
+  if (!content || typeof content !== 'string') {
+    return res.status(400).json({ error: 'Valid content string is required' });
+  }
+  if (id && !normalizeDocumentId(id)) return res.status(400).json({ error: 'Invalid document id' });
   try {
-    const { content, existingTags, id } = req.body;
-    let existingCorrespondentList = await paperlessService.listCorrespondentsNames();
-    existingCorrespondentList = existingCorrespondentList.map((correspondent: NamedItem) => correspondent.name);
-    let existingTagsList = await paperlessService.listTagNames();
-    existingTagsList = existingTagsList.map((tags: NamedItem) => tags.name);
-    let existingDocumentTypes = await paperlessService.listDocumentTypesNames();
-    let existingDocumentTypesList = existingDocumentTypes.map((docType: NamedItem) => docType.name);
-    
-    if (!content || typeof content !== 'string') {
-      console.log('Invalid content received:', content);
-      return res.status(400).json({ error: 'Valid content string is required' });
+    const analysis = await forModel(async () => {
+      const names = async (list: Promise<NamedItem[]>) => (await list).map(({ name }) => name);
+      const [tags, correspondents, documentTypes] = await Promise.all([
+        names(paperlessService.getTags({ throwOnError: true })),
+        names(paperlessService.listCorrespondentsNames({ throwOnError: true })),
+        names(paperlessService.listDocumentTypesNames({ throwOnError: true }))
+      ]);
+      // Last before the model: refuses a document that has an ignore tag now.
+      if (id) await paperlessService.getDocument(id as number, 'id,tags');
+      return AIServiceFactory.getService().analyzeDocument(content, tags, correspondents, documentTypes, id || []);
+    });
+    if (analysis.error) {
+      console.error(`[ERROR] Manual analysis of document ${Number(id) || 'without id'}:`, analysis.error);
+      return res.status(502).json({ error: analysis.error });
     }
 
-    const aiService = AIServiceFactory.getService();
-    if (!aiService || typeof aiService.analyzeDocument !== 'function') {
-      return res.status(500).json({ error: 'AI provider not configured' });
+    if (id && analysis.metrics) {
+      const { promptTokens, completionTokens, totalTokens } = analysis.metrics;
+      await documentModel.addOpenAIMetrics(id, promptTokens, completionTokens, totalTokens);
     }
-
-    const analyzeDocument = await aiService.analyzeDocument(content, existingTagsList, existingCorrespondentList, existingDocumentTypesList, id || []);
-
-    // Persist token metrics when the active provider reports them (OpenAI/OpenRouter compatible).
-    if (id && analyzeDocument && analyzeDocument.metrics) {
-      try {
-        await documentModel.addOpenAIMetrics(
-          id,
-          analyzeDocument.metrics.promptTokens,
-          analyzeDocument.metrics.completionTokens,
-          analyzeDocument.metrics.totalTokens
-        );
-      } catch (metricsError) {
-        console.warn('Could not persist token metrics:', errorMessage(metricsError));
-      }
-    }
-
-    return res.json(analyzeDocument);
+    // Only what the page shows: a provider's answer object is never passed on whole.
+    const { document, metrics, truncated } = analysis;
+    return res.json({ document, metrics, truncated });
   } catch (error) {
-    console.error('Analysis error:', error);
-    return res.status(500).json({ error: errorMessage(error) });
+    console.error('[ERROR] Manual analysis:', errorMessage(error));
+    return sendPaperlessError(res, error);
   }
 });
 
@@ -3502,7 +3129,8 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *       This endpoint handles the translation between tag names and IDs, and manages the creation of
  *       new tags or correspondents if they don't exist in the system.
  *       
- *       The endpoint also removes any unused tags from the document to keep the metadata clean.
+ *       The given tags replace the tags of the document. A field that is left out stays as it is,
+ *       and an empty correspondent or document type clears it.
  *     tags:
  *       - Documents
  *       - API
@@ -3529,6 +3157,9 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *                     - type: number
  *                     - type: string
  *                 example: ["Invoice", 42, "Finance"]
+ *               connection:
+ *                 type: string
+ *                 description: Required, here or as the X-Tagvico-Connection header. The `connection` of the preview these values come from. Without it, or when Tagvico uses another Paperless now, the answer is 409.
  *               correspondent:
  *                 type: string
  *                 description: Correspondent name to assign to the document
@@ -3563,66 +3194,26 @@ router.post('/manual/playground', protectApiRoute, retiredApiRoute('Playground m
  *                   items:
  *                     type: string
  *                   example: ["Failed to create tag: Invalid tag name"]
- *       500:
- *         description: Server error
+ *       409:
+ *         description: Tagvico uses another Paperless than the one in `connection`
+ *       502:
+ *         description: Paperless did not answer or did not accept the change
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/manual/updateDocument', express.json(), async (req: Req, res: Res) => {
+  const { saveManualUpdate, ManualUpdateError } = require('../services/manualDocumentUpdate');
   try {
-    const { documentId, correspondent, title, documentType, ownerId } = req.body;
-    let tags: Array<string | number> = Array.isArray(req.body.tags) ? req.body.tags as Array<string | number> : [];
-    console.log("TITLE: ", title);
-    // Convert all tags to names if they are IDs
-    tags = await Promise.all(tags.map(async (tag: string | number) => {
-      console.log('Processing tag:', tag);
-      if (!isNaN(Number(tag))) {
-        const tagName = await paperlessService.getTagTextFromId(Number(tag));
-        console.log('Converted tag ID:', tag, 'to name:', tagName);
-        return tagName;
-      }
-      return tag;
-    }));
-
-    // Filter out any null or undefined tags
-    tags = tags.filter((tag: string | number) => tag != null);
-
-    // Process new tags to get their IDs
-    const { tagIds, errors } = await paperlessService.processTags(tags);
-    if (errors.length > 0) {
-      return res.status(400).json({ errors });
-    }
-
-    // Process correspondent if provided
-    const correspondentData = correspondent ? await paperlessService.getOrCreateCorrespondent(correspondent) : null;
-    const documentTypeData = documentType ? await paperlessService.getOrCreateDocumentType(documentType) : null;
-
-
-    await paperlessService.removeUnusedTagsFromDocument(documentId, tagIds);
-    
-    // Then update with new tags (this will only add new ones since we already removed unused ones)
-    const updateData = {
-      tags: tagIds,
-      correspondent: correspondentData ? correspondentData.id : null,
-      title: title ? title : null,
-      document_type: documentTypeData ? documentTypeData.id : null,
-      owner: ownerId ? Number(ownerId) : null
-    };
-
-    if(updateData.tags === null && updateData.correspondent === null && updateData.title === null) {
-      return res.status(400).json({ error: 'No changes provided' });
-    }
-    const updateDocument = await paperlessService.updateDocument(documentId, updateData);
-    
-    // Mark document as processed
-    await documentModel.addProcessedDocument(documentId, updateData.title);
-
-    res.json(updateDocument);
+    res.json(await saveManualUpdate(req.body));
   } catch (error) {
-    console.error('Update error:', error);
-    res.status(500).json({ error: errorMessage(error) });
+    if (error instanceof ManualUpdateError) {
+      const { status, errors, message } = error as Error & { status: number; errors?: unknown[] };
+      return res.status(status).json({ error: message, ...(errors ? { errors } : {}) });
+    }
+    console.error('Update error:', errorMessage(error));
+    sendPaperlessError(res, error);
   }
 });
 
@@ -3763,7 +3354,7 @@ router.get('/api/health', async (req: Req, res: Res) => {
  *               aiProvider:
  *                 type: string
  *                 description: Selected AI provider for document analysis
- *                 enum: ["openai", "ollama", "custom", "azure"]
+ *                 enum: ["openrouter", "openai", "chatgpt", "ollama", "ollama-cloud", "opencode", "copilot", "compatible", "codex", "typesafe"]
  *                 example: "openai"
  *               openaiKey:
  *                 type: string
@@ -3960,77 +3551,14 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
     }
 
     const { 
-      paperlessUrl, 
-      paperlessToken,
-      paperlessUsername,
-      aiProvider,
-      openaiKey,
-      openaiModel,
-      ollamaUrl,
-      ollamaModel,
-      scanInterval,
-      systemPrompt,
-      showTags,
-      tokenLimit,
-      responseTokens,
-      tags,
-      aiProcessedTag,
-      aiTagName,
-      usePromptTags,
-      promptTags,
       username,
       password,
-      useExistingData,
-      customApiKey,
-      customBaseUrl,
-      customModel,
-      activateTagging,
-      activateCorrespondents,
-      activateDocumentType,
-      activateTitle,
       activateCustomFields,
-      customFields,
-      disableAutomaticProcessing,
-      azureEndpoint,
-      azureApiKey,
-      azureDeploymentName,
-      azureApiVersion
+      customFields
     } = req.body;
 
-    // Log setup request with sensitive data redacted
-    const sensitiveKeys = [
-      'paperlessToken',
-      'PAPERLESS_API_TOKEN',
-      'openaiKey',
-      'OPENAI_API_KEY',
-      'openrouterApiKey',
-      'OPENROUTER_API_KEY',
-      'ollamaApiKey',
-      'OLLAMA_API_KEY',
-      'ollamaCloudApiKey',
-      'OLLAMA_CLOUD_API_KEY',
-      'opencodeApiKey',
-      'OPENCODE_API_KEY',
-      'copilotGitHubToken',
-      'COPILOT_GITHUB_TOKEN',
-      'compatibleApiKey',
-      'COMPATIBLE_API_KEY',
-      'customApiKey',
-      'CUSTOM_API_KEY',
-      'anthropicApiKey',
-      'ANTHROPIC_API_KEY',
-      'azureApiKey',
-      'AZURE_API_KEY',
-      'password',
-      'confirmPassword'
-    ];
-    const redactedBody = Object.fromEntries(
-      Object.entries(req.body).map(([key, value]) => [
-      key,
-      sensitiveKeys.includes(key) ? '******' : value
-      ])
-    );
-    console.log('Setup request received:', redactedBody);
+    // Names only: the values contain keys and passwords.
+    console.log('Setup request received with:', Object.keys(req.body).join(', '));
 
     const effectiveSetupConfig = setupService.effectiveConfig(buildConfigForSave(req.body));
     const effectivePaperlessUrl = String(effectiveSetupConfig.PAPERLESS_API_URL || '')
@@ -4069,7 +3597,7 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
     }
 
     // Process custom fields if enabled
-    let processedCustomFields = [];
+    const processedCustomFields = [];
     if (customFields && activateCustomFields) {
       try {
         const parsedFields = typeof customFields === 'string' 
@@ -4207,18 +3735,6 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
           error: 'OpenAI-compatible connection failed. Please check base URL, key, and model.'
         });
       }
-    } else if (effectiveProvider === 'azure') {
-      const isValid = await setupService.validateAzureConfig(
-        effectiveSetupConfig.AZURE_API_KEY,
-        effectiveSetupConfig.AZURE_ENDPOINT,
-        effectiveSetupConfig.AZURE_DEPLOYMENT_NAME,
-        effectiveSetupConfig.AZURE_API_VERSION
-      );
-      if (!isValid) {
-        return res.status(400).json({
-          error: 'Azure connection failed. Please check URL, API key, deployment name, and API version.'
-        });
-      }
     }
 
     const config = buildConfigForSave(req.body, {
@@ -4237,7 +3753,7 @@ router.post('/setup', setupLimiter, express.json(), async (req: Req, res: Res) =
     // The selected write mode takes effect on the next scan without a restart.
     persistWriteMode(req.body, true);
 
-    const hashedPassword = await bcrypt.hash(password, 15);
+    const hashedPassword = await hashPassword(password);
     const ownerCreated = await documentModel.addUser(username, hashedPassword);
     if (!ownerCreated) {
       throw new Error('Could not create the owner account. Initial setup remains open for retry.');
@@ -4339,8 +3855,7 @@ router.post('/settings', retiredApiRoute('Legacy settings writes are retired. Us
  */
 router.get('/api/processing-status', async (req: Req, res: Res) => {
   try {
-      const status = await documentModel.getCurrentProcessingStatus();
-      res.json(status);
+      res.json(await processingStatus());
   } catch (error) {
       res.status(500).json({ error: 'Failed to fetch processing status' });
   }
@@ -4367,9 +3882,7 @@ router.get('/dashboard/doc/:id', async (req: Req, res: Res) => {
   }
   try {
     // Redirect to paperless-ngx and show detail page of the document (for example https://paperless.example.com/documents/887/details)
-    const paperlessUrl = process.env.PAPERLESS_API_URL;
-    const paperlessUrlWithoutApi = (paperlessUrl || '').replace('/api', '');
-    const redirectUrl = `${paperlessUrlWithoutApi}/documents/${docId}/details`;
+    const redirectUrl = `${currentArchive()}/documents/${docId}/details`;
     console.log('Redirecting to Paperless-ngx URL:', redirectUrl);
     res.redirect(redirectUrl);
   } catch (error) {
@@ -4379,8 +3892,8 @@ router.get('/dashboard/doc/:id', async (req: Req, res: Res) => {
 });
 
 router.post('/api/scan/stop', async (req: Req, res: Res) => {
-  const control = (global as typeof global & { __tagvicoScanControl?: { running: boolean; stopRequested: boolean } }).__tagvicoScanControl;
-  if (!control?.running) return res.status(409).json({ error: 'No scan is running' });
+  const control = documentPipeline.scanControl;
+  if (!control.running) return res.status(409).json({ error: 'No scan is running' });
   control.stopRequested = true;
   res.json({ success: true, message: 'The scan will stop before the next document' });
 });
@@ -4398,9 +3911,12 @@ router.get('/api/ocr/queue', async (req: Req, res: Res) => {
 router.post('/api/ocr/queue', express.json(), async (req: Req, res: Res) => {
   const documentId = Number(req.body?.documentId);
   if (!Number.isInteger(documentId) || documentId <= 0) return res.status(400).json({ error: 'A valid documentId is required' });
-  const document = await paperlessService.getDocument(documentId);
-  await documentModel.addToOcrQueue(documentId, document?.title, 'manual');
-  res.status(201).json({ success: true });
+  try {
+    const document = await paperlessService.getDocument(documentId, 'id,title,tags');
+    await assertMayProcess(document);
+    await documentModel.addToOcrQueue(documentId, document?.title, 'manual');
+    res.status(201).json({ success: true });
+  } catch (error) { sendPaperlessError(res, error); }
 });
 
 router.delete('/api/ocr/queue/:id', async (req: Req, res: Res) => {
@@ -4507,18 +4023,21 @@ router.post('/api/history/:id/restore', async (req: Req, res: Res) => {
   // Restoration must replace metadata exactly. The normal update path merges
   // tags and preserves an existing correspondent, which is correct for new AI
   // suggestions but would leave Tagvico-created values behind during restore.
-  const restored = await paperlessService.patchDocument(documentId, update);
-  if (!restored?.ok) return res.status(502).json({ error: restored?.error || 'Paperless-ngx rejected the restore' });
+  // A person asked for it, so it also works on a document with an ignore tag.
+  let restored: { before: Record<string, unknown>; after: Record<string, unknown> };
+  try { restored = await paperlessService.changeDocument(documentId, () => paperlessService.writable(update), { evenIfExcluded: true }); }
+  catch (error) { return sendPaperlessError(res, error); }
+  const { before, after } = restored;
   historyService.addToHistory(
     documentId,
-    Array.isArray(restored.after?.tags) ? restored.after.tags : update.tags || [],
-    String(restored.after?.title || update.title || `Document ${documentId}`),
-    String(restored.after?.correspondent || update.correspondent || ''),
-    restored.diff || [],
+    after.tags || [],
+    String(after.title || `Document ${documentId}`),
+    String(after.correspondent || ''),
+    compareMetadata(before, after),
     {
       eventType: 'restored',
       source: 'history',
-      metadata: restored.after || update
+      metadata: after
     }
   );
   res.json({ success: true });
@@ -4597,24 +4116,11 @@ router.post('/api/compatible/models', allowDuringSetup, express.json({ limit: '8
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       return res.status(400).json({ success: false, error: 'Base URL must use HTTP or HTTPS.' });
     }
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 7000);
-    try {
-      const response = await fetch(`${baseUrl}/models`, {
-        headers: req.body?.apiKey ? { Authorization: `Bearer ${String(req.body.apiKey)}` } : {},
-        signal: controller.signal
-      });
-      if (!response.ok) throw new Error(`Endpoint returned HTTP ${response.status}`);
-      const payload = await response.json() as { data?: unknown[]; models?: unknown[] };
-      const entries = Array.isArray(payload.data) ? payload.data : Array.isArray(payload.models) ? payload.models : [];
-      const models = entries.slice(0, 500).map((entry: any) => ({
-        id: String(entry?.id || entry?.model || ''),
-        name: String(entry?.name || entry?.display_name || entry?.id || entry?.model || '')
-      })).filter((entry) => entry.id);
-      res.json({ success: true, models });
-    } finally {
-      clearTimeout(timeout);
-    }
+    const models = await providerRegistry.discoverOpenAIModels(providerRegistry.getProviderDefinition('compatible'), {
+      COMPATIBLE_BASE_URL: baseUrl,
+      COMPATIBLE_API_KEY: String(req.body?.apiKey || '')
+    });
+    res.json({ success: true, models: models.map(({ id, name }: { id: string; name: string }) => ({ id, name })) });
   } catch (error) {
     res.status(502).json({ success: false, error: errorMessage(error) || 'Could not load models from compatible endpoint' });
   }
@@ -4721,8 +4227,8 @@ router.post('/api/tag-groups', express.json(), async (req: Req, res: Res) => {
 router.get('/api/tags/unmanaged', async (req: Req, res: Res) => {
   try {
     const managed = new Set(tagGroupService.getConfig().vocabulary.map(tagGroupService.normalizeTag));
-    const tags = (await paperlessService.getTags()).filter((tag: NamedItem) => !managed.has(tagGroupService.normalizeTag(tag.name)));
-    res.json({ tags });
+    const tags = (await paperlessService.getTags({ throwOnError: true })).filter((tag: NamedItem) => !managed.has(tagGroupService.normalizeTag(tag.name)));
+    res.json({ tags, connection: connectionId() });
   } catch (error) { res.status(502).json({ error: errorMessage(error) }); }
 });
 
@@ -4731,7 +4237,7 @@ router.post('/api/tags/unmanaged/cleanup', express.json(), async (req: Req, res:
   const results = [];
   for (const id of Array.isArray(req.body.ids) ? req.body.ids : []) {
     try {
-      const current = (await paperlessService.getTags()).find((tag: NamedItem & { document_count?: number }) => Number(tag.id) === Number(id));
+      const current = await paperlessService.getTag(Number(id));
       if (!current) throw new Error('Tag no longer exists');
       if (managed.has(tagGroupService.normalizeTag(current.name))) throw new Error('Tag is managed');
       if (Number(current.document_count || 0) !== 0) throw new Error('Tag is assigned to documents');
@@ -4744,7 +4250,7 @@ router.post('/api/tags/unmanaged/cleanup', express.json(), async (req: Req, res:
 
 router.get('/api/tag-exceptions', async (req: Req, res: Res) => {
   const rows = tagExceptionService.list(String(req.query.status || 'pending'));
-  const tagNames = new Map<number, string>((await paperlessService.getTags()).map((tag: NamedItem) => [Number(tag.id), tag.name]));
+  const tagNames = new Map<number, string>((await paperlessService.cachedTags()).map((tag: NamedItem) => [Number(tag.id), tag.name]));
   const valid = new Set(tagGroupService.getConfig().vocabulary.map(tagGroupService.normalizeTag));
   const enriched = await Promise.all(rows.map(async (row: UnknownRecord) => {
     try {
@@ -4770,6 +4276,8 @@ router.post('/api/tag-exceptions/:id/approve', express.json(), async (req: Req, 
     const group = policy.groups.find((item: { id: string; enabled: boolean; tags: string[] }) => item.id === String(req.body.groupId || ''));
     if (!group) return res.status(400).json({ error: 'A valid destination group is required' });
     if (!group.enabled) return res.status(400).json({ error: 'The destination group must be enabled' });
+    const document = await paperlessService.getDocument(exception.document_id);
+    await assertMayProcess(document);
     group.tags = tagGroupService.cleanTags([...group.tags, exception.suggested_name]);
     await setupService.saveTagPolicy({ TAG_GROUPS_JSON: JSON.stringify(policy.groups) });
     resetRuntimeServices();
@@ -4778,23 +4286,25 @@ router.post('/api/tag-exceptions/:id/approve', express.json(), async (req: Req, 
     const tag = await paperlessService.findExistingTag(exception.suggested_name) || await paperlessService.createTagSafely(exception.suggested_name);
     let applied = false;
     if (tagExceptionService.assignmentCount(exception.document_id) < policy.maximum) {
-      const updated = await paperlessService.updateDocument(exception.document_id, { tags: [tag.id] });
-      if (!updated) throw new Error('Paperless rejected the document tag update');
-      tagExceptionService.recordAssignments(exception.document_id, [exception.suggested_name], [tag.id]);
+      await paperlessService.changeDocument(exception.document_id, (current: Record<string, unknown>) => paperlessService.addSuggested(current, { tags: [tag.id] }));
+      tagExceptionService.recordAssignments(exception.document_id, [{ name: exception.suggested_name, id: tag.id }]);
       applied = true;
     }
     tagExceptionService.resolve(exception.id, 'approved', group.id);
     res.json({ success: true, tag, applied });
-  } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
+  } catch (error) { sendPaperlessError(res, error); }
 });
 
 router.get('/api/reconciliation/preview', async (req: Req, res: Res) => {
-  const documentIds = await reconciliationService.preview();
-  res.json({ count: documentIds.length, documentIds });
+  try {
+    const documentIds = await reconciliationService.preview();
+    res.json({ count: documentIds.length, documentIds });
+  } catch (error) { sendPaperlessError(res, error); }
 });
 
 router.post('/api/reconciliation/run', async (req: Req, res: Res) => {
-  res.json(await reconciliationService.run());
+  try { res.json(await reconciliationService.run()); }
+  catch (error) { sendPaperlessError(res, error); }
 });
 
 router.post('/api/mfa/setup', async (req: Req, res: Res) => {
@@ -4818,7 +4328,7 @@ router.post('/api/mfa/verify', express.json(), async (req: Req, res: Res) => {
 router.post('/api/mfa/disable', express.json(), async (req: Req, res: Res) => {
   const username = req.user?.username;
   const user = await documentModel.getUser(username);
-  if (!user || !await bcrypt.compare(String(req.body?.password || ''), user.password)) return res.status(403).json({ error: 'Current password is invalid' });
+  if (!user || !await passwordMatches(req.body?.password, user.password)) return res.status(403).json({ error: 'Current password is invalid' });
   await documentModel.setUserMfaSettings(username, false);
   res.json({ success: true });
 });

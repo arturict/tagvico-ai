@@ -1,6 +1,6 @@
 const jwt = require('../services/jwtCompat');
-const config = require('../config/config');
 const { getJwtSecret } = require('../services/authSecret');
+const { isValidApiKey } = require('../services/apiKey');
 
 // JWT secret key - should be moved to environment variables
 const JWT_SECRET = getJwtSecret();
@@ -24,7 +24,7 @@ const authenticateJWT = (req: AuthRequest, res: AuthResponse, next: Next) => {
   const token = req.cookies.jwt || (typeof authorization === 'string' ? authorization.split(' ')[1] : undefined);
   const apiKey = req.headers['x-api-key'];
 
-  if (apiKey && apiKey === process.env.API_KEY) {
+  if (isValidApiKey(apiKey)) {
     req.user = { apiKey: true };
     return next();
   }
@@ -47,7 +47,7 @@ const isAuthenticated = (req: AuthRequest, res: AuthResponse, next: Next) => {
   const token = req.cookies.jwt || (typeof authorization === 'string' ? authorization.split(' ')[1] : undefined);
   const apiKey = req.headers['x-api-key'];
 
-  if (apiKey && apiKey === process.env.API_KEY) {
+  if (isValidApiKey(apiKey)) {
     req.user = { apiKey: true };
     return next();
   }

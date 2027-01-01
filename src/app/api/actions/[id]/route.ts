@@ -1,10 +1,10 @@
 import { revalidatePath } from 'next/cache';
-import { assertCanMutateWorkspace, assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser } from '@/lib/server/auth';
+import { assertCanMutateWorkspace, assertSameOrigin, apiError, ApiError, readJsonBody, requireApiUser, changesRecords, readsRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
-const sync = require('../../../../../services/actionSyncService') as typeof import('../../../../../services/actionSyncService');
+import * as sync from '@root/services/actionSyncService';
 
-export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+export const GET = readsRecords(async (_request: Request, { params }: { params: Promise<{ id: string }> }) => {
   try {
     const user = await requireApiUser();
     const workspace = workspaceFor(user);
@@ -15,9 +15,9 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   } catch (error) {
     return apiError(error);
   }
-}
+});
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
+export const PATCH = changesRecords(async (request: Request, { params }: { params: Promise<{ id: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -39,4 +39,4 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   } catch (error) {
     return apiError(error);
   }
-}
+});

@@ -1,17 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
+const { createHash, generateKeyPairSync, sign } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const authModule = require('../dist/services/chatgptPlanAuthService');
 const planModule = require('../dist/services/chatgptPlanService');
+const { forModel } = require('../dist/services/modelGate');
 const { resolveDataDirectory } = require('../dist/services/dataDirectory');
 const providerRegistry = require('../dist/services/providerRegistry');
 
 const auth = authModule.default;
 const CLIENT_ID = 'oaiapp_test123';
-const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key', alg: 'RS256', use: 'sig' };
 
 function idToken(claims) {
@@ -21,7 +22,7 @@ function idToken(claims) {
     iss: 'https://auth.openai.com', aud: CLIENT_ID, sub: 'user-1', email: 'reader@example.com',
     iat: now, exp: now + 3600, ...claims
   })).toString('base64url');
-  const signature = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url');
+  const signature = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url');
   return `${header}.${payload}.${signature}`;
 }
 
@@ -33,7 +34,7 @@ function sse(events) {
 
 const calls = [];
 let nonce = '';
-let tokenResponses = [];
+const tokenResponses = [];
 let responsesReply = () => sse([]);
 const originalFetch = global.fetch;
 
@@ -119,7 +120,7 @@ test('completing sign-in exchanges the code with PKCE and stores owner-only cred
   assert.equal(exchange.body.grant_type, 'authorization_code');
   assert.equal(exchange.body.client_id, CLIENT_ID);
   assert.equal(exchange.body.resource, 'https://api.openai.com/v1');
-  const challenge = crypto.createHash('sha256').update(exchange.body.code_verifier).digest('base64url');
+  const challenge = createHash('sha256').update(exchange.body.code_verifier).digest('base64url');
   assert.equal(challenge, url.searchParams.get('code_challenge'));
 
   const file = path.join(resolveDataDirectory(), 'chatgpt', 'auth.json');
@@ -143,11 +144,11 @@ test('filing requests follow the plan-usage Responses contract and read the stre
     sent = body;
     return sse([
       { type: 'response.output_text.delta', delta: '{"title":"Rechnung August",' },
-      { type: 'response.output_text.delta', delta: '"correspondent":"Swisscom","tags":["Rechnung"],"document_type":"Invoice","document_date":"2026-08-04","language":"de","owner":null,"custom_fields":{},"confidence":{"title":0.9,"correspondent":0.95,"tags":0.9,"document_type":0.9,"custom_fields":1,"owner":1}}' },
+      { type: 'response.output_text.delta', delta: '"correspondent":"Swisscom","tags":["Rechnung"],"document_type":"Invoice","document_date":"2026-08-04","language":"de","owner":null,"custom_fields":{},"confidence":{"title":0.9,"correspondent":0.95,"tags":0.9,"document_type":0.9,"document_date":0.9,"custom_fields":1,"owner":1}}' },
       { type: 'response.completed', response: { usage: { input_tokens: 120, output_tokens: 40, total_tokens: 160 } } }
     ]);
   };
-  const result = await planModule.default.analyzeDocument('Swisscom Rechnung', ['Rechnung'], ['Swisscom'], ['Invoice']);
+  const result = await forModel(() => planModule.default.analyzeDocument('Swisscom Rechnung', ['Rechnung'], ['Swisscom'], ['Invoice']));
   assert.equal(result.error, undefined);
   assert.equal(result.document.correspondent, 'Swisscom');
   assert.deepEqual(result.metrics, { promptTokens: 120, completionTokens: 40, totalTokens: 160 });
@@ -166,11 +167,11 @@ test('a usage limit stops the request with a pointer to ChatGPT usage settings',
     { type: 'response.output_text.delta', delta: 'partial' },
     { type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'limit' } } }
   ]);
-  await assert.rejects(planModule.default.generateText('hi'), /usage limit.*chatgpt\.com\/settings\/usage/);
+  await assert.rejects(forModel(() => planModule.default.generateText('hi')), /usage limit.*chatgpt\.com\/settings\/usage/);
   responsesReply = () => new Response(': keep-alive\n\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n', {
     headers: { 'Content-Type': 'text/event-stream' }
   });
-  await assert.rejects(planModule.default.generateText('hi'), /ended before it completed/);
+  await assert.rejects(forModel(() => planModule.default.generateText('hi')), /ended before it completed/);
 });
 
 test('model discovery lists only models the plan marks for display', async () => {
@@ -183,7 +184,7 @@ test('model discovery lists only models the plan marks for display', async () =>
   }
 });
 
-test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered only when they answer', async () => {
+test('unlisted GPT-6 Luna, 6.1 Terra and 6.2 Sol are checked once a week and offered only when they answer', async () => {
   const cacheFile = path.join(resolveDataDirectory(), 'chatgpt', 'models.json');
   fs.rmSync(cacheFile, { force: true });
   const previousFetch = global.fetch;
@@ -204,27 +205,27 @@ test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered o
     : Response.json({ error: { code: 'model_not_found', message: 'unknown model' } }, { status: 404 });
   const offered = async () => (await planModule.default.listModels()).map((model) => [model.id, model.isDefault]);
   try {
-    const before = { luna: probes('gpt-6-luna'), sol: probes('gpt-6-sol'), sol61: probes('gpt-6.1-sol') };
-    responsesReply = answers(['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol']);
+    const before = { luna: probes('gpt-6-luna'), terra: probes('gpt-6.1-terra'), sol62: probes('gpt-6.2-sol') };
+    responsesReply = answers(['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol']);
     assert.deepEqual(await offered(), [
-      ['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6-sol', false], ['gpt-6.1-sol', false]
+      ['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6.1-terra', false], ['gpt-6.2-sol', false]
     ]);
     const names = (await planModule.default.listModels()).map((model) => model.name);
-    assert.deepEqual([names[0], names[3], names[4]], ['GPT-6 Luna', 'GPT-6 Sol', 'GPT-6.1 Sol']);
+    assert.deepEqual([names[0], names[3], names[4]], ['GPT-6 Luna', 'GPT-6.1 Terra', 'GPT-6.2 Sol']);
     assert.deepEqual(
-      [probes('gpt-6-luna') - before.luna, probes('gpt-6-sol') - before.sol, probes('gpt-6.1-sol') - before.sol61],
+      [probes('gpt-6-luna') - before.luna, probes('gpt-6.1-terra') - before.terra, probes('gpt-6.2-sol') - before.sol62],
       [1, 1, 1],
       'each candidate is checked once and then served from the cache'
     );
     const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))['reader@example.com'];
     assert.equal(cache.ok, true, 'the top-level result stays GPT-6 Luna for older readers');
-    assert.deepEqual(Object.keys(cache.models).sort(), ['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol']);
+    assert.deepEqual(Object.keys(cache.models).sort(), ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol']);
 
     // A cache written before the candidate list only knew GPT-6 Luna.
     fs.writeFileSync(cacheFile, JSON.stringify({ 'reader@example.com': { ok: true, checkedAt: Date.now() } }));
     const lunaBefore = probes('gpt-6-luna');
-    responsesReply = answers(['gpt-6-sol']);
-    assert.deepEqual(await offered(), [['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6-sol', false]]);
+    responsesReply = answers(['gpt-6.1-terra']);
+    assert.deepEqual(await offered(), [['gpt-6-luna', true], ['gpt-6-astra', false], ['gpt-5.6-luna', false], ['gpt-6.1-terra', false]]);
     assert.equal(probes('gpt-6-luna'), lunaBefore, 'a legacy Luna result is still honoured');
 
     // An expired result is checked again.
@@ -233,10 +234,10 @@ test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered o
     assert.deepEqual(await offered(), [['gpt-6-astra', false], ['gpt-5.6-luna', true]]);
     assert.equal(probes('gpt-6-luna'), lunaBefore + 1);
 
-    // Only the model that answers is added, and Luna stays the default over a working Sol.
+    // Only the model that answers is added, and Luna stays the default over a working larger model.
     fs.rmSync(cacheFile, { force: true });
-    responsesReply = answers(['gpt-6.1-sol']);
-    assert.deepEqual(await offered(), [['gpt-6-astra', false], ['gpt-5.6-luna', true], ['gpt-6.1-sol', false]]);
+    responsesReply = answers(['gpt-6.2-sol']);
+    assert.deepEqual(await offered(), [['gpt-6-astra', false], ['gpt-5.6-luna', true], ['gpt-6.2-sol', false]]);
   } finally {
     global.fetch = previousFetch;
     responsesReply = previousReply;
@@ -245,7 +246,8 @@ test('unlisted GPT-6 Luna, Sol and 6.1 Sol are checked once a week and offered o
 });
 
 test('chat requests are rewritten to the plan contract and signed with the plan token', async () => {
-  const { chatgptPlanFetch } = require('../dist/services/chatgptPlanFetch');
+  const planFetch = require('../dist/services/chatgptPlanFetch').chatgptPlanFetch;
+  const chatgptPlanFetch = (...request) => forModel(() => planFetch(...request));
   const previousAccessToken = auth.accessToken;
   const previousReply = responsesReply;
   const tokens = [];

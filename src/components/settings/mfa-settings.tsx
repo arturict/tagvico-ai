@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { InlineStatus } from './inline-status';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type Status = {
   kind: 'neutral' | 'loading' | 'success' | 'error';
@@ -9,7 +10,7 @@ type Status = {
 } | null;
 
 async function request(url: string, body?: Record<string, unknown>) {
-  const response = await fetch(url, {
+  const response = await apiFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined

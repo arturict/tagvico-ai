@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
 
 /**
  * Settings are saved by the web process into the shared data directory's .env.
@@ -51,33 +52,30 @@ export async function reconcile(): Promise<void> {
       // until the next restart.
       require('./paperlessService').reset();
     }
-    // Provider clients capture the key and address they were created with.
-    // Dropping them is cheap and makes a saved provider change take effect now.
-    const providerServices: Array<() => { reset?: () => void }> = [
-      () => require('./openaiService'),
-      () => require('./ollamaService'),
-      () => require('./customService'),
-      () => require('./azureService'),
-      () => require('./anthropicService'),
-      () => require('./typesafeService')
-    ];
-    for (const load of providerServices) {
-      try {
-        load().reset?.();
-      } catch (error) {
-        console.warn('[Settings] Could not refresh a provider client:', error instanceof Error ? error.message : String(error));
-      }
-    }
+    require('./providerRuntimeResolver').resetRuntimeServices();
     for (const listener of listeners) {
       try {
         await listener();
       } catch (error) {
-        console.warn('[Settings] Could not apply saved settings:', error instanceof Error ? error.message : String(error));
+        console.warn('[Settings] Could not apply saved settings:', errorMessage(error));
       }
     }
   } finally {
     running = false;
   }
+}
+
+/**
+ * Applies settings saved since the last look right now. A scan calls this
+ * first: someone who switches to "Review first" and starts a scan at once must
+ * not get automatic writes because the next poll is still a second away.
+ */
+export function applySavedSettings(): void {
+  const next = signature();
+  if (next === lastSignature) return;
+  lastSignature = next;
+  // The configuration is reloaded before the first await; bots may take longer.
+  void reconcile();
 }
 
 /** Starts watching once; later calls only add the listener. */
@@ -86,12 +84,7 @@ export function onSettingsChange(listener: Listener): () => void {
   if (!timer) {
     lastSignature = signature();
     paperlessSignature = currentPaperlessSignature();
-    timer = setInterval(() => {
-      const next = signature();
-      if (next === lastSignature) return;
-      lastSignature = next;
-      void reconcile();
-    }, POLL_INTERVAL_MS);
+    timer = setInterval(applySavedSettings, POLL_INTERVAL_MS);
     timer.unref?.();
   }
   return () => {
@@ -103,6 +96,6 @@ export function onSettingsChange(listener: Listener): () => void {
   };
 }
 
-const settingsRuntimeSync = { onSettingsChange, reconcile };
+const settingsRuntimeSync = { applySavedSettings, onSettingsChange, reconcile };
 export default settingsRuntimeSync;
 module.exports = settingsRuntimeSync;

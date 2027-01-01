@@ -1,7 +1,10 @@
 import axios from 'axios';
-import { decryptSecret } from './secretBox';
+import { decryptSecret, encryptSecret } from './secretBox';
+import { connectionState } from './paperlessConnection';
+import { isRetiredPaperlessToken } from './retiredCredentials';
 import channelStatusService, {
   CHANNEL_ENVIRONMENT,
+  TOKEN_FIELDS,
   externalIdPattern,
   type ChannelId,
   type ChannelStatus
@@ -201,10 +204,11 @@ function buildUsers(
     if (!memberName) throw new ChannelSettingsError('Choose a person from this household.', `allowed.${index}.memberId`);
     // Keep an entry that was configured outside the UI (custom Paperless
     // address or token) untouched as long as it still points at the same person.
-    if (previous && entryMemberId(previous) === memberId && String(previous.householdId ?? previous.household_id ?? '') === householdId) {
-      return previous;
-    }
+    const samePerson = previous && entryMemberId(previous) === memberId && String(previous.householdId ?? previous.household_id ?? '') === householdId;
+    if (samePerson && channelStatusService.allowlistTokens(JSON.stringify([previous])).length) return previous;
     const credential = memberCredential(householdId, memberId);
+    // After a change of the Paperless an entry waits for the person's new token.
+    if (samePerson && !credential) return previous;
     if (!credential) {
       throw new ChannelSettingsError(
         `${memberName} needs a Paperless token first. Add one under People & security.`,
@@ -324,6 +328,42 @@ export async function refreshMemberCredentials(householdId: string, memberId: st
   if (Object.keys(patch).length) await setupService.savePartialConfig(patch);
 }
 
+/**
+ * Both allowlists without the Paperless tokens of an earlier Paperless. The
+ * people stay on them, and refreshMemberCredentials() adds their new tokens.
+ */
+export function withoutRetiredTokens(): Record<string, string> {
+  const patch: Record<string, string> = {};
+  for (const channel of ['telegram', 'discord'] as const) {
+    if (lockedKeys(channel).includes('allowed')) continue;
+    let changed = false;
+    const next = rawUsers(channel).map((entry) => {
+      const retired = TOKEN_FIELDS.filter((field) => isRetiredPaperlessToken(String(entry[field] ?? '').trim()));
+      if (!retired.length) return entry;
+      changed = true;
+      return Object.fromEntries(Object.entries(entry).filter(([key]) => !(retired as string[]).includes(key)));
+    });
+    if (changed) patch[CHANNEL_ENVIRONMENT[channel].users] = JSON.stringify(next);
+  }
+  return patch;
+}
+
+/**
+ * For a bot that starts: the token of an allowlist entry becomes the one of its
+ * profile, but only while the records belong to the connected Paperless. A
+ * token of an earlier Paperless never comes back. Then the profile's own counts.
+ */
+export function linkMemberToken(user: { householdId?: string; memberId?: string; paperlessToken: string }): void {
+  const { householdId, memberId } = user;
+  if (!householdId || !memberId) return;
+  if (!isRetiredPaperlessToken(user.paperlessToken)) {
+    if (connectionState().status === 'ok') actionCenter.setPaperlessToken(householdId, memberId, encryptSecret(user.paperlessToken));
+    return;
+  }
+  const credential = memberCredential(householdId, memberId);
+  if (credential) user.paperlessToken = credential.token;
+}
+
 /** Removes a profile from every allowlist, used when a profile is deleted. */
 export async function removeMemberFromChannels(householdId: string, memberId: string): Promise<void> {
   const patch: Record<string, string> = {};
@@ -377,6 +417,8 @@ const channelSettingsService = {
   updateChannelSettings,
   refreshMemberCredentials,
   refreshInstallationCredentials,
+  withoutRetiredTokens,
+  linkMemberToken,
   removeMemberFromChannels,
   testChannel
 };

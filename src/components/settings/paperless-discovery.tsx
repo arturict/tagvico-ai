@@ -3,6 +3,7 @@
 import { Radar, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { InlineStatus } from './inline-status';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type DiscoveredInstance = {
   url: string;
@@ -39,7 +40,7 @@ export function PaperlessDiscovery({
     setScanning(true);
     setError('');
     try {
-      const response = await fetch(endpoint, {
+      const response = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hint: baseUrl })

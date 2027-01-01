@@ -3,16 +3,14 @@ import {
   apiError,
   ApiError,
   readJsonBody,
-  requireApiUser
+  requireApiUser,
+  changesRecords
 } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
 export const dynamic = 'force-dynamic';
 
-export async function PATCH(
-  request: Request,
-  { params }: { params: Promise<{ sessionId: string }> }
-) {
+export const PATCH = changesRecords(async (request: Request, { params }: { params: Promise<{ sessionId: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -26,12 +24,9 @@ export async function PATCH(
   } catch (error) {
     return apiError(error);
   }
-}
+});
 
-export async function DELETE(
-  request: Request,
-  { params }: { params: Promise<{ sessionId: string }> }
-) {
+export const DELETE = changesRecords(async (request: Request, { params }: { params: Promise<{ sessionId: string }> }) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -42,4 +37,4 @@ export async function DELETE(
   } catch (error) {
     return apiError(error);
   }
-}
+});

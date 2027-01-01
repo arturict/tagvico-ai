@@ -32,6 +32,8 @@ const documents = new Map([
 const tags = [];
 const customFields = [];
 let groundedDocumentReads = 0;
+let filingRequests = 0;
+let refuseFiling = false;
 
 const readBody = async (request) => {
   const chunks = [];
@@ -58,6 +60,7 @@ const server = http.createServer(async (request, response) => {
       tags,
       customFields,
       groundedDocumentReads,
+      filingRequests,
       releaseDocumentId,
       releaseActionDocumentId
     });
@@ -73,6 +76,10 @@ const server = http.createServer(async (request, response) => {
     releaseDocumentId = documentId;
     releaseActionDocumentId = actionDocumentId;
     return json(response, 200, { releaseDocumentId, releaseActionDocumentId });
+  }
+  if (path === '/__release/filing' && request.method === 'POST') {
+    refuseFiling = Boolean((await readBody(request)).refuse);
+    return json(response, 200, { refuseFiling });
   }
   if ((path === '/' || path === '/api/' || path === '/api') && request.headers.authorization === 'Token release-paperless-token') {
     return json(response, 200, { paperless_version: 'release-fixture' });
@@ -109,6 +116,34 @@ const server = http.createServer(async (request, response) => {
           finish_reason: 'tool_calls'
         }],
         usage: { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 }
+      });
+    }
+    if (!body.stream && JSON.stringify(body.messages || []).includes('Confidence scoring:')) {
+      if (refuseFiling) return json(response, 401, { error: { message: 'Incorrect API key provided.', type: 'invalid_request_error' } });
+      filingRequests += 1;
+      return json(response, 200, {
+        id: 'chatcmpl-release-filing',
+        object: 'chat.completion',
+        created: 0,
+        model: body.model || 'release-mock',
+        choices: [{
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({
+              title: 'Filed by the release fixture',
+              tags: ['Release invoice'],
+              correspondent: 'Synthetic Energy Ltd',
+              document_type: 'Synthetic invoice',
+              document_date: '2026-03-04',
+              language: 'en',
+              custom_fields: { 0: { field_name: 'Release amount', value: 'EUR 1.234,50' } },
+              confidence: { title: 0.9, tags: 0.9, correspondent: 0.9, document_type: 0.9, custom_fields: 0.9, owner: 0.1 }
+            })
+          },
+          finish_reason: 'stop'
+        }],
+        usage: { prompt_tokens: 900, completion_tokens: 90, total_tokens: 990 }
       });
     }
     const requestsProposal = JSON.stringify(body.messages || []).includes('Prepare a follow-up action');

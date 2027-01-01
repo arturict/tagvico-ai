@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDataDirectory } from './dataDirectory';
+import { PublicError } from './safeError';
 
 const ISSUER = 'https://auth.openai.com';
 const AUTHORIZE_ENDPOINT = `${ISSUER}/api/accounts/authorize`;
@@ -30,9 +31,9 @@ const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const LOCK_STALE_MS = 60_000;
 const CLOCK_TOLERANCE_S = 5;
 
-export class ChatGPTPlanError extends Error {
-  constructor(readonly code: string, message: string, readonly status?: number) {
-    super(message);
+export class ChatGPTPlanError extends PublicError {
+  constructor(readonly code: string, message: string, status?: number) {
+    super(message, status);
     this.name = 'ChatGPTPlanError';
   }
 }

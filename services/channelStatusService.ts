@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDataDirectory } from './dataDirectory';
 import { runtimeEnvironmentValue } from './runtimeEnvironment';
+import { errorText as errorMessage } from './safeError';
 
 /**
  * Truthful state of the Telegram and Discord bots.
@@ -27,6 +28,9 @@ export interface ChannelStatus {
   allowedCount: number;
   checkedAt: string | null;
 }
+
+/** Where an allowlist entry may hold the person's Paperless token. */
+export const TOKEN_FIELDS = ['paperlessToken', 'paperless_token', 'token'] as const;
 
 export type ChannelStatuses = Record<ChannelId, ChannelStatus>;
 
@@ -118,6 +122,17 @@ export function parseAllowlist(channel: ChannelId, usersJson: string): AllowedEn
   return result;
 }
 
+/** Every Paperless token in a saved allowlist, in any of the formats the bots accept. */
+export function allowlistTokens(usersJson: string): string[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(usersJson || '[]'); } catch { return []; }
+  if (!parsed || typeof parsed !== 'object') return [];
+  return Object.values(parsed)
+    .flatMap((entry) => entry && typeof entry === 'object' ? TOKEN_FIELDS.map((field) => (entry as Record<string, unknown>)[field]) : [entry])
+    .map((token) => typeof token === 'string' ? token.trim() : '')
+    .filter(Boolean);
+}
+
 export interface ChannelConfiguration {
   enabled: boolean;
   tokenConfigured: boolean;
@@ -135,8 +150,10 @@ export function readChannelConfiguration(channel: ChannelId): ChannelConfigurati
   const users = runtimeEnvironmentValue(keys.users) || '[]';
   const home = keys.home ? runtimeEnvironmentValue(keys.home) : '';
   const reminders = runtimeEnvironmentValue(keys.reminders);
+  // A running bot keeps the Paperless address it started with.
+  const paperless = runtimeEnvironmentValue('PAPERLESS_API_URL');
   const fingerprint = crypto.createHash('sha256')
-    .update(JSON.stringify([enabled, token, users, home, reminders]))
+    .update(JSON.stringify([enabled, token, users, home, reminders, paperless]))
     .digest('hex')
     .slice(0, 20);
   return {
@@ -184,7 +201,7 @@ export function reportChannel(
     fs.writeFileSync(temporary, JSON.stringify(reports), { mode: 0o600 });
     fs.renameSync(temporary, reportPath());
   } catch (error) {
-    console.warn('[Channels] Could not record channel status:', error instanceof Error ? error.message : String(error));
+    console.warn('[Channels] Could not record channel status:', errorMessage(error));
   }
 }
 
@@ -263,6 +280,8 @@ const channelStatusService = {
   isTruthy,
   externalIdPattern,
   parseAllowlist,
+  allowlistTokens,
+  TOKEN_FIELDS,
   readChannelConfiguration,
   reportChannel,
   clearChannelReport,

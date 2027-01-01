@@ -1,5 +1,5 @@
 'use strict';
-/* eslint-disable @typescript-eslint/no-require-imports */
+ 
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,7 +18,11 @@ function loadTypeScriptModule(relativePath) {
     }
   }).outputText;
   const loaded = { exports: {} };
-  Function('require', 'module', 'exports', output)(require, loaded, loaded.exports);
+  const load = (name) => {
+    const alias = Object.entries({ '@/': 'src/', '@root/': '' }).find(([prefix]) => name.startsWith(prefix));
+    return alias ? loadTypeScriptModule(`${alias[1]}${name.slice(alias[0].length)}.ts`) : require(name);
+  };
+  Function('require', 'module', 'exports', output)(load, loaded, loaded.exports);
   return loaded.exports;
 }
 

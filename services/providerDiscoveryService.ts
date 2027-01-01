@@ -2,6 +2,7 @@ import type { ModelDescriptor } from '../contracts/provider';
 import chatgptPlanService from './chatgptPlanService';
 import codexAuthService from './codexAuthService';
 import copilotService from './copilotService';
+import { acceptsNoReasoning } from './openaiModelParameters';
 import providerRegistry from './providerRegistry';
 
 type Environment = Record<string, string | undefined>;
@@ -25,7 +26,10 @@ async function discoverChatGPTModels(): Promise<ModelDescriptor[]> {
   const models = await chatgptPlanService.listModels();
   return providerRegistry.normalizeModels(models.map((model) => ({
     ...model,
-    options: providerRegistry.normalizeReasoningOptions(['none', 'low', 'medium', 'high'], 'low')
+    options: providerRegistry.normalizeReasoningOptions(
+      [...(acceptsNoReasoning(model.id) ? ['none'] : []), 'low', 'medium', 'high'],
+      'low'
+    )
   })));
 }
 

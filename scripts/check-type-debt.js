@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const sourceRoots = ['config', 'models', 'routes', 'services'];
-const topLevelSources = ['schemas.ts', 'server.ts', 'swagger.ts'];
+const topLevelSources = ['schemas.ts', 'server.ts'];
 const allowedSuppressions = 0;
 
 function collectTypeScriptFiles(directory) {

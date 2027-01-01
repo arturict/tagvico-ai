@@ -1,5 +1,8 @@
 import { buildFilingPlan, buildTextAssistPrompt, mapAnswersToDocument, parseTextAssist } from './typesafeFiling';
 import { generateWith } from './textGenerationService';
+import { modelFetch } from './modelGate';
+import { analysisFailure } from './providerFailure';
+import { errorText as errorMessage, PublicError } from './safeError';
 import type { Answer, Question } from './typesafeFiling';
 
 const config = require('../config/config');
@@ -15,7 +18,6 @@ type SystemOneResponse = {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const HEALTH_CACHE_MS = 10 * 60_000;
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 class TypeSafeService {
   lastHealthyAt = 0;
@@ -38,11 +40,12 @@ class TypeSafeService {
     };
   }
 
-  async ask(state: string, questions: Record<string, Question>, overrides: Partial<Connection> = {}): Promise<SystemOneResponse> {
+  /** `send` is the plain fetch only for a check with fixed text. */
+  async ask(state: string, questions: Record<string, Question>, overrides: Partial<Connection> = {}, send: typeof fetch = modelFetch): Promise<SystemOneResponse> {
     const { apiUrl, apiKey, model } = { ...this.settings(), ...overrides };
-    if (!apiKey) throw new Error('TypeSafe API key is not configured');
+    if (!apiKey) throw new PublicError('TypeSafe API key is not configured');
     for (let attempt = 0; ; attempt++) {
-      const response = await fetch(`${apiUrl}/systemone`, {
+      const response = await send(`${apiUrl}/systemone`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ state, model, questions }),
@@ -53,20 +56,21 @@ class TypeSafeService {
         await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
         continue;
       }
-      const hint = (await response.text().catch(() => '')).slice(0, 200);
-      throw new Error(`TypeSafe API returned HTTP ${response.status}${hint ? `: ${hint}` : ''}`);
+      // The body can repeat the request, so only the status is passed on.
+      await response.body?.cancel().catch(() => {});
+      throw new PublicError(`TypeSafe API returned HTTP ${response.status}`, response.status);
     }
   }
 
   // Jev has no system prompt, so the custom prompt and external API data do not
   // apply. Custom fields and the owner are never suggested and stay for review.
-  async analyzeDocument(content: string, existingTags: string[] = [], existingCorrespondentList: string[] = [], existingDocumentTypesList: string[] = [], id: string, customPrompt: string | null = null, options: AnalysisOptions = {}) {
+  async analyzeDocument(content: string, existingTags: string[] = [], existingCorrespondentList: string[] = [], existingDocumentTypesList: string[] = [], id: string, _customPrompt: string | null = null, options: AnalysisOptions = {}) {
     try {
       const plan = buildFilingPlan(content, existingTags, existingCorrespondentList, existingDocumentTypesList);
       const state = plan.state;
       if (plan.trimmed.length) console.warn(`[WARNING] TypeSafe request for document ${id} exceeded the request budget; shortened: ${plan.trimmed.join(', ')}`);
       const response = await this.ask(state, plan.questions);
-      if (!response.answers) throw new Error('Invalid API response structure');
+      if (!Object.keys(plan.questions).some((question) => response.answers?.[question]) || !response.answers) throw new PublicError('Invalid API response structure');
 
       const policy = tagGroupService.getConfig();
       const document = mapAnswersToDocument(plan, state, response.answers, {
@@ -107,21 +111,16 @@ class TypeSafeService {
         truncated: state.length < String(content || '').length
       };
     } catch (error) {
-      console.error('Failed to analyze document:', errorMessage(error));
-      return { document: { tags: [], correspondent: null }, metrics: null, error: errorMessage(error) };
+      return analysisFailure(error);
     }
   }
 
-  async analyzePlayground(content: string) {
-    return this.analyzeDocument(content, [], [], [], 'playground');
-  }
-
   async generateText(): Promise<string> {
-    throw new Error('TypeSafe Jev is a decision model and cannot generate text. Configure a text model for the Companion and chat features.');
+    throw new PublicError('TypeSafe Jev is a decision model and cannot generate text. Configure a text model for the Companion and chat features.');
   }
 
   async probe(overrides: Partial<Connection> = {}) {
-    await this.ask('ping', { ok: { type: 'noul', instructions: 'The text is a greeting.' } }, overrides);
+    await this.ask('ping', { ok: { type: 'noul', instructions: 'The text is a greeting.' } }, overrides, fetch);
   }
 
   /** Setup wizard check: one minimal request with the values being entered. */

@@ -77,7 +77,7 @@ them in parallel.
 | Correspondent | Choose one existing correspondent, or "none of these" | Lists above 254 entries are split over several questions; the most probable entry wins. |
 | Document type | Choose one existing document type, or "none of these" | Same splitting rule. |
 | Title | Choose the best of the first 12 usable text lines | Without a text provider the title is always a line of the document, never rewritten; this is the provider's weakest field. |
-| Document date | Choose among the dates found in the text | Numeric, ISO and month-name dates in German, English, French and Italian. Without a date in the text the Paperless date is kept. |
+| Document date | Choose among the dates found in the text | Numeric, ISO and month-name dates in German, English, French and Italian. Without a date in the text the Paperless date is kept. When the text has only one date, nothing was compared, so it counts as 0.5 and normally waits for review. |
 | Language | Choose among 13 European languages | |
 
 The probability of the chosen option becomes the field confidence, and the
@@ -162,7 +162,8 @@ TYPESAFE_API_KEY=... node scripts/jev-eval.mjs
 ## Privacy and cost
 
 Document text is sent to TypeSafe's hosted API; there is no local option.
-Review TypeSafe's terms before sending sensitive documents. Pricing at the
-time of writing is USD 0.042 per million input tokens with free output tokens,
+Review TypeSafe's terms before sending sensitive documents. Input tokens cost
+USD 0.021 per million until 2026-12-31 and USD 0.042 from 2027-01-01, output
+tokens are free (checked 2026-12-31),
 and the OCR text is billed once per request regardless of the number of
 questions.

@@ -28,7 +28,7 @@ services:
       retries: 20
 
   paperless-ngx:
-    image: ghcr.io/paperless-ngx/paperless-ngx:2.20.15
+    image: ${TAGVICO_E2E_PAPERLESS_IMAGE:-ghcr.io/paperless-ngx/paperless-ngx:2.20.15}
     restart: "no"
     depends_on:
       paperless-db:
@@ -44,6 +44,7 @@ services:
       PAPERLESS_DBPASS: tagvico-e2e-database
       PAPERLESS_SECRET_KEY: tagvico-e2e-synthetic-secret
       PAPERLESS_URL: http://localhost:${TAGVICO_E2E_PAPERLESS_PORT:-4311}
+      PAPERLESS_ALLOWED_HOSTS: paperless-ngx
       PAPERLESS_TIME_ZONE: Europe/Zurich
       PAPERLESS_OCR_LANGUAGE: eng
       PAPERLESS_ADMIN_USER: tagvico-e2e
@@ -53,7 +54,7 @@ services:
       - paperless_data:/usr/src/paperless/data
       - paperless_media:/usr/src/paperless/media
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health/"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/accounts/login/"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -95,6 +96,7 @@ services:
       TAGVICO_AI_PORT: "3000"
       ALLOW_REMOTE_SETUP: "yes"
       COOKIE_SECURE_MODE: never
+      IGNORE_TAGS: Release private
     ports:
       - "${TAGVICO_E2E_APP_PORT:-4310}:3000"
     volumes:

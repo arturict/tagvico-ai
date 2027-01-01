@@ -216,7 +216,8 @@ function decide(id: string, decision: 'approved' | 'rejected', actor: string): T
   return joinedSuggestion(id);
 }
 
-function beginPhase(id: string, phase: 'move' | 'delete'): TagUnificationSuggestion | null {
+/** `interrupted`: the caller knows that no run of this suggestion is active. */
+function beginPhase(id: string, phase: 'move' | 'delete', interrupted = false): TagUnificationSuggestion | null {
   migrate();
   const allowedStatus = phase === 'move' ? 'approved' : 'moved';
   const runningStatus = phase === 'move' ? 'moving' : 'deleting';
@@ -225,7 +226,8 @@ function beginPhase(id: string, phase: 'move' | 'delete'): TagUnificationSuggest
     if (!current) return null;
     if (phase === 'move' && ['moved', 'completed'].includes(current.status)) return current;
     if (phase === 'delete' && current.status === 'completed') return current;
-    const retryingSamePhase = current.status === 'failed' && current.currentPhase === phase;
+    const retryingSamePhase = current.currentPhase === phase
+      && (current.status === 'failed' || (interrupted && current.status === runningStatus));
     if (current.status !== allowedStatus && !retryingSamePhase) {
       throw new Error(
         phase === 'move'

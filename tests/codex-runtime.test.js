@@ -56,9 +56,10 @@ test('the bundled Codex CLI accepts the Tagvico settings and offers no shell or 
   t.after(() => { config.codex.home = originalHome; });
   const codexService = require('../dist/services/codexService');
 
-  const reply = await codexService.generateText('hello', AbortSignal.timeout(170_000), {
+  const { forModel } = require('../dist/services/modelGate');
+  const reply = await forModel(() => codexService.generateText('hello', AbortSignal.timeout(170_000), {
     model: 'gpt-5.4-mini', reasoningEffort: 'low'
-  });
+  }));
 
   assert.equal(reply, 'stand-in reply');
   assert.equal(requests.length, 1);

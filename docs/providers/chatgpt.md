@@ -30,12 +30,12 @@ open-source apps, released on 2026-09-29.
 5. Choose a model from the list your plan offers. Tagvico preselects GPT-6
    Luna, the lightest current tier, because filing is frequent and Plus shares
    its usage limit across apps. A plan can answer to models its list does not
-   show: on 2026-10-01 a Plus plan listed `gpt-6-astra`, `gpt-5.6-sol`,
-   `gpt-5.6-terra`, `gpt-5.6-luna` and `gpt-5.5`, but answered requests to the
-   unlisted `gpt-6-luna`. For each of GPT-6 Luna (`gpt-6-luna`), GPT-6 Sol
-   (`gpt-6-sol`) and GPT-6.1 Sol (`gpt-6.1-sol`) that the list lacks, Tagvico
+   show: on 2026-10-01 a Plus plan did not list `gpt-6-luna` but answered
+   requests to it. For each of GPT-6 Luna (`gpt-6-luna`), GPT-6.1 Terra
+   (`gpt-6.1-terra`), GPT-6.2 Sol (`gpt-6.2-sol`) and the model you saved that
+   the list lacks, Tagvico
    sends one tiny request (about 16 tokens) at most once a week per account,
-   all three in parallel, and remembers the results. Only the models that
+   all in parallel, and remembers the results. Only the models that
    answered are added to the picker. GPT-6 Luna stays the preselected model
    when it is available; otherwise Tagvico preselects the lightest listed tier.
 

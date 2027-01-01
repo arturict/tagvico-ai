@@ -6,6 +6,7 @@ import type {
   ModelDescriptor,
   TagUnificationSuggestion
 } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 type ProviderOption = {
   instanceId: string;
@@ -54,7 +55,7 @@ export function TagUnification({
     setBusy('models');
     setStatus(null);
     try {
-      const response = await fetch(`/api/providers/${encodeURIComponent(nextProviderId)}/models`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/providers/${encodeURIComponent(nextProviderId)}/models`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not load provider models.');
       const nextModels = Array.isArray(body.models) ? body.models as ModelDescriptor[] : [];
@@ -78,7 +79,7 @@ export function TagUnification({
   const refresh = async () => {
     setBusy('refresh');
     try {
-      const response = await fetch('/api/tag-unification', { cache: 'no-store' });
+      const response = await apiFetch('/api/tag-unification', { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not load tag-unification suggestions.');
       const nextProviders = Array.isArray(body.providers) ? body.providers as ProviderOption[] : [];
@@ -102,6 +103,8 @@ export function TagUnification({
     // The suggestions render as Markdown; load the renderer while they are fetched.
     preloadMessageResponse();
     void refresh();
+    // Runs once when the panel opens; later changes are loaded by the user's action.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const selectedModel = models.find((model) => model.id === modelId);
@@ -132,7 +135,7 @@ export function TagUnification({
     setBusy('analyze');
     setStatus({ kind: 'loading', message: 'Reading all Paperless tags and asking the selected model for conservative suggestions…' });
     try {
-      const response = await fetch('/api/tag-unification', {
+      const response = await apiFetch('/api/tag-unification', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -162,7 +165,7 @@ export function TagUnification({
   ) => {
     setBusy(suggestion.id);
     try {
-      const response = await fetch(`/api/tag-unification/${encodeURIComponent(suggestion.id)}/${endpoint}`, {
+      const response = await apiFetch(`/api/tag-unification/${encodeURIComponent(suggestion.id)}/${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -198,7 +201,7 @@ export function TagUnification({
     }
     setBusy(`audit-${suggestion.id}`);
     try {
-      const response = await fetch(`/api/tag-unification/${encodeURIComponent(suggestion.id)}`, { cache: 'no-store' });
+      const response = await apiFetch(`/api/tag-unification/${encodeURIComponent(suggestion.id)}`, { cache: 'no-store' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || 'Could not load the audit trail.');
       setAuditBySuggestion((current) => ({ ...current, [suggestion.id]: body.audit || [] }));

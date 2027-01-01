@@ -32,7 +32,8 @@ const tokenResult = await responseJson(await fetch(`${paperlessUrl}/api/token/`,
 assert.equal(tokenResult.response.status, 200, JSON.stringify(tokenResult.body));
 assert.match(String(tokenResult.body.token || ''), /^[a-f0-9]{40}$/);
 const paperlessToken = String(tokenResult.body.token);
-const paperlessHeaders = { authorization: `Token ${paperlessToken}` };
+// The API version Tagvico uses; the task format differs in later ones.
+const paperlessHeaders = { authorization: `Token ${paperlessToken}`, accept: 'application/json; version=9' };
 
 const paperlessUsers = await responseJson(await fetch(
   `${paperlessUrl}/api/users/?username=${encodeURIComponent(paperlessUsername)}`,
@@ -188,7 +189,10 @@ const login = await responseJson(await request('/api/auth/login', { method: 'POS
 assert.equal(login.response.status, 200, JSON.stringify(login.body));
 const cookie = login.response.headers.get('set-cookie')?.split(';')[0];
 assert.ok(cookie?.startsWith('jwt='));
-const authenticatedHeaders = { ...headers, cookie };
+// What a page carries: every change says for which Paperless connection it was made.
+const opened = await responseJson(await request('/api/paperless-connection', { headers: { cookie } }));
+assert.equal(opened.body.status, 'ok', JSON.stringify(opened.body));
+const authenticatedHeaders = { ...headers, cookie, 'x-tagvico-connection': opened.body.connection };
 
 const settings = await responseJson(await request('/api/settings/v3', { headers: { cookie } }));
 assert.equal(settings.response.status, 200, JSON.stringify(settings.body));
@@ -305,6 +309,160 @@ for (const documentId of [releaseDocumentId, releaseActionDocumentId]) {
   assert.equal(new Set(fieldIds).size, 4);
   assert.ok(document.tags.includes(actionTag.id));
 }
+
+// Filing: scan, review, apply, webhook, a refused AI key and a manual save.
+const paperless = async (path, options = {}) => {
+  const result = await responseJson(await fetch(`${paperlessUrl}/api${path}`, {
+    ...options, headers: { ...paperlessHeaders, 'content-type': 'application/json' }
+  }));
+  assert.ok(result.response.ok, `${path}: ${JSON.stringify(result.body)}`);
+  return result.body;
+};
+const create = (path, body) => paperless(path, { method: 'POST', body: JSON.stringify(body) });
+const inboxTag = await create('/tags/', { name: 'Release inbox' });
+const amountField = await create('/custom_fields/', { name: 'Release amount', data_type: 'monetary' });
+const noteField = await create('/custom_fields/', { name: 'Release note', data_type: 'string' });
+const invoiceId = await uploadPaperlessDocument({
+  title: 'scan_0001', content: 'Synthetic energy invoice over EUR 1234.50 from 4 March 2026.', filename: 'scan-0001.txt'
+});
+await paperless(`/documents/${invoiceId}/`, {
+  method: 'PATCH',
+  body: JSON.stringify({ tags: [inboxTag.id], custom_fields: [{ field: noteField.id, value: 'keep me' }] })
+});
+const untouched = await paperless(`/documents/${invoiceId}/`);
+
+const webhookKey = 'release-webhook-key-0123456789abcdef';
+const current = await responseJson(await request('/api/settings/v3', { headers: { cookie } }));
+assert.equal(current.response.status, 200, JSON.stringify(current.body));
+const saved = await responseJson(await request('/api/settings/v3', {
+  method: 'PATCH',
+  headers: authenticatedHeaders,
+  body: JSON.stringify({
+    revision: current.body.revision,
+    patch: {
+      automation: { assignCustomFields: true },
+      security: { apiKey: webhookKey, customFields: [{ value: 'Release amount', data_type: 'monetary', currency: 'EUR' }] }
+    }
+  })
+}));
+assert.equal(saved.response.status, 200, JSON.stringify(saved.body));
+
+const queue = async () => {
+  const result = await responseJson(await request('/api/review-queue', { headers: { cookie } }));
+  assert.equal(result.response.status, 200, JSON.stringify(result.body));
+  return result.body.suggestions;
+};
+const suggestionFor = async (documentId) => (await queue()).find((item) => Number(item.document_id ?? item.documentId) === documentId);
+const decide = async (id, action) => {
+  const result = await responseJson(await request(`/api/review-queue/${id}`, {
+    method: 'POST', headers: authenticatedHeaders, body: JSON.stringify({ action })
+  }));
+  assert.equal(result.response.status, 200, JSON.stringify(result.body));
+};
+const scan = async () => {
+  const result = await responseJson(await request('/api/scan/now', { method: 'POST', headers: authenticatedHeaders }));
+  assert.equal(result.response.status, 200, JSON.stringify(result.body));
+  return result.body;
+};
+const setFiling = (refuse) => fetch(`${mockUrl}/__release/filing`, { method: 'POST', body: JSON.stringify({ refuse }) });
+
+await setFiling(true);
+const refusedScan = await scan();
+assert.equal(refusedScan.stopped, true);
+assert.equal(refusedScan.failed, 1, 'a refused key stops the scan at the first document');
+assert.match(String(refusedScan.error), /refused the sign-in \(HTTP 401\)/);
+const failures = await responseJson(await request('/api/failures', { headers: { cookie } }));
+assert.equal(failures.body.total, 0, 'the document is not to blame for a refused key');
+await setFiling(false);
+
+const scanned = await scan();
+assert.ok(scanned.stagedForReview >= 1, JSON.stringify(scanned));
+assert.equal(scanned.processed, 0);
+assert.equal(scanned.failed, 0);
+assert.deepEqual(await paperless(`/documents/${invoiceId}/`), untouched, 'review mode must not write to Paperless');
+const suggestion = await suggestionFor(invoiceId);
+assert.ok(suggestion, 'the scanned document waits for review');
+await decide(suggestion.id, 'apply');
+
+const filed = await paperless(`/documents/${invoiceId}/`);
+const byName = async (path, name) => (await paperless(`${path}?name__iexact=${encodeURIComponent(name)}`)).results[0];
+assert.equal(filed.title, 'Filed by the release fixture');
+assert.equal(String(filed.created).slice(0, 10), '2026-03-04');
+assert.equal(filed.correspondent, (await byName('/correspondents/', 'Synthetic Energy Ltd')).id);
+assert.equal(filed.document_type, (await byName('/document_types/', 'Synthetic invoice')).id);
+assert.ok(filed.tags.includes(inboxTag.id), 'existing tags stay');
+assert.ok(filed.tags.includes((await byName('/tags/', 'Release invoice')).id));
+assert.equal(filed.custom_fields.find((field) => field.field === noteField.id)?.value, 'keep me', 'other custom fields stay');
+assert.equal(filed.custom_fields.find((field) => field.field === amountField.id)?.value, 'EUR1234.50');
+
+const announcedId = await uploadPaperlessDocument({
+  title: 'scan_0002', content: 'Second synthetic energy invoice, announced by a webhook.', filename: 'scan-0002.txt'
+});
+const announce = (key, body) => request('/api/webhook/document', {
+  method: 'POST', headers: { 'content-type': 'application/json', ...(key ? { 'x-api-key': key } : {}) }, body: JSON.stringify(body)
+});
+const until = async (check, message) => {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const value = await check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(message);
+};
+assert.equal((await announce('', { document_id: announcedId })).status, 401);
+assert.equal((await announce('wrong-key', { document_id: announcedId })).status, 401);
+// The backend notices saved settings within a few seconds.
+await until(async () => (await announce(webhookKey, {})).status === 400, 'the saved API key was not accepted');
+assert.equal((await announce(webhookKey, { document_id: 999999 })).status, 404);
+const announced = await responseJson(await announce(webhookKey, { url: `http://paperless.example/documents/${announcedId}/` }));
+assert.equal(announced.response.status, 202, JSON.stringify(announced.body));
+const announcedSuggestion = await until(() => suggestionFor(announcedId), 'the webhook document never reached the review queue');
+await decide(announcedSuggestion.id, 'reject');
+assert.equal((await paperless(`/documents/${announcedId}/`)).title, 'scan_0002', 'a rejected suggestion writes nothing');
+assert.equal((await scan()).eligible, 0, 'decided documents are not sent to the AI again');
+
+const manual = await responseJson(await request('/api/manual/update-document', {
+  method: 'POST',
+  headers: authenticatedHeaders,
+  body: JSON.stringify({ documentId: announcedId, title: 'Named by a person', tags: ['Release inbox'], correspondent: 'Synthetic Energy Ltd', documentType: '', ownerId: null })
+}));
+assert.equal(manual.response.status, 200, JSON.stringify(manual.body));
+const named = await paperless(`/documents/${announcedId}/`);
+assert.equal(named.title, 'Named by a person');
+assert.deepEqual(named.tags, [inboxTag.id]);
+assert.equal(named.owner, (await paperless(`/documents/${invoiceId}/`)).owner);
+const titleOnly = await responseJson(await request('/api/manual/update-document', {
+  method: 'POST', headers: authenticatedHeaders, body: JSON.stringify({ documentId: announcedId, title: 'Only the title' })
+}));
+assert.equal(titleOnly.response.status, 200, JSON.stringify(titleOnly.body));
+const renamed = await paperless(`/documents/${announcedId}/`);
+assert.equal(renamed.title, 'Only the title');
+assert.deepEqual([renamed.tags, renamed.correspondent], [named.tags, named.correspondent], 'a title-only save keeps the rest');
+
+// The compose file sets IGNORE_TAGS. The tag counts whoever owns it, and a nested tag is not taken for a hidden one.
+// Paperless refuses the second one the other way round.
+const ownPrivate = await create('/tags/', { name: 'Release private', owner: paperlessUser.id });
+const sharedPrivate = await create('/tags/', { name: 'Release private', owner: null });
+assert.notEqual(sharedPrivate.id, ownPrivate.id);
+const parentTag = await create('/tags/', { name: 'Release folder' });
+const nestedTag = await create('/tags/', { name: 'Release nested', parent: parentTag.id });
+const analyze = () => request('/api/manual/analyze', {
+  method: 'POST', headers: authenticatedHeaders, body: JSON.stringify({ id: announcedId, content: 'Second synthetic energy invoice.' })
+});
+const setTags = (tags) => paperless(`/documents/${announcedId}/`, { method: 'PATCH', body: JSON.stringify({ tags }) });
+for (const tag of [sharedPrivate, ownPrivate]) {
+  await setTags([inboxTag.id, tag.id]);
+  const refused = await responseJson(await analyze());
+  assert.equal(refused.response.status, 409, `the ignore tag of owner ${tag.owner} counts: ${JSON.stringify(refused.body)}`);
+  assert.match(String(refused.body.error), /has an ignore tag/);
+  const rescan = await responseJson(await request(`/api/history/${announcedId}/rescan`, { method: 'POST', headers: authenticatedHeaders }));
+  assert.equal(rescan.response.status, 200, JSON.stringify(rescan.body));
+  const { processed, stagedForReview, failed } = await scan();
+  assert.deepEqual([processed, stagedForReview, failed], [0, 0, 0], 'the scan leaves it alone as well');
+}
+await setTags([nestedTag.id]);
+const nested = await responseJson(await analyze());
+assert.equal(nested.response.status, 200, `a tag below another one has to be found: ${JSON.stringify(nested.body)}`);
 
 for (const page of ['/actions', `/actions/${actionId}`, '/companion', '/settings']) {
   const response = await request(page, { headers: { cookie } });

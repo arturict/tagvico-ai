@@ -6,20 +6,8 @@
 // and writes and is also responsible for running the small migration that
 // adds the column on startup.
 
-import path from 'path';
-import fs from 'fs';
-import { resolveDataDirectory } from './dataDirectory';
-// better-sqlite3 11 does not bundle TypeScript declarations.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const Database = require('better-sqlite3');
-
-const dataDir = resolveDataDirectory();
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
-}
-
-const db = new Database(path.join(dataDir, 'documents.db'));
-db.pragma('journal_mode = WAL');
+// The same connection as every other record, so the same rules apply.
+const db = require('../models/document').getDatabase();
 
 // Statements are created lazily inside the functions below so the migrate()
 // call on first use is what actually creates the table. We keep the
@@ -148,7 +136,7 @@ function addToHistory(
       JSON.stringify(options.metrics || {})
     );
     if (result.changes > 0) {
-      console.log(`[DEBUG] Document ${title} added to history with diff (${Array.isArray(diff) ? diff.length : 0} entries)`);
+      console.log(`[DEBUG] Document ${documentId} added to history with diff (${Array.isArray(diff) ? diff.length : 0} entries)`);
       return true;
     }
     return false;
@@ -215,7 +203,7 @@ function getById(id: number | string) {
 }
 
 function parseRow(row: HistoryRow) {
-  let parsedTags: unknown[] = [];
+  let parsedTags: unknown[];
   try {
     parsedTags = row.tags ? JSON.parse(row.tags) : [];
   } catch {

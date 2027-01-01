@@ -1,10 +1,13 @@
 import axios from 'axios';
 import { PAPERLESS_ACCEPT } from './paperlessApi';
+import { assertMaySend } from './paperlessConnection';
 
 /**
  * Small Paperless lookups used by Settings: does a token work, who does it
  * belong to, and which Paperless users exist. Addresses are the API address
- * Tagvico stores (ending in /api); tokens are never logged or returned.
+ * Tagvico stores (ending in /api); tokens are never logged or returned. No
+ * token leaves while it is open which Paperless is connected, and no answer
+ * counts that came after a change.
  */
 
 export interface PaperlessUser {
@@ -29,6 +32,7 @@ export async function checkPaperlessToken(url: string, token: string): Promise<T
   if (!url.trim()) {
     return { ok: false, reason: 'unreachable', message: 'Set the Paperless address under Settings, Paperless first.' };
   }
+  assertMaySend(url, 'get');
   try {
     const response = await axios.get(`${apiBase(url)}/documents/`, {
       params: { page_size: 1 },
@@ -46,36 +50,40 @@ export async function checkPaperlessToken(url: string, token: string): Promise<T
   } catch {
     return { ok: false, reason: 'unreachable', message: 'Could not reach Paperless to check this token. Check the Paperless address.' };
   }
+  assertMaySend(url, 'get');
+  let user: { id?: number; username?: string } | undefined;
   try {
     const settings = await axios.get<{ user?: { id?: number; username?: string } }>(`${apiBase(url)}/ui_settings/`, {
       timeout: 8_000,
       headers: headers(token)
     });
-    const user = settings.data?.user;
-    return {
-      ok: true,
-      user: typeof user?.id === 'number' ? { id: user.id, username: String(user.username || '') } : null
-    };
+    user = settings.data?.user;
   } catch {
-    return { ok: true, user: null };
+    // The token works. Who it belongs to can be chosen by hand.
   }
+  assertMaySend(url, 'get');
+  return { ok: true, user: typeof user?.id === 'number' ? { id: user.id, username: String(user.username || '') } : null };
 }
 
 /** Null when the list is not available to this token (not an error for the caller). */
 export async function listPaperlessUsers(url: string, token: string): Promise<PaperlessUser[] | null> {
   if (!url.trim() || !token) return null;
+  assertMaySend(url, 'get');
+  let results: Array<{ id?: number; username?: string }> | undefined;
   try {
     const response = await axios.get<{ results?: Array<{ id?: number; username?: string }> }>(`${apiBase(url)}/users/`, {
       params: { page_size: 200 },
       timeout: 8_000,
       headers: headers(token)
     });
-    return (response.data?.results || [])
-      .filter((user): user is { id: number; username: string } => typeof user.id === 'number' && typeof user.username === 'string')
-      .map((user) => ({ id: user.id, username: user.username }));
+    results = response.data?.results;
   } catch {
     return null;
   }
+  assertMaySend(url, 'get');
+  return (results || [])
+    .filter((user): user is { id: number; username: string } => typeof user.id === 'number' && typeof user.username === 'string')
+    .map((user) => ({ id: user.id, username: user.username }));
 }
 
 function instanceKey(url: string): string | null {

@@ -41,17 +41,15 @@ function fakePaperless() {
         .filter((document) => document.tags.includes(id))
         .map((document) => ({ ...document, tags: [...document.tags] }));
     },
-    async getDocument(id) {
+    async changeDocument(id, change) {
       const document = documents.get(id);
       if (!document) throw new Error('Document not found');
-      return { ...document, tags: [...document.tags] };
-    },
-    async patchDocument(id, patch) {
-      const document = documents.get(id);
-      if (!document) return { ok: false, error: 'Document not found' };
+      const before = { ...document, tags: [...document.tags] };
+      const { tags: next } = change(before);
+      if (!next) return { before, after: before };
       calls.patches += 1;
-      document.tags = [...patch.tags];
-      return { ok: true };
+      document.tags = [...next];
+      return { before, after: { ...document, tags: [...document.tags] } };
     },
     async deleteUnusedTag(id) {
       const tag = tags.get(id);
@@ -187,4 +185,31 @@ test('rejected suggestions can never mutate Paperless', async () => {
   );
   assert.equal(paperless.calls.patches, 0);
   assert.equal(paperless.calls.deletes, 0);
+});
+
+test('a phase cut off by a restart is shown as failed and can be run again', async () => {
+  const paperless = fakePaperless();
+  const service = createTagUnificationService({ paperless, inference: fakeInference(), store });
+  const runId = store.createRun({ providerInstanceId: 'codex', modelId: 'm', tagSnapshotHash: 'h', tagsCount: 2 });
+  const [suggestion] = store.completeRun(runId, [{
+    source: { id: 1001, name: 'Alt', documentCount: 1 }, target: { id: 1002, name: 'Neu', documentCount: 0 }, reason: 'same', confidence: 0.9
+  }]);
+  paperless.tags.set(1001, { id: 1001, name: 'Alt' });
+  paperless.tags.set(1002, { id: 1002, name: 'Neu' });
+  paperless.documents.set(201, { id: 201, title: 'D', tags: [1001] });
+  service.decide(suggestion.id, { decision: 'approved' }, 'owner');
+  store.beginPhase(suggestion.id, 'move'); // the process stops here
+
+  const shown = service.list().find((entry) => entry.id === suggestion.id);
+  assert.equal(shown.status, 'failed');
+  assert.equal(shown.currentPhase, 'move');
+  assert.match(shown.lastError, /stopped during this step/);
+
+  const [first, second] = await Promise.allSettled([
+    service.execute(suggestion.id, { phase: 'move' }, 'owner'),
+    service.execute(suggestion.id, { phase: 'move' }, 'owner')
+  ]);
+  assert.equal(first.value.suggestion.status, 'moved');
+  assert.match(second.reason.message, /already running/, 'a phase that really runs is not started twice');
+  assert.deepEqual(paperless.documents.get(201).tags, [1002]);
 });

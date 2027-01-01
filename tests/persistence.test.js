@@ -14,7 +14,7 @@ test('database migrations and recovery queues are idempotent', () => {
       if (model.getSchemaVersion() !== 7) process.exit(2);
       await model.addToOcrQueue(42, 'Test', 'short_content');
       await model.updateOcrQueueStatus(42, 'processing');
-      const recovered = await model.recoverInterruptedOcrJobs();
+      const recovered = model.recoverInterruptedWork().ocrJobs;
       const item = await model.getOcrQueueItem(42);
       if (recovered !== 1 || item.status !== 'pending') process.exit(3);
       await model.addFailedDocument(42, 'Test', 'ocr_failed', 'ocr', 'test');
@@ -23,7 +23,7 @@ test('database migrations and recovery queues are idempotent', () => {
       await model.stageReviewSuggestion(reservation.id, { proposedMetadata: { title: 'Reviewed' } });
       if (!await model.hasActiveReviewSuggestion(43)) process.exit(6);
       await model.claimReviewSuggestionForApply(reservation.id, 'tester');
-      if (await model.recoverApplyingReviewSuggestions() !== 1) process.exit(7);
+      if (model.recoverInterruptedWork().reviews !== 1) process.exit(7);
       const recoveredReview = await model.getReviewSuggestion(reservation.id);
       if (recoveredReview.status !== 'pending') process.exit(8);
       await model.closeDatabase();

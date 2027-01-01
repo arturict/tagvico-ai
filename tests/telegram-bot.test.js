@@ -90,6 +90,7 @@ test('Paperless downloads enforce Telegram size limits before metadata lookup', 
 
   try {
     axios.create = () => ({
+      interceptors: { request: { use() {} }, response: { use() {} } },
       get: async (url, requestConfig) => {
         if (url.endsWith('/download/')) {
           assert.equal(requestConfig.responseType, 'arraybuffer');
@@ -116,6 +117,7 @@ test('within-limit Paperless downloads preserve filename and content type', asyn
 
   try {
     axios.create = () => ({
+      interceptors: { request: { use() {} }, response: { use() {} } },
       get: async (url, requestConfig) => {
         if (url.endsWith('/download/')) {
           assert.equal(requestConfig.maxContentLength, 50 * 1024 * 1024);
@@ -181,12 +183,17 @@ test('download callbacks use the requesting user Paperless client and return the
   let sent;
   service.sendDocument = async (...args) => { sent = args; };
 
-  await service.handleCallback({
-    id: 'callback-1',
-    from: { id: 123 },
-    data: 'doc:42',
-    message: { message_id: 4, chat: { id: 123, type: 'private' } }
-  });
+  const { documentButton } = require('../dist/services/companionBotInternals');
+  const tap = (data) => service.handleCallback({ id: 'callback-1', from: { id: 123 }, data, message: { message_id: 4, chat: { id: 123, type: 'private' } } });
+  // Telegram keeps old messages for good: 42 may be another document by now.
+  for (const old of ['doc:42', `doc:42:${'0'.repeat(32)}`]) {
+    await tap(old);
+    assert.match(calls.at(-1).body.text, /too old/, old);
+  }
+  assert.equal(selectedUser, undefined);
+  calls.length = 0;
+  assert.ok(`doc:${documentButton(999_999_999)}`.length <= 64, 'the most Telegram accepts');
+  await tap(`doc:${documentButton(42)}`);
 
   assert.equal(selectedUser.paperlessToken, 'alice-token');
   assert.deepEqual(calls.map(({ method }) => method), ['answerCallbackQuery', 'sendChatAction']);
@@ -332,6 +339,7 @@ test('a new bot token starts polling from offset 0 while a restart with the same
   const original = { ...config.telegram };
   const offsets = [];
   let firstPollOfRun = true;
+  let waiting = () => {};
   service.stopWatchingSettings = () => {};
   service.handleUpdate = async () => {};
   service.identifyBot = async () => {};
@@ -343,15 +351,18 @@ test('a new bot token starts polling from offset 0 while a restart with the same
       return [{ update_id: 900 }];
     }
     // Long poll: stay open until stop() aborts it.
-    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise((resolve) => {
+      signal.addEventListener('abort', resolve, { once: true });
+      waiting();
+    });
     throw new Error('aborted');
   };
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
   const restartWith = async (botToken) => {
     config.telegram.botToken = botToken;
     firstPollOfRun = true;
+    const secondPoll = new Promise((resolve) => { waiting = resolve; });
     service.start();
-    await settle();
+    await secondPoll;
     await service.stop();
   };
   try {
@@ -372,4 +383,78 @@ test('a new bot token starts polling from offset 0 while a restart with the same
     await service.stop();
     Object.assign(config.telegram, original);
   }
+});
+
+test('an upload waiting for OCR does not hold up questions, and messages of one person stay in order', async () => {
+  const service = serviceWithAllowedUser();
+  service.users.set('456', { ...allowedUser, telegramId: '456' });
+  const finished = [];
+  const gate = () => { let open; const opened = new Promise((resolve) => { open = resolve; }); return { open, opened }; };
+  const [ocr, slowAnswer, otherAnswered, secondAnswered] = [gate(), gate(), gate(), gate()];
+  service.handleUpload = async () => { await ocr.opened; finished.push('upload'); };
+  service.handleQuestion = async (message) => {
+    if (message.text === 'slow') await slowAnswer.opened;
+    finished.push(`${message.from.id}:${message.text}`);
+    if (message.text === 'other person') otherAnswered.open();
+    if (message.text === 'second') secondAnswered.open();
+  };
+  const message = (id, extra) => ({ update_id: 1, message: { message_id: 1, from: { id }, chat: { id, type: 'private' }, ...extra } });
+  service.dispatch(message(123, { document: { file_id: 'file' } }));
+  service.dispatch(message(123, { text: 'slow' }));
+  service.dispatch(message(123, { text: 'second' }));
+  service.dispatch(message(456, { text: 'other person' }));
+  service.dispatch(message(789, { text: 'stranger' }));
+  const lanes = [...service.lanes.values()];
+  assert.equal(lanes.length, 3, 'a stranger gets no lane');
+  // Each step waits for the one before. A message that is held up by another one never gets there.
+  await otherAnswered.opened;
+  slowAnswer.open();
+  await secondAnswered.opened;
+  ocr.open();
+  await Promise.all(lanes);
+  assert.deepEqual(finished, ['456:other person', '123:slow', '123:second', 'upload']);
+  assert.equal(service.lanes.size, 0);
+});
+
+test('Telegram rate limits are waited out, other errors are not repeated', async (t) => {
+  const service = serviceWithAllowedUser();
+  const originalPost = axios.post;
+  t.after(() => { axios.post = originalPost; });
+  const failure = (status, data = {}) => Object.assign(new Error(`status ${status}`), { isAxiosError: true, response: { status, data } });
+  let attempts = 0;
+  axios.post = async () => {
+    attempts += 1;
+    if (attempts === 1) throw failure(429, { parameters: { retry_after: 0.01 } });
+    return { data: { ok: true, result: 'sent' } };
+  };
+  assert.equal(await service.call('sendMessage', {}), 'sent');
+  assert.equal(attempts, 2);
+
+  attempts = 0;
+  axios.post = async () => { attempts += 1; throw failure(400); };
+  await assert.rejects(service.call('sendMessage', {}));
+  assert.equal(attempts, 1);
+});
+
+test('an approval tapped while Tagvico was down still counts, and its buttons disappear', async (t) => {
+  const service = serviceWithAllowedUser();
+  service.users.set('123', { ...allowedUser, householdId: 'household', memberId: 'member' });
+  const actionCenter = require('../dist/models/actionCenter');
+  const originalDecide = actionCenter.decideApproval;
+  t.after(() => { actionCenter.decideApproval = originalDecide; });
+  const decisions = [];
+  const calls = [];
+  actionCenter.decideApproval = (...args) => decisions.push(args);
+  service.call = async (method, body) => {
+    calls.push({ method, body });
+    if (method === 'answerCallbackQuery') throw new Error('query is too old');
+  };
+  await service.handleCallback({
+    id: 'old', from: { id: 123 }, data: 'approval:reject:550e8400-e29b-41d4-a716-446655440000',
+    message: { message_id: 44, chat: { id: 123, type: 'private' } }
+  });
+  assert.deepEqual(decisions, [['household', '550e8400-e29b-41d4-a716-446655440000', 'member', 'rejected']]);
+  const edit = calls.find(({ method }) => method === 'editMessageReplyMarkup');
+  assert.equal(edit.body.message_id, 44);
+  assert.deepEqual(edit.body.reply_markup, { inline_keyboard: [] });
 });

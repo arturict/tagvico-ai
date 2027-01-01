@@ -29,7 +29,7 @@ export function ChatComposer({
     if (!field) return;
     field.style.height = '0';
     field.style.height = value ? `${Math.min(field.scrollHeight, 200)}px` : '';
-  }, [value]);
+  }, [value, textareaRef]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {

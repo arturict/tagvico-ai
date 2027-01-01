@@ -12,7 +12,6 @@ const CORRESPONDENTS = ['Swisscom', 'Sunrise', 'CKW', 'EWZ', 'CSS Versicherung',
   'SBB', 'Livit AG', 'Ausgleichskasse Luzern', 'Kantonsspital Luzern', 'IKEA', 'Amazon', 'British Airways', 'Rotes Kreuz'];
 const TYPES = ['Rechnung', 'Police', 'Vertrag', 'Lohnabrechnung', 'Kontoauszug', 'Steuerdokument', 'Mahnung', 'Brief',
   'Quittung', 'Bescheinigung', 'Kündigung', 'Offerte'];
-const LANGS = { de: 'German', en: 'English', fr: 'French', it: 'Italian' };
 
 const DOCS = [
   { lang: 'de', corr: 'Swisscom', type: 'Rechnung', date: '2026-08-04', tags: ['Rechnung', 'Telekom', 'Abo', 'Zahlung offen'], title: 'Rechnung August 2026 Mobile und Internet',
@@ -79,5 +78,5 @@ const summary = { documents: n, correspondent: pct((r) => r.corr), document_type
   tagPrecision: +(tp / (tp + fp)).toFixed(2), tagRecall: +(tp / (tp + fn)).toFixed(2), medianMs: rows.map((r) => r.ms).sort((x, y) => x - y)[Math.floor(n / 2)],
   tagThreshold: Number(process.env.TYPESAFE_TAG_THRESHOLD || 0.6), avgInputTokens: Math.round(tokens / n), usdPer1000Docs: +((tokens / n) * 1000 * PRICE_PER_MTOK / 1e6).toFixed(4), usdThisRun: +(tokens * PRICE_PER_MTOK / 1e6).toFixed(6) };
 if (process.argv.includes('--json')) console.log(JSON.stringify({ summary, rows }, null, 1));
-else { console.table(rows.map(({ wrongTags, missedTags, typeGot, ...r }) => r)); console.log(summary);
+else { console.table(rows.map(({ wrongTags: _wrong, missedTags: _missed, typeGot: _type, ...r }) => r)); console.log(summary);
   for (const r of rows) if (r.wrongTags.length || r.missedTags.length || !r.type || !r.date) console.log(`- ${r.doc}: wrong=[${r.wrongTags}] missed=[${r.missedTags}]${r.type ? '' : ` type=${r.typeGot}`}`); }

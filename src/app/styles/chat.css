@@ -857,3 +857,18 @@
     transition: none;
   }
 }
+
+/* The question about a changed Paperless address stands above the chat, which takes the rest of the screen. */
+.main:has(> .connection-question ~ .chat-page) {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - var(--shell-top-bar, 0px));
+}
+
+.connection-question ~ .chat-page {
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
+}

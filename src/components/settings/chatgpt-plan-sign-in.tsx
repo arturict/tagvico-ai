@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { InlineStatus } from './inline-status';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
 
@@ -63,7 +64,7 @@ export function ChatGPTPlanSignIn({
   const start = async () => {
     setBusy(true);
     try {
-      const response = await fetch(`${apiBase}/login`, { method: 'POST' });
+      const response = await apiFetch(`${apiBase}/login`, { method: 'POST' });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.authorizeUrl) throw new Error(body.error || 'Could not start ChatGPT sign-in.');
       setPending({ loginId: body.loginId, authorizeUrl: body.authorizeUrl });
@@ -87,7 +88,7 @@ export function ChatGPTPlanSignIn({
     setProblem('');
     setBusy(true);
     try {
-      const response = await fetch(`${apiBase}/login/${encodeURIComponent(pending.loginId)}/complete`, {
+      const response = await apiFetch(`${apiBase}/login/${encodeURIComponent(pending.loginId)}/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ callbackUrl })
@@ -110,7 +111,7 @@ export function ChatGPTPlanSignIn({
     setPending(null);
     setCallbackUrl('');
     setProblem('');
-    if (loginId) await fetch(`${apiBase}/login/${encodeURIComponent(loginId)}/cancel`, { method: 'POST' }).catch(() => undefined);
+    if (loginId) await apiFetch(`${apiBase}/login/${encodeURIComponent(loginId)}/cancel`, { method: 'POST' }).catch(() => undefined);
   };
 
   return <div className="set-auth">

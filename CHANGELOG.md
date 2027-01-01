@@ -2,12 +2,136 @@
 
 ## Unreleased
 
-Maintenance: current major versions of the main dependencies and fixes for
-document scans. Existing installs update without manual steps; configuration,
-environment variables and the database schema are unchanged.
+A leaner and faster server, current AI models, a sturdier connection to
+Paperless-ngx, and current major versions of the main dependencies. Existing
+installs update without manual steps; saved settings and environment variables
+are unchanged, and version 3.5.1 still starts on the same data folder.
+
+### What you may notice after the update
+
+- **With automatic filing, more documents can wait in the review queue.** An
+  answer without confidence values, or with zeros, is no longer written, and
+  that includes the date. Small Ollama models often leave the values out. The
+  review queue is in the account menu as soon as something waits there.
+- **`DRY_RUN` that is empty, `on` or misspelt now means "Review first".** Only a
+  clear `false`, `no`, `off` or `0` switches on automatic writing.
+- **A changed Paperless address asks one question**: the same Paperless under a
+  new address, or a different one. Until you answer, nothing is processed.
+- **Programs that use the API key may need one more header.** See "Changed"
+  below. The webhook and "scan now" stay as they are.
+- **With ignore tags set, Tagvico's Paperless account has to see every tag.** A
+  document with a tag it cannot see is left alone, because that tag could be an
+  ignore tag.
+- Document buttons in older Telegram and Discord messages ask you to request the
+  document again.
+
+### Performance
+
+Measured with `scripts/benchmark-runtime.mjs` (in-memory Paperless and AI
+endpoint, 5,000 documents), against the previous version on the same machine:
+
+- **Scans ask Paperless for less**: 2 requests for each document instead of 4 in
+  Review first, and 7 instead of 10 in Automatic. Tagvico's own part of a scan
+  is about three times as fast (2.3 times in Automatic). With a real model
+  most of the time is still the wait for its answer.
+- **About half the memory when idle** (237 MB down to 137 MB) and a start that
+  is about a quarter faster. The OpenAI, Copilot, Codex and Discord libraries
+  load when they are used.
+- **History opens at once.** The page data took about 330 ms because every
+  request read all tags from Paperless; it now takes about 3 ms.
+- The Docker image is 521 MB to download instead of 680 MB. It no longer
+  carries build tools, source maps, type definitions and unused parts of the
+  Codex and Copilot programs.
+
+### Models
+
+Checked against the providers' own documentation and model lists on
+2026-12-31; see [`docs/providers`](docs/providers/README.md).
+
+- New defaults for new setups: `gpt-6-luna` for the Codex and Copilot adapters
+  and `glm-5.3-flash` for OpenCode Go. Your saved model stays selected.
+- **Retired models say so.** Settings shows a notice when the saved model has
+  been switched off or has an announced end date, with the suggested
+  replacement, and a scan that meets a retired model stops with that message.
+- OpenCode Go works again: it refuses requests without a session header, which
+  Tagvico now sends.
+- Model lists come from the provider where it offers one, and the limits for
+  long lists were raised before OpenRouter would have hit them.
+
+### Paperless-ngx, setup and bots
+
+- **New documents can be filed right away.** The webhook accepts
+  `document_id`, answers at once and works through the documents in order. The
+  installation guide has the Paperless workflow to copy.
+- **A Paperless that is still starting or briefly away no longer costs a
+  scan.** Reads are retried, the schedule survives a late start, and an
+  incomplete list never counts as the full one.
+- **Works with Paperless-ngx 3.6.** Paperless 3 refuses host names it was not
+  told about, such as the service name in a Compose network. Tagvico now names
+  the missing `PAPERLESS_ALLOWED_HOSTS` entry, and the bundled Compose file
+  starts with either version.
+- **A refused API key or a used-up quota stops the scan** with a clear message.
+  Before, every document was marked as failed.
+- Every provider now gets the same filing instructions, including the names
+  that already exist and the custom fields.
+- Telegram answers several people at the same time and waits when Telegram asks
+  it to; Discord reconnects after a network failure. Uploads through a bot keep
+  the tags Paperless set and follow your filing rules.
 
 ### Fixed
 
+- **Records only go to the Paperless they came from.** After a change of the
+  Paperless address, a running scan, a queued webhook, a pending suggestion, an
+  approval or a stored snapshot could reach the document with the same number
+  in the other archive. A data folder now belongs to one Paperless. With "the
+  same Paperless" everything is kept. With "a different Paperless" Tagvico saves
+  a checked copy of the database first, and the records about documents, the
+  chats and the Paperless tokens of household members start empty. A page or a
+  message from before the change can no longer act on the new Paperless.
+- **A workflow of the old Paperless cannot change the new one.** After "a
+  different Paperless" the Tagvico API key is refused and replaced. The new one
+  is shown once; a key from the container environment has to be changed there.
+  The Paperless tokens in the Telegram and Discord lists are retired too, so
+  starting a bot does not bring them back. While the question is open, no
+  Paperless token is checked, sent or saved.
+- **The bots follow a new Paperless address** without a restart of Tagvico.
+- **"Review first" applies at once.** The write mode is checked again before
+  every automatic change, including new tags, correspondents and types. Results
+  that were on their way wait for approval instead.
+- **A change is never blindly sent twice.** When the answer to a change got
+  lost, Tagvico reads the document. If somebody edited it in the meantime, their
+  values stay and the suggestion waits for review. A change that Paperless
+  confirmed stays done when the check after it fails.
+- **Edits made while Tagvico works survive.** A document is read again right
+  before the change, after all names are looked up, and its ignore tags and
+  permissions are checked again.
+- **Provider keys and document text stay out of answers and logs.** A failed
+  manual analysis could return them. It now answers with a plain message.
+- **Saving by hand sends only what you changed.** A title-only save cleared the
+  tags and the correspondent, and so did a page that could not load their names.
+- **Ignore tags apply to more than scans**: webhooks, bots, chat, manual analysis,
+  OCR and approvals. A renamed tag counts at once, and so does every tag with that
+  name when several Paperless users have one. Trigger tags work the same way. What
+  a person does to one document by hand still works; the documentation lists these
+  cases.
+- **Local records are only deleted for documents Paperless confirms as gone**,
+  one by one. An incomplete list used to be enough.
+- **Ambiguous amounts and dates are not guessed.** "10 to 20" became 1020.00.
+  Such values, `1.234`, `03/04/2026` and unknown units such as `125 kWh` now wait
+  for you.
+- **Ollama answers follow the confidence check.** An unreadable answer, or one
+  that is no filing answer such as `{"error": "no data"}`, counts as a failure
+  with every provider.
+- A review that a restart cut off no longer blocks its document.
+- The Paperless address works with and without `/api` in every part of the app.
+- **Bot uploads are filed like every other document**: with the review queue, the
+  existing correspondent and tags added in the meantime.
+- **Switches accept `true`, `1`, `yes` and `on` everywhere.** "Existing only"
+  set to `true` still created new entries.
+- **Settings shows what really applies.** With only `DRY_RUN=false` it said
+  "Review first" while Tagvico wrote, and a model saved as `AI_MODEL` was shown
+  but not used.
+- Many sign-in attempts at the same moment count towards the limit.
 - **"Scan now" and webhooks respect the confidence check.** Scheduled scans
   already left fields below the confidence threshold alone and never assigned
   an owner on their own. Manual scans and webhooks wrote them anyway and
@@ -19,10 +143,6 @@ environment variables and the database schema are unchanged.
   documents twice, and Stop did not reach it.
 - **Long documents reach OpenAI models as text.** A document cut to the token
   limit was sent as a list of byte values instead of its text.
-- **Claude 4.7 and later work with a reasoning effort.** These models reject the
-  fixed thinking budget Tagvico sent; they now get adaptive thinking with the
-  matching effort level. The two highest levels are no longer refused before
-  the request is sent.
 - **Regenerating the API key keeps the other settings.** The endpoint rewrote
   `data/.env` without quotes, which cut multi-line prompts and values
   containing `#`.
@@ -33,6 +153,28 @@ environment variables and the database schema are unchanged.
   secret while the backend is still writing it.
 - A failed request in a backend route no longer stops the whole server, and a
   port that is already in use ends the start with a clear error.
+- **Saving a document by hand no longer loses data.** An unknown tag was
+  dropped silently, a tag named like a number was read as an id, and a save
+  that Paperless refused was reported as done.
+- **Custom fields and existing tags survive.** Filing a document keeps the
+  custom fields and tags it does not change.
+- **An approval never empties custom fields.** When Paperless failed while they
+  were being read, they counted as empty and applying a suggestion could drop
+  them. The approval now stops and can be repeated.
+- **Dates are never made up.** "31 August 2026" was stored as 1 January 1990. It
+  is now read correctly, also in German and French, and text that is not a
+  date leaves the current one alone.
+- A changed write mode also applies to a scan started right after saving.
+- `%RESTRICTED_TAGS%` in a prompt is replaced with your tags; it was always
+  empty. Select fields show their options instead of `[object Object]`.
+- Signing in takes the same time for a wrong password and an unknown username.
+- Tags recorded for "maximum tags per document" keep their own id when another
+  suggested tag was skipped.
+- "Existing document types only" is respected.
+- An interrupted tag clean-up can be started again instead of running forever.
+- "Processed today" counts from local midnight.
+- Prompts and document text are no longer written to log files.
+- An upload through a bot is not filed a second time by a scan or webhook.
 
 ### Changed
 
@@ -40,10 +182,28 @@ environment variables and the database schema are unchanged.
   and Debian 12.
 - Running from source needs Node.js 22.13 or newer (Node.js 20 is end of life)
   and pnpm 11. Node.js 24 now installs without a compiler.
-- Updated to AI SDK 7, OpenAI SDK 7, Anthropic SDK 1, Express 5, better-sqlite3
+- Updated to AI SDK 7, OpenAI SDK 7, Express 5, better-sqlite3
   13, dotenv 18, EJS 7, TypeScript 6 and ESLint 10, plus current minor versions
   of Next.js, React and the remaining dependencies.
-- Removed six unused dependencies and the unreachable legacy settings handler.
+- Removed nine unused dependencies, the unreachable legacy settings handler and
+  the unreachable direct Azure and Claude adapters.
+- API: a change that names a record or carries document text has to say for which
+  Paperless connection it was made. Send the value of the response header
+  `X-Tagvico-Connection`, which came with the record, as the same header or as
+  `connection` in the JSON body. Without it, or with an outdated one, the answer
+  is 409. This affects `/review/:id/*`, `/api/history/:id/restore` and `/rescan`,
+  `/manual/analyze`, `/manual/updateDocument`, `/api/reset-documents`,
+  `/api/ocr/queue`, `/api/ocr/process/:id`, `/api/failures/:id/*`, `/api/ignored`,
+  `/api/tag-exceptions/:id/*` and `/api/tags/unmanaged/cleanup`. Unchanged are
+  the webhook, `/api/scan/now` and `/stop`, `/api/reconciliation/run`,
+  `/api/reset-all-documents`, `/api/settings/clear-tag-cache` and
+  `/api/tag-groups`.
+- API: ids of review suggestions and tag exceptions are large random numbers now,
+  so a deleted one is never used again.
+- API: requests to `/api/*` without a login answer 401 with JSON instead of a
+  redirect. `POST /api/webhook/document` answers 202 before the document is
+  processed, and errors are JSON with a matching status. `/sampleData/:id` is
+  gone.
 
 ## 3.5.1 - 2026-12-14
 

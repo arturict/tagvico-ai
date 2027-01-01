@@ -6,6 +6,7 @@ import { useToast } from '@/components/ui/toast';
 import { caseFromRow } from './case-mapper';
 import { zurichToday } from './dates';
 import type { InboxApproval, InboxCase, InboxMember, InboxReview } from './types';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 export const APPROVAL_REASON = 'Only an owner or adult can approve changes.';
 
@@ -19,7 +20,7 @@ class RequestError extends Error {
 }
 
 export async function request(url: string, method: string, body?: unknown): Promise<Row> {
-  const response = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const response = await apiFetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
   const payload = await response.json().catch(() => ({})) as Row;
   if (!response.ok) throw new RequestError(typeof payload.error === 'string' && payload.error ? payload.error : 'The request failed', response.status, payload);
   return payload;

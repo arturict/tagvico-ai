@@ -1,10 +1,10 @@
-import { apiError, ApiError, requireApiUser } from '@/lib/server/auth';
+import { apiError, ApiError, requireApiUser, readsRecords } from '@/lib/server/auth';
 import { workspaceFor } from '@/lib/server/workspace';
 import { backendBearerHeaders } from '../../../../services/backendProxyAuth';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(request: Request) {
+export const GET = readsRecords(async (request: Request) => {
   try {
     const user = await requireApiUser();
     const backend = process.env.TAGVICO_BACKEND_URL || 'http://127.0.0.1:3001';
@@ -26,4 +26,4 @@ export async function GET(request: Request) {
     console.error('[review-queue] Could not list pending suggestions:', error);
     return apiError(error instanceof ApiError ? error : new ApiError(500, 'The review queue is unavailable.'));
   }
-}
+});

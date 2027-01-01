@@ -8,6 +8,7 @@ import type {
   CompanionModelProvider,
   CompanionModelSelection
 } from '@root/contracts/companion';
+import { apiFetch } from '@/lib/client/api-fetch';
 
 /** The provider registry's badge ("New") travels with the catalog when the server sends it. */
 type CatalogProvider = CompanionModelProvider & { badge?: string | null };
@@ -43,7 +44,7 @@ export function ChatModelChip({
     setError('');
     onState?.('loading');
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/companion/models?sessionId=${encodeURIComponent(sessionId)}${refresh ? '&refresh=1' : ''}`,
         { cache: 'no-store' }
       );
@@ -93,7 +94,7 @@ export function ChatModelChip({
     setSaving(true);
     setError('');
     try {
-      const response = await fetch('/api/companion/models', {
+      const response = await apiFetch('/api/companion/models', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId, selection: next })

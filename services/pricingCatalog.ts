@@ -20,6 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import https from 'https';
 import { resolveDataDirectory } from './dataDirectory';
+import { errorText as errorMessage } from './safeError';
 
 interface CatalogEntry {
   input: number;
@@ -30,9 +31,25 @@ interface CatalogEntry {
 interface CatalogFile {
   fetchedAt: number;
   source: string;
-  // keyed by normalised model id (no provider prefix, no version suffix)
+  // keyed by normalised model id (no provider prefix)
   models: Record<string, CatalogEntry>;
+  /** What each provider Tagvico supports charges, by its own model id. */
+  providers?: Record<string, Record<string, CatalogEntry>>;
 }
+
+/** Tagvico provider id -> models.dev provider id. */
+const PROVIDER_KEYS: Record<string, string> = {
+  openai: 'openai',
+  // A plan is not billed per token; the API price shows what the usage is worth.
+  chatgpt: 'openai',
+  codex: 'openai',
+  copilot: 'github-copilot',
+  openrouter: 'openrouter',
+  opencode: 'opencode-go',
+  'ollama-cloud': 'ollama-cloud'
+};
+/** For a model without a provider match, its maker's price counts first. */
+const MAKERS = new Set(['openai', 'anthropic', 'google', 'mistral', 'deepseek', 'xai', 'alibaba', 'moonshotai', 'zai', 'minimax']);
 
 const SOURCE_URL = 'https://models.dev/api.json';
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -47,12 +64,14 @@ const cachePath = path.join(dataDir, 'model-pricing-cache.json');
 let memoryCache: CatalogFile | null = null;
 let refreshing = false;
 
-function normalizeKey(modelId: string): string {
+function normalizeKey(modelId: unknown): string {
   return String(modelId ?? '')
     .toLowerCase()
     .trim()
-    .replace(/^[a-z0-9.-]+\//, '')
-    .replace(/:[a-z0-9-]+$/, '');
+    // "openai/gpt-6-luna" -> "gpt-6-luna"
+    .replace(/^~?[a-z0-9.-]+\//, '')
+    // Router variants such as ":free". An Ollama tag such as ":20b" stays.
+    .replace(/:(?:free|batch|nitro|floor|online|extended|exacto|thinking|beta|tee)$/, '');
 }
 
 // The model label surfaces on the dashboard inside a raw HTML string, and on
@@ -68,38 +87,41 @@ function toPrice(value: unknown): number {
   return Number.isFinite(n) && n >= 0 ? n : NaN;
 }
 
-/**
- * Flatten the models.dev document into a normalised { modelId -> price } map.
- * When several providers expose the same model id, the cheapest input rate
- * wins so estimates stay conservative.
- */
-function buildCatalog(raw: unknown): Record<string, CatalogEntry> {
-  const models: Record<string, CatalogEntry> = {};
-  if (!raw || typeof raw !== 'object') return models;
+type Catalog = Pick<CatalogFile, 'models'> & { providers: NonNullable<CatalogFile['providers']> };
 
-  for (const provider of Object.values(raw as Record<string, unknown>)) {
+/** Reduces the models.dev document to the prices Tagvico looks up. */
+function buildCatalog(raw: unknown): Catalog {
+  const models: Record<string, CatalogEntry & { maker?: boolean }> = {};
+  const providers: Catalog['providers'] = {};
+  const wanted = new Set(Object.values(PROVIDER_KEYS));
+
+  for (const [providerId, provider] of Object.entries((raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>)) {
     const providerModels = (provider as { models?: unknown })?.models;
     if (!providerModels || typeof providerModels !== 'object') continue;
 
     for (const [modelId, model] of Object.entries(providerModels as Record<string, unknown>)) {
-      const cost = (model as { cost?: { input?: unknown; output?: unknown } })?.cost;
+      const { cost, name } = (model || {}) as { cost?: { input?: unknown; output?: unknown }; name?: unknown };
       if (!cost) continue;
       const input = toPrice(cost.input);
       const output = toPrice(cost.output);
       if (!Number.isFinite(input) || !Number.isFinite(output)) continue;
+      const entry = { input, output, label: sanitizeLabel(name || modelId, modelId) };
+      if (wanted.has(providerId)) (providers[providerId] ||= {})[modelId.toLowerCase()] = entry;
 
-      const label = String((model as { name?: unknown })?.name || modelId);
-      const safeLabel = sanitizeLabel(label, modelId);
+      // Free resellers and trial listings say nothing about the usual price.
       const key = normalizeKey(modelId);
-      if (!key) continue;
-
+      if (!key || input + output === 0) continue;
+      const maker = MAKERS.has(providerId);
       const existing = models[key];
-      if (!existing || input < existing.input) {
-        models[key] = { input, output, label: safeLabel };
+      if (!existing || (maker && !existing.maker) || (maker === Boolean(existing.maker) && input < existing.input)) {
+        models[key] = { ...entry, ...(maker ? { maker } : {}) };
       }
     }
   }
-  return models;
+  return {
+    models: Object.fromEntries(Object.entries(models).map(([key, { input, output, label }]) => [key, { input, output, label }])),
+    providers
+  };
 }
 
 function readDiskCache(): CatalogFile | null {
@@ -160,15 +182,15 @@ async function refresh(): Promise<void> {
   refreshing = true;
   try {
     const raw = await fetchRaw(SOURCE_URL);
-    const models = buildCatalog(raw);
+    const { models, providers } = buildCatalog(raw);
     if (Object.keys(models).length > 0) {
-      const file: CatalogFile = { fetchedAt: Date.now(), source: SOURCE_URL, models };
+      const file: CatalogFile = { fetchedAt: Date.now(), source: SOURCE_URL, models, providers };
       memoryCache = file;
       writeDiskCache(file);
       console.log(`[INFO] Model pricing catalog refreshed from models.dev (${Object.keys(models).length} models)`);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     console.warn(`[WARNING] Could not refresh model pricing from models.dev; using cached/static prices: ${message}`);
   } finally {
     refreshing = false;
@@ -177,7 +199,8 @@ async function refresh(): Promise<void> {
 
 function ensureLoaded(): CatalogFile | null {
   if (!memoryCache) memoryCache = readDiskCache();
-  const stale = !memoryCache || Date.now() - memoryCache.fetchedAt > CACHE_TTL_MS;
+  // A cache written by an older version has no provider prices yet.
+  const stale = !memoryCache?.providers || Date.now() - memoryCache.fetchedAt > CACHE_TTL_MS;
   if (stale) {
     // Fire-and-forget; current request uses whatever cache we already have.
     void refresh();
@@ -186,12 +209,17 @@ function ensureLoaded(): CatalogFile | null {
 }
 
 /**
- * Synchronous price lookup for a normalised model id. Returns null when the
- * dynamic catalog has no entry (caller should fall back to the static book).
+ * Synchronous price lookup: first what this provider charges, then the usual
+ * price of the model. Returns null when the dynamic catalog has no entry
+ * (caller should fall back to the static book).
  */
-function lookupPrice(modelId: unknown): { input: number; output: number; label: string } | null {
+function lookupPrice(modelId: unknown, provider?: unknown): { input: number; output: number; label: string } | null {
   const catalog = ensureLoaded();
   if (!catalog) return null;
+  const offered = catalog.providers?.[PROVIDER_KEYS[String(provider ?? '').toLowerCase()]];
+  const id = String(modelId ?? '').toLowerCase().trim();
+  const own = offered?.[id] || offered?.[id.replace(/[-:]cloud$/, '')] || offered?.[id.replace(/-\d{4}-\d{2}-\d{2}$/, '')];
+  if (own) return { ...own };
   const key = normalizeKey(String(modelId ?? ''));
   if (!key) return null;
 
@@ -216,4 +244,4 @@ function warmUp(): void {
   ensureLoaded();
 }
 
-module.exports = { lookupPrice, refresh, warmUp, normalizeKey };
+module.exports = { lookupPrice, refresh, warmUp, normalizeKey, buildCatalog };

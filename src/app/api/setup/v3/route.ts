@@ -2,8 +2,7 @@ import { setupV3Schema } from '@root/contracts/provider';
 import { apiError, ApiError, readJsonBody } from '@/lib/server/auth';
 import { assertInitialSetupOpen } from '@/lib/server/initial-setup';
 
-const providerRegistryModule = require('@root/services/providerRegistry');
-const providerRegistry = providerRegistryModule.default || providerRegistryModule;
+import providerRegistry from '@root/services/providerRegistry';
 
 export async function POST(request: Request) {
   try {

@@ -6,12 +6,15 @@ import type {
 } from '../contracts/tagUnification';
 import { tagUnificationModelOutputSchema } from '../contracts/tagUnification';
 import providerDiscoveryService from './providerDiscoveryService';
+import { gatewayHeaders } from './gatewayHeaders';
 import providerRegistry from './providerRegistry';
 import { getEffectiveProviderEnvironment } from './settingsV3Service';
 import codexService from './codexService';
 import chatgptPlanService from './chatgptPlanService';
 import copilotService from './copilotService';
 import companionModelService from './companionModelService';
+import { modelFetch } from './modelGate';
+import { ProviderError, providerError } from './providerFailure';
 
 type Environment = Record<string, string | undefined>;
 type ProviderDefinition = NonNullable<ReturnType<typeof providerRegistry.getProviderDefinition>>;
@@ -116,6 +119,7 @@ async function aiSdkAnalyze(
   if (definition.runtimeAdapter === 'ai-sdk-openai') {
     const sdk = await nativeImport('@ai-sdk/openai') as typeof import('@ai-sdk/openai');
     const provider = sdk.createOpenAI({
+      fetch: modelFetch,
       apiKey: providerRegistry.secretFor(definition, env),
       baseURL: baseUrlFor(definition, env)
     });
@@ -124,8 +128,10 @@ async function aiSdkAnalyze(
     const sdk = await nativeImport('@ai-sdk/openai-compatible') as typeof import('@ai-sdk/openai-compatible');
     const base = baseUrlFor(definition, env);
     const provider = sdk.createOpenAICompatible({
+      fetch: modelFetch,
       name: `tagvico-${definition.id}`,
       baseURL: definition.runtimeAdapter === 'native-ollama' ? `${base}/v1` : base,
+      headers: gatewayHeaders(base),
       apiKey: providerRegistry.secretFor(definition, env) || 'tagvico'
     });
     model = provider.chatModel(input.modelId);
@@ -155,34 +161,46 @@ async function analyze(
 ): Promise<{ output: TagUnificationModelOutput; snapshotHash: string }> {
   const env = await environment();
   const { definition } = await assertLiveModel(input, env);
-  const prompt = promptFor(tags);
-  let output: TagUnificationModelOutput;
+  const output = await askModel(definition, input, env, promptFor(tags)).catch((error: unknown) => {
+    // The AI SDK's wording for "the model answered, but not in the requested shape".
+    if (error instanceof Error && /no object generated/i.test(error.message)) {
+      throw new ProviderError('The model did not return usable tag suggestions. Choose another model and try again.', 'document');
+    }
+    throw providerError(error);
+  });
+  return {
+    output,
+    snapshotHash: crypto.createHash('sha256').update(JSON.stringify(tags)).digest('hex')
+  };
+}
+
+async function askModel(
+  definition: ProviderDefinition,
+  input: TagUnificationAnalyzeInput,
+  env: Environment,
+  prompt: string
+): Promise<TagUnificationModelOutput> {
   if (definition.runtimeAdapter === 'chatgpt-plan') {
     const text = await chatgptPlanService.generateText(prompt, undefined, {
       model: input.modelId,
       reasoningEffort: input.reasoningEffort,
       outputSchema: outputJsonSchema
     });
-    output = parseJsonObject(text);
+    return parseJsonObject(text);
   } else if (definition.runtimeAdapter === 'codex-runtime') {
     const text = await codexService.generateText(prompt, undefined, {
       model: input.modelId,
       reasoningEffort: input.reasoningEffort,
       outputSchema: outputJsonSchema
     });
-    output = parseJsonObject(text);
+    return parseJsonObject(text);
   } else if (definition.runtimeAdapter === 'copilot-sdk') {
-    output = parseJsonObject(await copilotService.generateText(
+    return parseJsonObject(await copilotService.generateText(
       `${prompt}\n\nReturn exactly one JSON object and no code fence.`,
-      { model: input.modelId }
+      { model: input.modelId, reasoningEffort: input.reasoningEffort }
     ));
-  } else {
-    output = await aiSdkAnalyze(definition, input, env, prompt);
   }
-  return {
-    output,
-    snapshotHash: crypto.createHash('sha256').update(JSON.stringify(tags)).digest('hex')
-  };
+  return aiSdkAnalyze(definition, input, env, prompt);
 }
 
 const tagUnificationInference = { analyze, configuredProviders };

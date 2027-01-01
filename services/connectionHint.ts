@@ -79,6 +79,18 @@ export function describePaperlessConnectionError(code: string, url: string): str
   }
 }
 
-const connectionHint = { describePaperlessConnectionError, isLoopbackUrl };
+/**
+ * Paperless-ngx 3 answers every request with a plain "Bad Request" page when it
+ * is addressed by a host name it was not told about, which is what happens to
+ * a Compose service name once PAPERLESS_URL is set. Its API answers with JSON.
+ */
+export function describeRefusedHost(status: number | undefined, body: unknown, url: string): string | null {
+  if (status !== 400 || typeof body !== 'string' || !body.trim().startsWith('<')) return null;
+  const hostname = hostnameOf(url);
+  return `Paperless does not accept requests for the host name ${hostname} (HTTP 400). ` +
+    `Add ${hostname} to PAPERLESS_ALLOWED_HOSTS in the Paperless settings and restart Paperless.`;
+}
+
+const connectionHint = { describePaperlessConnectionError, describeRefusedHost, isLoopbackUrl };
 export default connectionHint;
 module.exports = connectionHint;

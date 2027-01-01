@@ -11,11 +11,17 @@ const sourceDirectory = path.resolve(__dirname, '..', 'src', 'components', 'sett
 const cacheDirectory = path.resolve(__dirname, '..', 'node_modules', '.cache');
 fs.mkdirSync(cacheDirectory, { recursive: true });
 const outputDirectory = fs.mkdtempSync(path.join(cacheDirectory, 'tagvico-plan-card-'));
-for (const name of ['chatgpt-plan-sign-in.tsx', 'inline-status.tsx', 'provider-auth.ts']) {
-  const output = ts.transpileModule(fs.readFileSync(path.join(sourceDirectory, name), 'utf8'), {
+function compile(file) {
+  const output = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 }
   });
-  fs.writeFileSync(path.join(outputDirectory, name.replace(/\.tsx?$/, '.js')), output.outputText);
+  const code = output.outputText.replace(/require\("@(?:root)?\/[^"]*\/([^"/]+)"\)/g, 'require("./$1")');
+  fs.writeFileSync(path.join(outputDirectory, path.basename(file).replace(/\.tsx?$/, '.js')), code);
+}
+compile(path.resolve(__dirname, '..', 'src', 'lib', 'client', 'api-fetch.ts'));
+compile(path.resolve(__dirname, '..', 'contracts', 'connection.ts'));
+for (const name of ['chatgpt-plan-sign-in.tsx', 'inline-status.tsx', 'provider-auth.ts']) {
+  compile(path.join(sourceDirectory, name));
 }
 const { renderToStaticMarkup } = require('react-dom/server');
 const React = require('react');

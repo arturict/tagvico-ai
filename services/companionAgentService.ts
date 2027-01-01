@@ -3,12 +3,14 @@
 // cannot call tools natively (Codex, Copilot). The ChatGPT plan calls tools
 // itself through the AI SDK like the OpenAI API. The Next route
 // only wires these to a model and a response stream.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import * as actionCenter from '../models/actionCenter';
 import * as actionSync from './actionSyncService';
 import {
   classifyCompanionToolError,
+  COMPANION_TOOL_ERRORS,
   companionDocumentIds,
   companionToolActivity,
   groundCompanionCitations,
@@ -142,9 +144,9 @@ export type CompanionToolExecutors = Record<CompanionToolName, (input: unknown) 
 async function resolveTag(context: CompanionToolContext, input: { tagId?: number; tagName?: string }) {
   if (input.tagId) return actionSync.getPaperlessTag(context.householdId, context.memberId, input.tagId);
   const requested = String(input.tagName || '').trim();
-  const tags = await actionSync.listPaperlessTags(context.householdId, context.memberId, requested, 50);
-  const tag = tags.find((candidate: { name?: unknown }) =>
-    String(candidate.name || '').localeCompare(requested, undefined, { sensitivity: 'accent' }) === 0);
+  const [tag, another] = await actionSync.paperlessTagsNamed(context.householdId, context.memberId, requested);
+  // The proposal would only show the name, so nobody could see that it is the wrong one.
+  if (another) throw new Error(COMPANION_TOOL_ERRORS.ambiguousTag);
   if (!tag) throw new Error(`No exact Paperless tag named "${requested}" was found`);
   return actionSync.getPaperlessTag(context.householdId, context.memberId, Number(tag.id));
 }
@@ -152,19 +154,22 @@ async function resolveTag(context: CompanionToolContext, input: { tagId?: number
 /**
  * Validates the input against the tool schema, runs the tool and reduces any
  * failure to one of a few safe sentences, so neither the stream nor the stored
- * message can carry a URL, token or provider response.
+ * message can carry a URL, token or provider response. A streamed answer calls
+ * the tools later, so they keep the scope they were made in (see modelGate.ts).
  */
 function guarded<Name extends CompanionToolName>(
   name: Name,
   run: (input: CompanionToolInput<Name>) => Promise<unknown>
 ) {
-  return async (input: unknown) => {
+  return AsyncLocalStorage.bind(async (input: unknown) => {
     try {
       return await run(companionToolSchemas[name].parse(input) as CompanionToolInput<Name>);
     } catch (error) {
+      // Without `cause`: the original may hold a URL, token or provider response.
+      // eslint-disable-next-line preserve-caught-error
       throw new Error(classifyCompanionToolError(error));
     }
-  };
+  });
 }
 
 /** One implementation per tool, shared by every provider. */

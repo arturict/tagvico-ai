@@ -7,8 +7,7 @@ import providerDiscoveryService from '@root/services/providerDiscoveryService';
 import validateProviderSetupModel from '@root/services/providerSetupValidation';
 import { isLoopbackUrl } from '@root/services/connectionHint';
 
-const providerRegistryModule = require('@root/services/providerRegistry');
-const providerRegistry = providerRegistryModule.default || providerRegistryModule;
+import providerRegistry from '@root/services/providerRegistry';
 const PROBE_WINDOW_MS = 60_000;
 const PROBE_MAX_PER_WINDOW = 20;
 const PROBE_MAX_CONCURRENT = 3;

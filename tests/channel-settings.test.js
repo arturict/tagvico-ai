@@ -296,6 +296,9 @@ test('the bots restart only when a setting they depend on changes', () => {
         await setupService.savePartialConfig({ MAX_TAGS_UNRELATED: '3' });
         await service.reconfigure();
         assert.deepEqual(events, ['stop', 'start'], name + ': unrelated settings leave the bot alone');
+        await setupService.savePartialConfig({ PAPERLESS_API_URL: 'http://' + name + '.internal:8000/api' });
+        await service.reconfigure();
+        assert.equal(events.length, 4, name + ': a new Paperless address restarts the bot');
       }
     })().catch((error) => { console.error(error); process.exit(1); });
   `);

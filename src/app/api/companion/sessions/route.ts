@@ -1,9 +1,9 @@
-import { assertSameOrigin, apiError, requireApiUser } from '@/lib/server/auth';
+import { assertSameOrigin, apiError, requireApiUser, changesRecords, readsRecords } from '@/lib/server/auth';
 import { actionCenter, workspaceFor } from '@/lib/server/workspace';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export const GET = readsRecords(async () => {
   try {
     const user = await requireApiUser();
     const workspace = workspaceFor(user);
@@ -13,9 +13,9 @@ export async function GET() {
   } catch (error) {
     return apiError(error);
   }
-}
+});
 
-export async function POST(request: Request) {
+export const POST = changesRecords(async (request: Request) => {
   try {
     await assertSameOrigin(request);
     const user = await requireApiUser();
@@ -28,4 +28,4 @@ export async function POST(request: Request) {
   } catch (error) {
     return apiError(error);
   }
-}
+});

@@ -11,6 +11,8 @@ const path = require('node:path');
 const test = require('node:test');
 const { spawn } = require('node:child_process');
 
+const { startFakePaperless } = require('./fixtures/fake-paperless');
+
 const root = path.resolve(__dirname, '..');
 const serverPath = path.join(root, 'dist/server.js');
 const oldKey = 'server-runtime-old-key';
@@ -37,7 +39,7 @@ async function until(check, message) {
   }
 }
 
-function startServer(t, { port, paperlessPort, automatic }) {
+function startServer(t, { port, paperlessPort, automatic, settings = {} }) {
   // Installs below a hidden folder must work too, so the name starts with a dot.
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), '.tagvico-server-'));
   const dataDir = path.join(cwd, 'data');
@@ -52,6 +54,7 @@ function startServer(t, { port, paperlessPort, automatic }) {
     `API_KEY=${oldKey}`,
     'AI_PROVIDER=ollama',
     `SYSTEM_PROMPT='${prompt}'`,
+    ...Object.entries(settings).map(([name, value]) => `${name}=${value}`),
     ''
   ].join('\n'));
   // A fresh price cache keeps the server from fetching models.dev.
@@ -67,7 +70,7 @@ function startServer(t, { port, paperlessPort, automatic }) {
       TAGVICO_DATA_DIR: dataDir,
       TAGVICO_AUTH_SECRET: 's'.repeat(48),
       TAGVICO_TELEMETRY_ENABLED: 'no',
-      DISABLE_AUTOMATIC_PROCESSING: automatic ? 'no' : 'yes'
+      ...(automatic === undefined ? {} : { DISABLE_AUTOMATIC_PROCESSING: automatic ? 'no' : 'yes' })
     }
   });
   let output = '';
@@ -82,10 +85,10 @@ function startServer(t, { port, paperlessPort, automatic }) {
   return { child, dataDir, exited, output: () => output };
 }
 
-const call = (port, method, route, { key = oldKey, body } = {}) => fetch(`http://127.0.0.1:${port}${route}`, {
+const call = (port, method, route, { key = oldKey, body, connection } = {}) => fetch(`http://127.0.0.1:${port}${route}`, {
   method,
   redirect: 'manual',
-  headers: { 'x-api-key': key, ...(body ? { 'content-type': 'application/json' } : {}) },
+  headers: { 'x-api-key': key, ...(connection ? { 'x-tagvico-connection': connection } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
   ...(body ? { body: JSON.stringify(body) } : {})
 });
 
@@ -100,7 +103,8 @@ test('the configured server answers bodiless requests, nested queries and API ke
   await until(() => call(port, 'GET', '/health').then((response) => response.ok, () => false), server.output);
 
   // Express 5 leaves req.body undefined here; destructuring it would be a 500.
-  assert.equal((await call(port, 'POST', '/api/reset-documents')).status, 400);
+  const connection = (await call(port, 'GET', '/api/history?draw=1')).headers.get('x-tagvico-connection');
+  assert.equal((await call(port, 'POST', '/api/reset-documents', { connection })).status, 400);
   assert.equal((await call(port, 'POST', '/api/webhook/document')).status, 400);
 
   const sql = require('better-sqlite3');
@@ -139,7 +143,7 @@ test('the configured server answers bodiless requests, nested queries and API ke
   const persisted = require('dotenv').parse(fs.readFileSync(path.join(server.dataDir, '.env')));
   assert.equal(persisted.API_KEY, newKey);
   assert.equal(persisted.SYSTEM_PROMPT, prompt, 'regenerating the key must not damage other settings');
-  assert.equal((await call(port, 'GET', '/api/history?draw=1')).status, 302, 'the old key must stop working');
+  assert.equal((await call(port, 'GET', '/api/history?draw=1')).status, 401, 'the old key must stop working');
   assert.equal((await call(port, 'GET', '/api/history?draw=1', { key: newKey })).status, 200);
 });
 
@@ -164,6 +168,60 @@ test('the startup scan holds the scan lock until it finishes', async (t) => {
   assert.equal((await call(port, 'POST', '/api/scan/stop')).status, 200, 'Stop must reach the startup scan');
   release();
   await until(() => call(port, 'POST', '/api/scan/stop').then((response) => response.status === 409), server.output);
+});
+
+test('schedules start without a restart once setup is finished and Paperless is back', async (t) => {
+  const paperlessPort = await freePort();
+  const port = await freePort();
+  const server = startServer(t, {
+    port,
+    paperlessPort,
+    settings: { TAGVICO_AI_INITIAL_SETUP: 'no', DISABLE_AUTOMATIC_PROCESSING: 'yes' }
+  });
+  await until(() => call(port, 'GET', '/health').then((response) => response.ok, () => false), server.output);
+  assert.match(server.output(), /Setup not completed/);
+
+  const file = path.join(server.dataDir, '.env');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8')
+    .replaceAll('TAGVICO_AI_INITIAL_SETUP=no', 'TAGVICO_AI_INITIAL_SETUP=yes')
+    .replace('DISABLE_AUTOMATIC_PROCESSING=yes', 'DISABLE_AUTOMATIC_PROCESSING=no')
+    .concat('SCAN_INTERVAL="* * * * * *"\n'));
+  await until(() => /Starting scheduled scan/.test(server.output()), server.output);
+  const paperless = await startFakePaperless({ port: paperlessPort, token: 'server-runtime-token' });
+  t.after(() => paperless.close());
+  await until(() => paperless.requests.some((entry) => entry.path === '/api/documents/'), server.output);
+});
+
+test('the webhook checks the key and the document, and answers before the analysis', async (t) => {
+  const paperless = await startFakePaperless({ token: 'server-runtime-token' });
+  t.after(() => paperless.close());
+  paperless.addDocument({ id: 12, title: 'Announced', content: 'Synthetic text that is long enough.' });
+  const port = await freePort();
+  const server = startServer(t, { port, paperlessPort: Number(new URL(paperless.url).port), automatic: false });
+  await until(() => call(port, 'GET', '/health').then((response) => response.ok, () => false), server.output);
+  const announce = async (body, key) => {
+    const response = await call(port, 'POST', '/api/webhook/document', { body, ...(key ? { key } : {}) });
+    return { status: response.status, body: await response.json() };
+  };
+
+  assert.equal((await announce({ url: 'https://paperless.example.com/documents/12/' }, 'wrong-key')).status, 401);
+  assert.equal((await announce({ url: 'https://paperless.example.com/dashboard' })).status, 400);
+  assert.equal((await announce({ url: 'https://paperless.example.com/documents/99/' })).status, 404);
+  paperless.fail('GET /api/documents/12', 500, 1);
+  assert.equal((await announce({ document_id: 12 })).status, 502, 'Paperless repeats a webhook that failed');
+
+  const accepted = await announce({ url: 'https://paperless.example.com/documents/12' });
+  assert.equal(accepted.status, 202);
+  assert.equal(accepted.body.documentId, 12);
+
+  const started = await call(port, 'POST', '/api/scan/now?wait=false');
+  assert.equal(started.status, 202);
+  const status = await until(async () => {
+    const current = await (await call(port, 'GET', '/api/processing-status')).json();
+    return current.scan.last && current;
+  }, server.output);
+  assert.equal(status.scan.running, false);
+  assert.equal(status.scan.last.source, 'manual');
 });
 
 test('the server exits with an error when its port is taken', async (t) => {

@@ -7,9 +7,9 @@ const read = (relativePath) => fs.readFileSync(path.join(__dirname, '..', relati
 
 test('first-run setup verifies both dependencies and resumes without browser-stored secrets', () => {
   const wizard = read('src/components/settings/setup-wizard.tsx');
-  assert.match(wizard, /fetch\('\/api\/paperless\/probe'/);
-  assert.match(wizard, /fetch\('\/api\/setup\/v3\/provider-probe'/);
-  assert.match(wizard, /fetch\('\/api\/setup\/v3\/codex\/login'/);
+  assert.match(wizard, /apiFetch\('\/api\/paperless\/probe'/);
+  assert.match(wizard, /apiFetch\('\/api\/setup\/v3\/provider-probe'/);
+  assert.match(wizard, /apiFetch\('\/api\/setup\/v3\/codex\/login'/);
   assert.match(wizard, /ChatGPT account/);
   assert.match(wizard, /const updateProviderValue/);
   assert.match(wizard, /Connection details changed\. Check the runtime again/);
@@ -68,8 +68,6 @@ test('provider probe validates the selected model and supports catalog-less comp
 
   assert.match(route, /modelId: z\.string\(\)\.trim\(\)\.min\(1\)\.max\(200\)\.optional\(\)/);
   assert.match(route, /PROBE_MAX_CONCURRENT = 3/);
-  assert.match(providerRegistry, /MAX_DISCOVERY_RESPONSE_BYTES = 1024 \* 1024/);
-  assert.match(providerRegistry, /MAX_DISCOVERY_MODELS = 500/);
   assert.match(providerRegistry, /readBoundedResponse\(response\)/);
   assert.match(route, /releaseAdmission = acquireProbeAdmission\(\)/);
   assert.match(route, /finally\s*\{\s*releaseAdmission\?\.\(\)/);
@@ -95,9 +93,6 @@ test('provider probe validates the selected model and supports catalog-less comp
   assert.match(setupService, /SETUP_TOOL_REASONING_TOKEN_BUDGET = 2048/);
   assert.match(setupService, /SETUP_TOOL_STANDARD_TOKEN_BUDGET = 64/);
   assert.match(setupService, /reasoning_effort: chatCompletionsToolReasoningEffort\(model\)/);
-  assert.match(setupService, /\{ forceCompletionTokens: true \}/);
-  assert.match(setupService, /\{ forceStandardTokens: true \}/);
-  assert.match(setupService, /max_completion_tokens\|unsupported/);
   assert.match(setupService, /\/api\/chat/);
   assert.match(setupService, /message\?\.tool_calls/);
   assert.match(setupService, /SETUP_VALIDATION_TIMEOUT_MS = 15_000/);
@@ -162,7 +157,6 @@ test('setup is serialized and remains retryable until the owner exists', () => {
     handler.indexOf('documentModel.addUser') < handler.lastIndexOf("savePartialConfig({ TAGVICO_AI_INITIAL_SETUP: 'yes' })")
   );
   assert.match(handler, /Initial setup remains open for retry/);
-  assert.match(read('services/paperlessService.ts'), /timeout: PAPERLESS_REQUEST_TIMEOUT_MS/);
   assert.match(setupRoutes, /const effectiveSetupConfig = setupService\.effectiveConfig\(buildConfigForSave\(req\.body\)\)/);
   assert.match(setupRoutes, /effectiveSetupConfig\.PAPERLESS_API_TOKEN/);
   assert.match(
@@ -175,29 +169,11 @@ test('setup is serialized and remains retryable until the owner exists', () => {
   assert.match(setupService, /config = this\.effectiveConfig\(config\)/);
   assert.match(setupService, /runtimeConfig\.injectedEnvironment = injectedEnvironment/);
   assert.match(setupRoutes, /OLLAMA_API_KEY: providerPayload\.provider === 'ollama'/);
-  assert.match(setupRoutes, /'OLLAMA_API_KEY'/);
-  assert.match(setupService, /config\.OLLAMA_MODEL,\s*config\.OLLAMA_API_KEY/);
-  assert.match(setupService, /config\.OLLAMA_CLOUD_MODEL,\s*config\.OLLAMA_CLOUD_API_KEY/);
   assert.doesNotMatch(setupService, /OLLAMA_CLOUD_API_KEY \|\| config\.OLLAMA_API_KEY/);
   const runtimeConfig = read('config/config.ts');
   assert.match(runtimeConfig, /ollama:\s*\{\s*apiKey: process\.env\.OLLAMA_API_KEY \|\| ''/);
   assert.match(runtimeConfig, /ollamaCloud:\s*\{\s*apiKey: process\.env\.OLLAMA_CLOUD_API_KEY \|\| ''/);
   assert.doesNotMatch(runtimeConfig, /OLLAMA_CLOUD_API_KEY \|\| process\.env\.OLLAMA_API_KEY/);
-});
-
-test('first-run scan scheduling can be enabled later without restarting', () => {
-  const server = read('server.ts');
-  const registration = server.indexOf('scanScheduler.register(async () =>');
-  const setupCheck = server.indexOf('const isConfigured = await setupService.isConfigured()', registration);
-
-  assert.ok(registration >= 0);
-  assert.ok(setupCheck > registration);
-  assert.match(server, /if \(!await setupService\.isConfigured\(\)\) return/);
-  assert.match(server, /await scanDocuments\(\)/);
-  const setupService = read('services/setupService.ts');
-  assert.match(setupService, /const persistedEnvironment = this\.readPersistedEnvironment\(\)/);
-  assert.match(setupService, /delete process\.env\[key\]/);
-  assert.match(setupService, /process\.env\[key\] = value/);
 });
 
 test('Copilot setup probes bound startup, auth, model discovery, and cleanup', () => {

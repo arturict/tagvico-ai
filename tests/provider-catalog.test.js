@@ -12,8 +12,8 @@ test('subscription and cloud providers normalize to first-class provider IDs', (
   assert.equal(catalog.normalizeProvider('opencode'), 'opencode');
   assert.equal(catalog.normalizeProvider('copilot'), 'copilot');
   assert.equal(catalog.normalizeProvider('ollama-cloud'), 'ollama-cloud');
-  assert.equal(catalog.getDefaultModel('opencode'), 'deepseek-v4-flash');
-  assert.equal(catalog.getDefaultModel('copilot'), 'gpt-5.4-mini');
+  assert.equal(catalog.getDefaultModel('opencode'), 'glm-5.3-flash');
+  assert.equal(catalog.getDefaultModel('copilot'), 'gpt-6-luna');
 });
 
 test('OpenAI accepts custom model IDs without inventing an account catalog', () => {

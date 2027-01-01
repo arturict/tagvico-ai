@@ -1,5 +1,6 @@
 import setupService from './setupService';
 
+const { OPENCODE_BASE_URL } = require('./providerCatalogService');
 const typesafeService = require('./typesafeService');
 
 type ProviderSetupValues = Record<string, string>;
@@ -35,7 +36,7 @@ async function validateProviderSetupModel(
       );
     case 'opencode':
       return setupService.validateCustomConfig(
-        values.baseUrl || 'https://opencode.ai/zen/go/v1',
+        values.baseUrl || OPENCODE_BASE_URL,
         values.apiKey,
         model
       );

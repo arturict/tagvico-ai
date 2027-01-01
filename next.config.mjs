@@ -1,8 +1,9 @@
-import type { NextConfig } from 'next';
-
+// Plain JavaScript on purpose: for a TypeScript file `next start` would need the
+// 99 MB compiler, which the Docker image leaves out.
 const backend = process.env.TAGVICO_BACKEND_URL || 'http://127.0.0.1:3001';
 
-const nextConfig: NextConfig = {
+/** @type {import('next').NextConfig} */
+const nextConfig = {
   poweredByHeader: false,
   serverExternalPackages: ['better-sqlite3'],
   async redirects() {
