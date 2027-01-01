@@ -208,6 +208,10 @@ pub fn unfence(raw: str) -> Option<std.json.Value> {
     if v.is_object() { .Some(v.clone()) } else { .None }
 }
 
+/// Whether a document's preview goes along. Models on Ollama often read text only and refuse a
+/// request with an image, so they get the text alone, as in the current version.
+fn takes_picture(provider: str) -> bool { !(provider == "ollama" || provider == "ollama-cloud") }
+
 fn picture(c: tagvico.conf.Conf, doc: i64) -> str needs { tagvico.net.Http, tagvico.conf.Boot } {
     let r = tagvico.net.send(tagvico.net.Call {
         method: .Get, url: "${c.paperless_url()}/documents/$doc/thumb/", auth: "Token ${c.get("PAPERLESS_API_TOKEN")}",
@@ -234,7 +238,7 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
     let most = room.to_u64() * 3
     let text = if content.len() <= most { content.clone() } else { content[0..std.text.floor_char_boundary(content, most)].clone() }
     let parts: Vec<std.json.Value> = [tagvico.js.obj([("type", tagvico.js.text("text")), ("text", tagvico.js.text(text))])]
-    let image = picture(c, doc)
+    let image = if takes_picture(m.provider) { picture(c, doc) } else { "" }
     if !image.is_empty() { parts.push(tagvico.js.obj([("type", tagvico.js.text("image_url")), ("image_url", tagvico.js.obj([("url", tagvico.js.text(image))]))])) }
     let r = complete(m, [say("system", system), tagvico.js.obj([("role", tagvico.js.text("user")), ("content", tagvico.js.list(parts))])])?
     let raw = tagvico.js.s(message(r), "content")
@@ -249,6 +253,11 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
     // An error with empty fields around it is no answer.
     if tagvico.js.b(found, "error") && tagvico.js.s(found, "title").is_empty() { fail tagvico.Fault.new(502, "The AI model answered with an error instead of metadata") }
     Found { document: found, metrics }
+}
+
+test "sends the preview to every provider but Ollama" {
+    for p in ["ollama", "ollama-cloud"] { assert !takes_picture(p) }
+    for p in ["openai", "openrouter", "opencode", "compatible"] { assert takes_picture(p) }
 }
 
 test "reads fenced answers and holds unsure fields" {

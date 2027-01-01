@@ -676,14 +676,20 @@ fn details(db: tagvico.db.Conn, id: i64) -> std.json.Value needs { tagvico.db.Sq
     let events: Vec<std.json.Value> = []
     for r in db.rows("SELECT * FROM history_documents WHERE document_id = ? ORDER BY created_at DESC, id DESC", [.I(id)])? {
         let e = r.clone()
-        for k in ["tags", "diff", "metadata", "metrics"] { e = tagvico.js.with(e, k, tagvico.js.parse(tagvico.js.s(r, k)) ?? .Null) }
+        for k in ["tags", "diff"] { e = tagvico.js.with(e, k, tagvico.js.parse(tagvico.js.s(r, k)) ?? .Null) }
+        for (k, column) in [("metadata", "metadata_json"), ("metrics", "metrics_json")] { e = tagvico.js.with(e, k, tagvico.js.parse(tagvico.js.s(r, column)) ?? tagvico.js.obj([])) }
         events.push(e)
     }
     if events.is_empty() { fail tagvico.Fault.missing("No history row for document") }
     let latest = events[0].clone()
+    let metrics = tagvico.js.get(latest, "metrics")
+    // An undo has no token counts of its own; then the last analysis counts.
+    if tagvico.js.keys(metrics).is_empty() {
+        metrics = db.row("SELECT promptTokens, completionTokens, totalTokens, created_at FROM openai_metrics WHERE document_id = ? ORDER BY datetime(created_at) DESC, id DESC LIMIT 1", [.I(id)])? ?? tagvico.js.obj([])
+    }
     tagvico.js.obj([
         ("documentId", tagvico.js.num(id)), ("latest", latest.clone()), ("events", tagvico.js.list(events)), ("original", original(db, id)? ?? tagvico.js.obj([])),
-        ("metadata", tagvico.js.get(latest, "metadata")), ("metrics", tagvico.js.get(latest, "metrics")),
+        ("metadata", tagvico.js.get(latest, "metadata")), ("metrics", metrics),
     ])
 }
 

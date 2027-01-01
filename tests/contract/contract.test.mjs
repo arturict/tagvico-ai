@@ -290,12 +290,15 @@ test('keeps a history and can undo', async () => {
   assert.deepEqual(data.data[0].tags.map((tag) => tag.name), ['Energy']);
   const details = await call('GET', `/api/history/${docs.apply}/details`);
   assert.equal(details.data.original.title, 'scan-0001');
+  assert.equal(details.data.metadata.title, filing.title);
+  assert.ok(details.data.metrics.totalTokens > 0, 'the tokens of the analysis are kept');
   assert.ok((await call('GET', `/api/history/${docs.apply}/diff`)).data.diff.some((entry) => entry.field === 'title' && entry.after === filing.title));
   assert.equal((await call('GET', '/api/history/999999/diff')).status, 404);
   assert.equal((await call('POST', `/api/history/${docs.apply}/restore`, {})).status, 200);
   const document = await paperless(`/documents/${docs.apply}/`);
   assert.equal(document.title, 'scan-0001');
   assert.deepEqual(document.tags, []);
+  assert.ok((await call('GET', `/api/history/${docs.apply}/details`)).data.metrics.totalTokens > 0, 'also after an undo');
 });
 
 test('ignores and un-ignores documents', async () => {
