@@ -1,0 +1,71 @@
+/// Stored conversations with the assistant.
+namespace tagvico.sessions
+
+pub fn create(db: tagvico.db.Conn, w: tagvico.household.Workspace) -> str needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let id = tagvico.crypt.uuid()?
+    let _ = db.run("INSERT INTO companion_sessions (id, household_id, member_id, channel) VALUES (?, ?, ?, 'web')", [tagvico.db.t(id), tagvico.db.t(w.household), tagvico.db.t(w.member)])?
+    id
+}
+
+pub fn latest(db: tagvico.db.Conn, w: tagvico.household.Workspace) -> str needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let row = db.row("SELECT id FROM companion_sessions WHERE household_id=? AND member_id IS ? AND channel='web' ORDER BY updated_at DESC, created_at DESC LIMIT 1", [tagvico.db.t(w.household), tagvico.db.t(w.member)])?
+    if row is .Some(r) { tagvico.js.s(r, "id") } else { create(db, w)? }
+}
+
+/// The member's own conversations, newest first.
+pub fn all(db: tagvico.db.Conn, w: tagvico.household.Workspace) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    tagvico.js.list(db.rows("SELECT cs.id, cs.title, cs.channel, cs.created_at, cs.updated_at, COUNT(cm.id) AS message_count,
+        COALESCE((SELECT json_extract(content_json, '$$.text') FROM companion_messages preview
+          WHERE preview.session_id=cs.id AND preview.role IN ('user','assistant') ORDER BY preview.created_at DESC, preview.rowid DESC LIMIT 1), '') AS preview
+      FROM companion_sessions cs LEFT JOIN companion_messages cm ON cm.session_id=cs.id AND cm.role IN ('user','assistant')
+      WHERE cs.household_id=? AND cs.member_id IS ? AND cs.channel='web'
+      GROUP BY cs.id ORDER BY cs.updated_at DESC, cs.created_at DESC, cs.rowid DESC LIMIT 100", [tagvico.db.t(w.household), tagvico.db.t(w.member)])?)
+}
+
+/// Refuses a conversation that is not this member's own.
+pub fn own(db: tagvico.db.Conn, w: tagvico.household.Workspace, id: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    if id.is_empty() { fail tagvico.Fault.bad("A companion session is required") }
+    if db.count("SELECT COUNT(*) FROM companion_sessions WHERE id=? AND household_id=? AND member_id IS ?", [tagvico.db.t(id), tagvico.db.t(w.household), tagvico.db.t(w.member)])? == 0 {
+        fail tagvico.Fault.missing("Companion session not found")
+    }
+}
+
+pub fn rename(db: tagvico.db.Conn, w: tagvico.household.Workspace, id: str, raw: str) -> str needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let title = raw.trim().clone()
+    if title.is_empty() { fail tagvico.Fault.bad("A conversation title is required") }
+    let clean = tagvico.actions.required(tagvico.text.squash(title), "Conversation title", 72)?
+    let n = db.run("UPDATE companion_sessions SET title=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND household_id=? AND member_id IS ?", [tagvico.db.t(clean), tagvico.db.t(id), tagvico.db.t(w.household), tagvico.db.t(w.member)])?
+    if n == 0 { fail tagvico.Fault.bad("Companion session not found") }
+    title
+}
+
+pub fn remove(db: tagvico.db.Conn, w: tagvico.household.Workspace, id: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let n = db.run("DELETE FROM companion_sessions WHERE id=? AND household_id=? AND member_id IS ?", [tagvico.db.t(id), tagvico.db.t(w.household), tagvico.db.t(w.member)])?
+    if n == 0 { fail tagvico.Fault.bad("Companion session not found") }
+}
+
+pub fn say(db: tagvico.db.Conn, id: str, role: str, content: std.json.Value) needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let text = content.encode()
+    if text.len() > 131072 { fail tagvico.Fault.bad("Companion message is too large") }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    let _ = db.run("INSERT INTO companion_messages (id, session_id, role, content_json) VALUES (?, ?, ?, ?)", [tagvico.db.t(tagvico.crypt.uuid()?), tagvico.db.t(id), tagvico.db.t(role), tagvico.db.t(text)])?
+    let title = tagvico.text.clip(tagvico.text.squash(tagvico.js.s(content, "text")), 72)
+    if role == "user" && !title.is_empty() {
+        let _ = db.run("UPDATE companion_sessions SET title=? WHERE id=? AND title='New conversation'", [tagvico.db.t(title), tagvico.db.t(id)])?
+    }
+    let _ = db.run("UPDATE companion_sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?", [tagvico.db.t(id)])?
+    db.script("COMMIT")?
+}
+
+/// The newest 200 messages in the order they were said, with their content read.
+pub fn messages(db: tagvico.db.Conn, id: str) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let out: Vec<std.json.Value> = []
+    for r in db.rows("SELECT * FROM (SELECT rowid AS n, * FROM companion_messages WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200) ORDER BY created_at, n", [tagvico.db.t(id)])? {
+        out.push(tagvico.js.obj([
+            ("id", tagvico.js.get(r, "id")), ("role", tagvico.js.get(r, "role")), ("created_at", tagvico.js.get(r, "created_at")),
+            ("content", tagvico.js.parse(tagvico.js.s(r, "content_json")) ?? .Null),
+        ]))
+    }
+    out
+}

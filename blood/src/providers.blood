@@ -1,0 +1,129 @@
+/// The AI providers Settings and Setup offer, with the setting names the current version uses.
+namespace tagvico.providers
+
+pub struct Field { pub key: str, pub label: str, pub env: str, pub old: str, pub url: bool, pub required: bool, pub placeholder: str }
+pub struct Provider { pub id: str, pub name: str, pub description: str, pub icon: str, pub model_env: str, pub fields: Vec<Field>, pub suggested: Vec<str>, pub manual: bool }
+
+fn key(label: str, env: str, required: bool, old: str = "") -> Field { Field { key: "apiKey", label: label.clone(), env: env.clone(), old: old.clone(), url: false, required, placeholder: "" } }
+fn url(label: str, env: str, placeholder: str, old: str = "") -> Field { Field { key: "baseUrl", label: label.clone(), env: env.clone(), old: old.clone(), url: true, required: true, placeholder: placeholder.clone() } }
+
+/// Every provider the current version knows. `ported` tells which ones work here.
+pub fn all() -> Vec<Provider> {
+    [
+        Provider { id: "openrouter", name: "OpenRouter", description: "Cloud model routing with a live account catalog.", icon: "openrouter", model_env: "OPENROUTER_MODEL",
+            fields: [key("API key", "OPENROUTER_API_KEY", true), url("Base URL", "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")], suggested: ["openai/gpt-6-luna", "openai/gpt-6.1-terra", "anthropic/claude-haiku-5.5", "mistralai/mistral-5-flash", "qwen/qwen4-35b-a3b", "openrouter/free"], manual: true },
+        Provider { id: "openai", name: "OpenAI", description: "OpenAI with a live account model catalog.", icon: "openai", model_env: "OPENAI_MODEL",
+            fields: [key("API key", "OPENAI_API_KEY", true)], suggested: ["gpt-6-luna", "gpt-6.1-terra"], manual: true },
+        Provider { id: "compatible", name: "CLI Proxy / Compatible", description: "CLIProxyAPI, LiteLLM, vLLM and other OpenAI-compatible endpoints.", icon: "", model_env: "COMPATIBLE_MODEL",
+            fields: [url("Base URL", "COMPATIBLE_BASE_URL", "http://localhost:8317/v1", "CUSTOM_BASE_URL"), key("API key (optional)", "COMPATIBLE_API_KEY", false, "CUSTOM_API_KEY")], suggested: [], manual: true },
+        Provider { id: "ollama", name: "Ollama", description: "Local or remote Ollama through its OpenAI-compatible address.", icon: "ollama", model_env: "OLLAMA_MODEL",
+            fields: [url("Ollama URL", "OLLAMA_API_URL", "http://localhost:11434"), key("API key (optional)", "OLLAMA_API_KEY", false)], suggested: [], manual: true },
+        Provider { id: "ollama-cloud", name: "Ollama Cloud", description: "Ollama-hosted inference.", icon: "ollama", model_env: "OLLAMA_CLOUD_MODEL",
+            fields: [url("Cloud URL", "OLLAMA_CLOUD_API_URL", "https://ollama.com"), key("API key", "OLLAMA_CLOUD_API_KEY", true)], suggested: [], manual: true },
+        Provider { id: "opencode", name: "OpenCode Go", description: "OpenAI-compatible inference from OpenCode.", icon: "opencode", model_env: "OPENCODE_MODEL",
+            fields: [url("Base URL", "OPENCODE_BASE_URL", "https://opencode.ai/inference/go/openai/v1"), key("API key", "OPENCODE_API_KEY", true)], suggested: ["glm-5.3-flash", "deepseek-v4.1-flash"], manual: true },
+        Provider { id: "chatgpt", name: "ChatGPT", description: "", icon: "openai", model_env: "CHATGPT_MODEL", fields: [], suggested: [], manual: false },
+        Provider { id: "copilot", name: "GitHub Copilot", description: "", icon: "github-copilot", model_env: "COPILOT_MODEL", fields: [], suggested: [], manual: false },
+        Provider { id: "codex", name: "Codex", description: "", icon: "openai", model_env: "CODEX_MODEL", fields: [], suggested: [], manual: false },
+        Provider { id: "typesafe", name: "TypeSafe", description: "", icon: "", model_env: "TYPESAFE_MODEL", fields: [], suggested: [], manual: false },
+    ]
+}
+
+/// The provider `id`, which must exist and work in this version.
+pub fn need(id: str) -> Provider fails { tagvico.Fault } {
+    for p in all() {
+        if p.id == id {
+            if p.fields.is_empty() { fail tagvico.Fault.not_ported("Using ${p.name} as the AI provider") }
+            return p.clone()
+        }
+    }
+    fail tagvico.Fault.bad("Provider instance \"$id\" is not available in this build.")
+}
+
+pub fn value(c: tagvico.conf.Conf, f: Field) -> str needs { tagvico.conf.Boot } {
+    let v = c.get(f.env)
+    if v.is_empty() && !f.old.is_empty() { c.get(f.old) } else { v }
+}
+
+/// An address without credentials, query or fragment, safe to show.
+pub fn public_url(raw: str) -> str {
+    let t = raw.trim().clone()
+    let head: str = if t.starts_with("https://") { "https://" } else if t.starts_with("http://") { "http://" } else { return "" }
+    let rest = tagvico.text.before(tagvico.text.before(t[head.len()..], "?"), "#")
+    let whole = tagvico.text.before(rest, "/")
+    let host = tagvico.text.after(whole, "@")
+    let path = rest[whole.len()..].clone()
+    if host.is_empty() { "" } else { "$head$host$path" }
+}
+
+/// An address a person typed: http or https, without embedded credentials.
+pub fn checked_url(raw: str, field: str, optional: bool = false) -> str fails { tagvico.Fault } {
+    let t = raw.trim().clone()
+    if t.is_empty() && optional { return t }
+    if t.len() > 2048 { fail tagvico.Fault.on_field(400, field, "This address is too long.") }
+    let host = tagvico.text.before(t.replace("https://", "").replace("http://", ""), "/")
+    let odd = false
+    for i in 0..t.len() { if t.byte(i) <= ' ' { odd = true } }
+    if odd || public_url(t).is_empty() || host.contains("@") {
+        fail tagvico.Fault.on_field(400, field, "Enter a full http:// or https:// address without embedded credentials.")
+    }
+    t
+}
+
+/// The settings that `values` (as Setup and Settings send them) change.
+pub fn to_env(id: str, values: std.json.Value) -> Vec<(str, str)> fails { tagvico.Fault } {
+    let p = need(id)?
+    let out: Vec<(str, str)> = []
+    for k in tagvico.js.keys(values) {
+        let known = false
+        for f in p.fields {
+            if !(f.key == k) { continue }
+            known = true
+            let v = tagvico.js.s(values, k).trim().clone()
+            if v.len() > 4096 { fail tagvico.Fault.on_field(400, "provider.values.$k", "This value is too long.") }
+            if f.url { out.push((f.env.clone(), checked_url(v, "provider.values.$k")?)) }
+            // An empty key means "keep the saved one".
+            else if !v.is_empty() { out.push((f.env.clone(), v)) }
+        }
+        if !known { fail tagvico.Fault.on_field(400, "provider.values.$k", "Unrecognized provider field \"$k\"") }
+    }
+    out
+}
+
+/// The models the provider lists for this account.
+pub fn models(m: tagvico.ai.Model) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
+    let r = tagvico.net.send(tagvico.net.Call { method: .Get, url: "${m.base}/models", auth: if m.key.is_empty() { "" } else { "Bearer ${m.key}" }, timeout_ms: 10000, max_bytes: 4194304 })
+    if !r.ok() { fail tagvico.Fault { status: 502, message: "Model discovery failed. ${tagvico.ai.refusal(r)}", code: r.status.to_i32(), field: "" } }
+    let found = tagvico.js.arr(r.body, "data")
+    if found.is_empty() { found = tagvico.js.arr(r.body, "models") }
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for e in found {
+        let id = if tagvico.js.s(e, "id").is_empty() { tagvico.js.s(e, "model") } else { tagvico.js.s(e, "id") }
+        if id.is_empty() || id.len() > 200 || seen.contains(id) || out.len() >= 1000 { continue }
+        let name = tagvico.js.s(e, "name")
+        if name.is_empty() { name = id.clone() }
+        seen.push(id.clone())
+        out.push(tagvico.js.obj([("id", tagvico.js.text(id)), ("name", tagvico.js.text(name)), ("isDefault", tagvico.js.yes(false)), ("options", tagvico.js.list([])), ("capabilities", tagvico.js.list([]))]))
+    }
+    tagvico.js.list(out)
+}
+
+/// Proves that the model answers and can call tools, which filing and chat rely on.
+pub fn probe(m: tagvico.ai.Model) -> bool needs { tagvico.net.Http } {
+    let tool = "confirm_tagvico_tool_support"
+    let spec = tagvico.js.parse("{\"type\":\"function\",\"function\":{\"name\":\"$tool\",\"description\":\"Confirm that this model supports tool calling.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}}}") ?? .Null
+    let choice = tagvico.js.parse("{\"type\":\"function\",\"function\":{\"name\":\"$tool\"}}") ?? .Null
+    let r = (try tagvico.ai.complete(m, [tagvico.ai.say("user", "Call $tool with ok set to true.")], [("tools", tagvico.js.list([spec])), ("tool_choice", choice)], 30000)).ok() ?? return false
+    for call in tagvico.js.arr(tagvico.ai.message(r), "tool_calls") {
+        if tagvico.js.s(tagvico.js.get(call, "function"), "name") == tool { return true }
+    }
+    false
+}
+
+test "shows and accepts addresses without credentials only" {
+    assert public_url("http://me:pw@paperless:8000/x?token=1#y") == "http://paperless:8000/x"
+    assert public_url("ftp://x").is_empty() && public_url("").is_empty()
+    assert (try checked_url("http://paperless:8000", "x")).is_ok() && (try checked_url("", "x", true)).is_ok()
+    for bad in ["", "paperless", "http://a:b@c", "http://", "http://a b"] { assert (try checked_url(bad, "x")).is_err() }
+}

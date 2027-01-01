@@ -1,0 +1,186 @@
+/// What happened to each document: originals, history, failures, ignored documents, rescans.
+namespace tagvico.history
+
+/// Per-field changes between two snapshots, sorted by field. Order inside lists of plain values
+/// does not count as a change.
+pub fn compare(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let names: Vec<str> = tagvico.js.keys(before)
+    for k in tagvico.js.keys(after) { if !names.contains(k) { names.push(k.clone()) } }
+    names.sort()
+    let out: Vec<std.json.Value> = []
+    for k in names {
+        let a = tagvico.js.get(before, k)
+        let b = tagvico.js.get(after, k)
+        if tagvico.js.has(before, k) == tagvico.js.has(after, k) && mark(a) == mark(b) { continue }
+        let row = std.json.object()
+        row.push("field", tagvico.js.text(k))
+        if tagvico.js.has(before, k) { row.push("before", a) }
+        if tagvico.js.has(after, k) { row.push("after", b) }
+        row.push("applied", tagvico.js.yes(true))
+        out.push(row.finish())
+    }
+    tagvico.js.list(out)
+}
+
+fn mark(v: std.json.Value) -> str {
+    if !tagvico.js.is_list(v) { return v.encode() }
+    let parts: Vec<str> = []
+    for x in tagvico.js.items(v) {
+        if x.is_object() || tagvico.js.is_list(x) { return v.encode() }
+        parts.push(x.encode())
+    }
+    parts.sort()
+    std.json.encode(parts)
+}
+
+fn or_null(v: std.json.Value) -> tagvico.db.P {
+    let t = tagvico.js.to_text(v)
+    if t.is_empty() { .Null } else { tagvico.db.t(t) }
+}
+
+/// Keeps the first snapshot of a document for ever; later ones are ignored.
+pub fn keep_original(db: tagvico.db.Conn, doc: i64, snap: std.json.Value) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let created = tagvico.js.get(snap, "created")
+    if created.is_null() { created = tagvico.js.get(snap, "document_date") }
+    let _ = db.run("INSERT INTO original_documents
+      (document_id, title, tags, correspondent, document_type, document_date, language, custom_fields, owner, snapshot_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(document_id) DO NOTHING",
+        [.I(doc), or_null(tagvico.js.get(snap, "title")), tagvico.db.t(tagvico.js.list(tagvico.js.arr(snap, "tags")).encode()),
+         or_null(tagvico.js.get(snap, "correspondent")), or_null(tagvico.js.get(snap, "document_type")), or_null(created),
+         or_null(tagvico.js.get(snap, "language")), tagvico.db.t(tagvico.js.list(tagvico.js.arr(snap, "custom_fields")).encode()),
+         or_null(tagvico.js.get(snap, "owner")), tagvico.db.t(snap.encode())])?
+}
+
+pub fn add(db: tagvico.db.Conn, doc: i64, tags: std.json.Value, title: str, correspondent: str, diff: std.json.Value, source: str, metadata: std.json.Value, metrics: std.json.Value, event: str = "processed") needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("INSERT INTO history_documents
+      (document_id, tags, title, correspondent, diff, event_type, source, metadata_json, metrics_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [.I(doc), tagvico.db.t(tags.encode()), or_null(tagvico.js.text(title)), or_null(tagvico.js.text(correspondent)), tagvico.db.t(diff.encode()),
+         tagvico.db.t(event), tagvico.db.t(source), tagvico.db.t(metadata.encode()), tagvico.db.t((if metrics.is_null() { tagvico.js.obj([]) } else { metrics.clone() }).encode())])?
+}
+
+pub fn add_metrics(db: tagvico.db.Conn, doc: i64, m: std.json.Value) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("INSERT INTO openai_metrics (document_id, promptTokens, completionTokens, totalTokens) VALUES (?, ?, ?, ?)",
+        [.I(doc), .I(tagvico.js.n(m, "promptTokens")), .I(tagvico.js.n(m, "completionTokens")), .I(tagvico.js.n(m, "totalTokens"))])?
+}
+
+/// The scanner's lasting mark that a document is done.
+pub fn processed(db: tagvico.db.Conn, doc: i64, title: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("INSERT INTO processed_documents (document_id, title) VALUES (?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET last_updated = CURRENT_TIMESTAMP WHERE document_id = ?",
+        [.I(doc), tagvico.db.t(if title.is_empty() { "Document $doc" } else { title }), .I(doc)])?
+}
+
+pub fn status(db: tagvico.db.Conn, doc: i64, title: str, state: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    if state == "complete" { let _ = db.run("DELETE FROM processing_status WHERE document_id = ?", [.I(doc)])?; return () }
+    let _ = db.run("INSERT INTO processing_status (document_id, title, status) VALUES (?, ?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET status = excluded.status, start_time = CURRENT_TIMESTAMP WHERE document_id = excluded.document_id",
+        [.I(doc), tagvico.db.t(title), tagvico.db.t(state)])?
+}
+
+pub fn failed(db: tagvico.db.Conn, doc: i64, title: str, reason: str, source: str, error: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("INSERT INTO failed_documents (document_id, title, failed_reason, source, last_error) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET
+        title = excluded.title, failed_reason = excluded.failed_reason, source = excluded.source,
+        attempts = failed_documents.attempts + 1, last_error = excluded.last_error, updated_at = CURRENT_TIMESTAMP",
+        [.I(doc), tagvico.db.t(if title.is_empty() { "Document $doc" } else { title }), tagvico.db.t(reason), tagvico.db.t(source), or_null(tagvico.js.text(error))])?
+}
+
+pub fn queue_ocr(db: tagvico.db.Conn, doc: i64, title: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("INSERT INTO ocr_queue (document_id, title, reason, status) VALUES (?, ?, 'short_content', 'pending')
+      ON CONFLICT(document_id) DO UPDATE SET title = excluded.title, reason = excluded.reason,
+        status = CASE WHEN ocr_queue.status = 'processing' THEN ocr_queue.status ELSE 'pending' END,
+        updated_at = CURRENT_TIMESTAMP, last_error = NULL", [.I(doc), tagvico.db.t(if title.is_empty() { "Document $doc" } else { title })])?
+}
+
+/// Whether the scanner may touch a document: not done, not failed, not ignored, not in review.
+pub fn is_open(db: tagvico.db.Conn, doc: i64) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.count("SELECT EXISTS (SELECT 1 FROM processed_documents WHERE document_id = ?1)
+      OR EXISTS (SELECT 1 FROM failed_documents WHERE document_id = ?1)
+      OR EXISTS (SELECT 1 FROM ignored_documents WHERE document_id = ?1)
+      OR EXISTS (SELECT 1 FROM review_suggestions WHERE document_id = ?1 AND status IN ('staging', 'pending', 'applying'))", [.I(doc)])? == 0
+}
+
+fn close_reviews(db: tagvico.db.Conn, doc: i64, to: str, note: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let _ = db.run("UPDATE review_suggestions SET status = ?, review_note = COALESCE(review_note, ?), updated_at = CURRENT_TIMESTAMP
+      WHERE document_id = ? AND status IN ('staging', 'pending', 'applying')", [tagvico.db.t(to), tagvico.db.t(note), .I(doc)])?
+}
+
+/// Asks for a fresh analysis at the next scan. `false` for an ignored document.
+pub fn rescan(db: tagvico.db.Conn, doc: i64, by: str) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    if db.count("SELECT COUNT(*) FROM ignored_documents WHERE document_id = ?", [.I(doc)])? > 0 { db.script("COMMIT")?; return false }
+    for table in ["processed_documents", "processing_status", "failed_documents"] { let _ = db.run("DELETE FROM $table WHERE document_id = ?", [.I(doc)])? }
+    close_reviews(db, doc, "superseded", "Superseded by an explicit rescan")?
+    let _ = db.run("INSERT INTO rescan_requests (document_id, requested_by) VALUES (?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET requested_by = excluded.requested_by, requested_at = CURRENT_TIMESTAMP", [.I(doc), tagvico.db.t(tagvico.text.clip(by, 80))])?
+    db.script("COMMIT")?
+    true
+}
+
+pub fn ignore(db: tagvico.db.Conn, doc: i64, title: str, reason: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    let _ = db.run("INSERT INTO ignored_documents (document_id, title, reason) VALUES (?, ?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET title = excluded.title, reason = excluded.reason, updated_at = CURRENT_TIMESTAMP",
+        [.I(doc), tagvico.db.t(tagvico.text.clip(if title.is_empty() { "Document $doc" } else { title }, 500)), tagvico.db.t(tagvico.text.clip(reason, 2000))])?
+    for table in ["rescan_requests", "processing_status", "ocr_queue", "failed_documents"] { let _ = db.run("DELETE FROM $table WHERE document_id = ?", [.I(doc)])? }
+    close_reviews(db, doc, "ignored", "Document moved to the permanent ignore list")?
+    db.script("COMMIT")?
+}
+
+pub fn unignore(db: tagvico.db.Conn, doc: i64) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    let n = db.run("DELETE FROM ignored_documents WHERE document_id = ?", [.I(doc)])?
+    if n > 0 {
+        let _ = db.run("DELETE FROM processed_documents WHERE document_id = ?", [.I(doc)])?
+        let _ = db.run("INSERT INTO rescan_requests (document_id, requested_by) VALUES (?, 'unignore')
+          ON CONFLICT(document_id) DO UPDATE SET requested_by = 'unignore', requested_at = CURRENT_TIMESTAMP", [.I(doc)])?
+    }
+    db.script("COMMIT")?
+    n > 0
+}
+
+pub fn retry_failed(db: tagvico.db.Conn, doc: i64) -> bool needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let n = db.run("DELETE FROM failed_documents WHERE document_id = ?", [.I(doc)])?
+    let _ = db.run("DELETE FROM processing_status WHERE document_id = ?", [.I(doc)])?
+    n > 0
+}
+
+pub struct Page { pub rows: Vec<std.json.Value>, pub total: i64, pub filtered: i64 }
+
+/// One page of `history_documents`, newest first unless asked otherwise.
+pub fn page(db: tagvico.db.Conn, search: str, tag: str, correspondent: str, sort: str, ascending: bool, limit: i64, offset: i64) -> Page needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let column = if sort == "document_id" || sort == "title" || sort == "correspondent" { sort } else { "created_at" }
+    let like = "%$search%"
+    let filter = "WHERE (?1 = '' OR title LIKE ?2 OR correspondent LIKE ?2 OR tags LIKE ?2 OR CAST(document_id AS TEXT) LIKE ?2)
+      AND (?3 = '' OR EXISTS (SELECT 1 FROM json_each(history_documents.tags) WHERE CAST(json_each.value AS TEXT) = ?3))
+      AND (?4 = '' OR correspondent = ?4)"
+    let args: Vec<tagvico.db.P> = [tagvico.db.t(search), tagvico.db.t(like), tagvico.db.t(tag), tagvico.db.t(correspondent)]
+    let total = db.count("SELECT COUNT(*) FROM history_documents")?
+    let filtered = db.count("SELECT COUNT(*) FROM history_documents $filter", args.clone())?
+    args.push(.I(if limit < 1 { 10 } else { std.num.min(limit, 100) }))
+    args.push(.I(std.num.max(offset, 0)))
+    let rows = db.rows("SELECT * FROM history_documents $filter ORDER BY $column ${if ascending { "ASC" } else { "DESC" }}, id DESC LIMIT ?5 OFFSET ?6", args)?
+    Page { rows, total, filtered }
+}
+
+/// Failed or ignored documents, latest change first.
+pub fn problems(db: tagvico.db.Conn, table: str, search: str, limit: i64, offset: i64) -> Page needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let column = if table == "failed_documents" { "failed_reason" } else { "reason" }
+    let filter = "WHERE (?1 = '' OR title LIKE ?2 OR $column LIKE ?2 OR CAST(document_id AS TEXT) LIKE ?2)"
+    let args: Vec<tagvico.db.P> = [tagvico.db.t(search), tagvico.db.t("%$search%")]
+    let total = db.count("SELECT COUNT(*) FROM $table $filter", args.clone())?
+    args.push(.I(if limit < 1 { 10 } else { std.num.min(limit, 100) }))
+    args.push(.I(std.num.max(offset, 0)))
+    let rows = db.rows("SELECT * FROM $table $filter ORDER BY updated_at DESC LIMIT ?3 OFFSET ?4", args)?
+    Page { rows, total, filtered: total }
+}
+
+test "compares like the current version" {
+    let a = tagvico.js.parse(r#"{"tags":[2,1],"title":"A","owner":null}"#) ?? .Null
+    let b = tagvico.js.parse(r#"{"tags":[1,2],"title":"B","owner":null,"created":"2026-01-02"}"#) ?? .Null
+    assert compare(a, b).encode() == r#"[{"field":"created","after":"2026-01-02","applied":true},{"field":"title","before":"A","after":"B","applied":true}]"#
+}

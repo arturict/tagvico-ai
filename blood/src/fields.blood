@@ -1,0 +1,197 @@
+/// Paperless custom fields: which answers of the model fit the field they name.
+namespace tagvico.fields
+
+/// The whole of `raw` as a plain decimal such as `-1234.50`, or `.None`. Knows the Swiss, German
+/// and English ways to group thousands. A single mark before three digits, as in `1.234`, can mean
+/// two things, so it answers `.None`; only a plain `1.234` that is not `money` is a decimal.
+fn decimal(raw: str, money: bool) -> Option<str> {
+    let t = raw.trim().replace("’", "'").replace("\u{a0}", " ").replace("\u{202f}", " ")
+    let sign = ""
+    if t.starts_with("-") || t.starts_with("+") { if t.starts_with("-") { sign = "-" }; t = t[1..].clone() }
+    if t.is_empty() || t.len() > 30 { return .None }
+    // Runs of digits and the marks between them; nothing else may be there.
+    let runs: Vec<str> = [""]
+    let marks: Vec<u8> = []
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' { let last = runs.len() - 1; runs[last] = "${runs[last]}${t[i..i + 1]}"; continue }
+        if !(b == '.' || b == ',' || b == '\'' || b == ' ') { return .None }
+        marks.push(b)
+        runs.push("")
+    }
+    for r in runs { if r.is_empty() { return .None } }
+    if marks.is_empty() { return .Some("$sign${runs[0]}") }
+    let last = marks[marks.len() - 1]
+    let tail = runs[runs.len() - 1].clone()
+    let same = true
+    for m in marks { if m != marks[0] { same = false } }
+    let single = marks.len() == 1
+    let point = (last == '.' || last == ',') && (single || !same)
+    if point && tail.len() > 2 && (money || !single || !(last == '.' || runs[0] == "0")) { return .None }
+    let groups = if point { runs.len() - 1 } else { runs.len() }
+    if groups > 1 {
+        if runs[0].len() > 3 || runs[0].starts_with("0") { return .None }
+        for i in 1..groups { if runs[i].len() != 3 || marks[i - 1] != marks[0] { return .None } }
+        if point && marks[0] == last { return .None }
+    }
+    let out = sign.clone()
+    for i in 0..groups { out.push(runs[i]) }
+    if point { out.push("."); out.push(tail) }
+    .Some(out)
+}
+
+const SIGNS: [(str, str); 6] = [("€", "EUR"), ("£", "GBP"), ("$$", "USD"), ("Fr.", "CHF"), ("SFr.", "CHF"), ("Fr", "CHF")]
+
+/// The currencies in use, ISO 4217. Other words next to a number, such as kWh, are no money.
+const CODES: str = " AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VED VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWG "
+
+/// The currency at the start or end of `t` and the rest; `("", t)` when there is none.
+fn currency(t: str, front: bool) -> (str, str) {
+    for (sign, code) in SIGNS {
+        if front && std.text.ascii_lower_str(t).starts_with(std.text.ascii_lower_str(sign)) { return (code.clone(), t[sign.len()..].trim().clone()) }
+        if !front && std.text.ascii_lower_str(t).ends_with(std.text.ascii_lower_str(sign)) { return (code.clone(), t[0..t.len() - sign.len()].trim().clone()) }
+    }
+    if t.len() < 4 || !t.is_ascii() { return ("", t.clone()) }
+    let code = std.text.ascii_upper_str(if front { t[0..3].clone() } else { t[t.len() - 3..].clone() })
+    if code.contains(" ") || !CODES.contains(" $code ") { return ("", t.clone()) }
+    (code, if front { t[3..].trim().clone() } else { t[0..t.len() - 3].trim().clone() })
+}
+
+/// One amount in the form Paperless stores, `CHF1250.40` or `1250.40`. A range, a sum or two
+/// currencies are not one amount.
+fn amount(value: std.json.Value) -> Option<str> {
+    let said = tagvico.js.to_text(value).replace("–", "-").replace("—", "-")
+    let (code, rest) = currency(said.trim(), true)
+    if code.is_empty() { let (c, r) = currency(rest, false); code = c; rest = r }
+    // The Swiss `50.-`.
+    for dash in [".--", ".-", ",--", ",-"] { if rest.ends_with(dash) { rest = rest[0..rest.len() - dash.len()].clone(); break } }
+    let n = decimal(rest, !value.is_number()) ?? return .None
+    let at = (try n.find(".")).ok() ?? n.len()
+    let cents = if at < n.len() { n[at + 1..].clone() } else { "" }
+    if cents.len() > 2 || at > 11 { return .None }
+    while cents.len() < 2 { cents.push("0") }
+    .Some("$code${n[0..at]}.$cents")
+}
+
+/// The value to store for a field, or `.None` when it does not fit. A select stores the option's
+/// id, so its label is looked up.
+pub fn accept(field: std.json.Value, value: std.json.Value) -> Option<std.json.Value> {
+    if value.is_null() { return .Some(.Null) }
+    let raw = tagvico.js.to_text(value)
+    match tagvico.js.s(field, "data_type") {
+        "integer" => if tagvico.js.to_int(tagvico.js.text(raw.trim())) is .Some(n) { .Some(tagvico.js.num(n)) } else { .None }
+        "float" => if decimal(raw, false) is .Some(n) { .Some(tagvico.js.text(n)) } else { .None }
+        "monetary" => if amount(value) is .Some(m) { .Some(tagvico.js.text(m)) } else { .None }
+        "boolean" => {
+            let word = std.text.lower(raw.trim())
+            let agreed: Vec<str> = ["true", "yes", "ja", "oui", "si", "sì"]
+            let denied: Vec<str> = ["false", "no", "nein", "non"]
+            if agreed.contains(word) { .Some(tagvico.js.yes(true)) } else if denied.contains(word) { .Some(tagvico.js.yes(false)) } else { .None }
+        }
+        "date" => if tagvico.text.document_date(raw) is .Some(d) { .Some(tagvico.js.text(d)) } else { .None }
+        "url" => if raw.starts_with("https://") || raw.starts_with("http://") { .Some(value.clone()) } else { .None }
+        "documentlink" => if tagvico.js.to_int(tagvico.js.text(raw)).is_some() { .Some(tagvico.js.numbers(tagvico.js.ints([value.clone()]))) } else { .None }
+        "select" => {
+            for o in tagvico.js.arr(tagvico.js.get(field, "extra_data"), "select_options") {
+                if o.is_object() { if tagvico.text.same(tagvico.js.s(o, "label"), raw) || tagvico.js.s(o, "id") == raw { return .Some(tagvico.js.get(o, "id")) } }
+                else if tagvico.js.to_text(o) == raw { return .Some(o.clone()) }
+            }
+            .None
+        }
+        _ => if value.is_object() || tagvico.js.is_list(value) { .None } else { .Some(value.clone()) }
+    }
+}
+
+/// The model's fitting answers with the ids of their fields.
+pub fn resolve(known: Vec<std.json.Value>, found: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for (key, entry) in entries(found) {
+        let .Some((name, said)) = answer(key, entry) else { continue }
+        for k in known {
+            if !tagvico.text.same(tagvico.js.s(k, "name"), name) { continue }
+            if accept(k, said) is .Some(v) { out.push(tagvico.js.obj([("field", tagvico.js.num(tagvico.js.n(k, "id"))), ("value", v.clone())])) }
+        }
+    }
+    tagvico.js.list(out)
+}
+
+/// The fields a document has now, `live`, with `wanted` put in. Fields nobody named stay exactly as
+/// they are, and so do those that changed since `seen`.
+pub fn onto(wanted: std.json.Value, seen: std.json.Value, live: std.json.Value) -> std.json.Value {
+    let ids: Vec<i64> = []
+    let values: Vec<std.json.Value> = []
+    for f in tagvico.js.items(live) { ids.push(tagvico.js.n(f, "field")); values.push(tagvico.js.get(f, "value")) }
+    for w in tagvico.js.items(wanted) {
+        let id = tagvico.js.n(w, "field")
+        if !(value_of(seen, id) == value_of(live, id)) { continue }
+        let v = tagvico.js.get(w, "value")
+        let at: Option<u64> = .None
+        for i in 0..ids.len() { if ids[i] == id { at = .Some(i) } }
+        if at is .Some(i) { values[i] = v.clone() } else { ids.push(id); values.push(v.clone()) }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..ids.len() { out.push(tagvico.js.obj([("field", tagvico.js.num(ids[i])), ("value", values[i].clone())])) }
+    tagvico.js.list(out)
+}
+
+/// A field's value as text, `""` when the document does not have the field.
+fn value_of(fields: std.json.Value, id: i64) -> str {
+    for f in tagvico.js.items(fields) { if tagvico.js.n(f, "field") == id { return tagvico.js.get(f, "value").encode() } }
+    ""
+}
+
+/// The name and answer of one entry, or `.None` when it says nothing: empty, or the example text
+/// from the prompt sent back.
+fn answer(key: str, entry: std.json.Value) -> Option<(str, std.json.Value)> {
+    if !entry.is_object() { return .None }
+    let name = tagvico.js.s(entry, "field_name")
+    if name.is_empty() { name = tagvico.js.s(entry, "name") }
+    if name.is_empty() { name = key.clone() }
+    let said = tagvico.js.get(entry, "value")
+    let words = tagvico.js.to_text(said)
+    if said.is_null() || words.trim().is_empty() || words.starts_with("Fill in the value") { .None } else { .Some((name.trim().clone(), said)) }
+}
+
+/// Parts the model's answers into those that fit their field and, as text for a person, those that
+/// can be read in two ways or not at all. `known` are the fields Paperless has.
+pub fn sort(known: Vec<std.json.Value>, found: std.json.Value) -> (std.json.Value, Vec<str>) {
+    let usable = std.json.object()
+    let unclear: Vec<str> = []
+    for (key, entry) in entries(found) {
+        let .Some((name, said)) = answer(key, entry) else { continue }
+        let fits = true
+        for k in known { if tagvico.text.same(tagvico.js.s(k, "name"), name) && accept(k, said).is_none() { fits = false } }
+        if fits { usable.push(if key.is_empty() { name.clone() } else { key.clone() }, tagvico.js.obj([("field_name", tagvico.js.text(name)), ("value", said)])) }
+        else { unclear.push("$name: ${tagvico.text.clip(tagvico.js.to_text(said), 200)}") }
+    }
+    (usable.finish(), unclear)
+}
+
+fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for x in tagvico.js.items(v) { out.push(("", x.clone())) }
+    for k in tagvico.js.keys(v) { out.push((k.clone(), tagvico.js.get(v, k))) }
+    out
+}
+
+test "stores option ids and refuses values that do not fit" {
+    let select = tagvico.js.parse(r#"{"data_type":"select","extra_data":{"select_options":[{"id":"a1","label":"Paid"}]}}"#) ?? .Null
+    assert (accept(select, tagvico.js.text("Paid")) ?? .Null).encode() == "\"a1\""
+    assert accept(select, tagvico.js.text("Open")).is_none()
+    let money = tagvico.js.parse(r#"{"data_type":"monetary"}"#) ?? .Null
+    for (said, stored) in [("CHF 1'250.40", "CHF1250.40"), ("1.234,56 €", "EUR1234.56"), ("$$1,234.5", "USD1234.50"), ("84.20", "84.20"), ("12,3", "12.30"), ("50.-", "50.00"), ("CHF 50.–", "CHF50.00"), ("50.- fr.", "CHF50.00"), ("1'234", "1234.00"), ("1.234.567", "1234567.00"), ("Fr. 20", "CHF20.00"), ("20 CHF", "CHF20.00"), ("usd 12.34", "USD12.34"), ("1 234 567,89", "1234567.89"), ("-5", "-5.00")] {
+        assert tagvico.js.to_text(accept(money, tagvico.js.text(said)) ?? .Null) == stored
+    }
+    for bad in ["1.234", "1,234", "01.234.567", "a lot", "", "10 to 20", "10 - 20", "10-20", "USD 10 EUR 20", "USD 10 EUR", "125 kWh", "125 KWH", "10 net", "10 NET", "NET 10", "10 20", "1.23.4", "1,2,3", "12.345,678", "1e5", "NaN", "10.", "CHF", "about 10", "10/20", "10+20"] {
+        assert accept(money, tagvico.js.text(bad)).is_none()
+    }
+    assert tagvico.js.to_text(accept(money, tagvico.js.parse("1234.5") ?? .Null) ?? .Null) == "1234.50"
+    assert accept(money, tagvico.js.parse("1.234") ?? .Null).is_none()
+    let float = tagvico.js.parse(r#"{"data_type":"float"}"#) ?? .Null
+    assert tagvico.js.to_text(accept(float, tagvico.js.text("1.234")) ?? .Null) == "1.234"
+    assert tagvico.js.to_text(accept(float, tagvico.js.text("0,125")) ?? .Null) == "0.125"
+    for bad in ["1,234", "1 to 2", "inf", "1e3", "3 kg"] { assert accept(float, tagvico.js.text(bad)).is_none() }
+    let date = tagvico.js.parse(r#"{"data_type":"date"}"#) ?? .Null
+    assert (accept(date, tagvico.js.text("31.12.2026")) ?? .Null).encode() == "\"2026-12-31\""
+    for bad in ["2026-01-01 to 2026-02-01", "03.13.2026"] { assert accept(date, tagvico.js.text(bad)).is_none() }
+}

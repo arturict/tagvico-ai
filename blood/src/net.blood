@@ -1,0 +1,98 @@
+/// Outgoing HTTP: Paperless and AI providers. One request, one connection, no redirects.
+namespace tagvico.net
+
+/// What the server said. `status` is 0 when no answer arrived; `error` then says why.
+pub struct Reply {
+    pub status: u16
+    pub body: std.json.Value
+    pub text: str
+    pub date: i64
+    pub location: str
+    pub error: str
+    /// The body as it came, only when the call asked for it.
+    pub raw: Vec<u8>
+    /// Why the request was not even sent; see `guard.blood`.
+    pub stopped: Option<tagvico.Fault> = .None
+}
+
+pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+/// The failure in words, for logs and people. Response bodies may hold document text, so only
+/// short error fields are ever quoted.
+pub fn Reply.problem(r: Reply) -> str {
+    if r.status == 0 { return r.error.clone() }
+    if r.status >= 300 && r.status < 400 { return "the server redirects to another address; use the final address in Settings" }
+    let detail = tagvico.js.s(r.body, "detail")
+    if detail.is_empty() {
+        let e = tagvico.js.get(r.body, "error")
+        detail = if e.is_object() { tagvico.js.s(e, "message") } else { tagvico.js.to_text(e) }
+    }
+    if detail.is_empty() { "Request failed with status code ${r.status}" }
+    else { "Request failed with status code ${r.status}: ${tagvico.text.clip(detail, 300)}" }
+}
+
+pub struct Call {
+    pub method: http.Method
+    pub url: str
+    pub auth: str = ""
+    pub accept: str = "application/json"
+    pub body: Option<std.json.Value> = .None
+    pub extra: Vec<(str, str)> = []
+    pub timeout_ms: u64 = 15000
+    pub max_bytes: u64 = 10485760
+    pub binary: bool = false
+}
+
+priv fn prepare(call: Call) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.new(call.method, call.url).with_header("Accept", call.accept)?
+    if !call.auth.is_empty() { req = req.with_header("Authorization", call.auth)? }
+    for (k, v) in call.extra { req = req.with_header(k, v)? }
+    if call.body is .Some(b) { req = req.with_json_body(b.encode()) }
+    let t = call.timeout_ms
+    let limits = http.ClientTimeout { connect_ms: std.num.min(t, 10000), headers_ms: t, total_ms: t, idle_ms: t }
+    req.with_timeout(limits).with_max_response_bytes(call.max_bytes)
+}
+
+priv fn failed(error: str) -> Reply {
+    Reply { status: 0, body: .Null, text: "", date: 0, location: "", error: error.clone(), raw: [] }
+}
+
+/// The way out. A layer around `Live` can refuse a request; `guard.blood` has one.
+pub shareable service Http { fn send(call: Call) -> Reply; }
+
+pub layer Http.Live: Http needs { http.Client } { fn send(call: Call) -> Reply { request(call) } }
+
+pub fn send(call: Call) -> Reply needs { Http } { Http.send(call) }
+
+/// The answer to a request that was not sent.
+pub fn stopped(why: tagvico.Fault) -> Reply {
+    Reply { status: 0, body: .Null, text: "", date: 0, location: "", error: why.message.clone(), raw: [], stopped: .Some(why.clone()) }
+}
+
+fn request(call: Call) -> Reply needs { http.Client } {
+    let req = prepare(call) catch { _bad => return failed("A setting holds characters that cannot be sent in a header") }
+    let resp = http.Client.execute(req) catch { e => return failed(e.describe()) }
+    let text = if call.binary { "" } else { resp.text() ?? "" }
+    let date: i64 = if resp.header("date") is .Some(d) { tagvico.text.http_date(d) } else { 0 }
+    Reply {
+        status: resp.status
+        body: tagvico.js.parse(text) ?? .Null
+        text
+        date
+        location: resp.header("location") ?? ""
+        error: ""
+        raw: if call.binary { resp.bytes().to_vec() } else { [] }
+    }
+}
+
+/// `?a=b&c=d` from its pairs, percent-encoded.
+pub fn query(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (k, v) in pairs {
+        out.push(if out.is_empty() { "?" } else { "&" })
+        std.url.encode_component(mut out, k)
+        out.push("=")
+        std.url.encode_component(mut out, v)
+    }
+    out
+}

@@ -59,6 +59,7 @@ COPY --from=build /app/public ./public
 COPY --from=build /app/views ./views
 COPY --from=build /app/docs-site ./docs-site
 COPY --from=build /app/scripts/start-production.js ./scripts/start-production.js
+COPY --from=build /app/scripts/single-writer.js ./scripts/single-writer.js
 COPY --from=build /app/scripts/copilot-login.js ./scripts/copilot-login.js
 COPY --from=build /app/scripts/benchmark-ollama-models.mjs ./scripts/benchmark-ollama-models.mjs
 COPY --from=build /app/scripts/ollama-benchmark-harness-lib.mjs ./scripts/ollama-benchmark-harness-lib.mjs

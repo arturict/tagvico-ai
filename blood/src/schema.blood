@@ -1,0 +1,273 @@
+/// The database layout a new installation gets: a dump of what the current version creates at
+/// schema version 7. `tests/contract/switch.test.mjs` compares the two, so a schema change in the
+/// current version shows up as a failing check instead of as a broken switch.
+namespace tagvico.db
+
+pub const SCHEMA_SQL: str = r#"
+CREATE TABLE processed_documents (
+      id INTEGER PRIMARY KEY,
+      document_id INTEGER UNIQUE,
+      title TEXT,
+      processed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      last_updated DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+CREATE TABLE openai_metrics (
+      id INTEGER PRIMARY KEY,
+      document_id INTEGER,
+      promptTokens INTEGER,
+      completionTokens INTEGER,
+      totalTokens INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+CREATE TABLE history_documents (
+      id INTEGER PRIMARY KEY,
+      document_id INTEGER,
+      tags TEXT,
+      title TEXT,
+      correspondent TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    , event_type TEXT DEFAULT 'processed', source TEXT DEFAULT 'automatic', metadata_json TEXT DEFAULT '{}', metrics_json TEXT DEFAULT '{}');
+CREATE TABLE original_documents (
+      id INTEGER PRIMARY KEY,
+      document_id INTEGER,
+      title TEXT,
+      tags TEXT,
+      correspondent TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    , document_type INTEGER, document_date TEXT, language TEXT, custom_fields TEXT DEFAULT '[]', owner INTEGER, snapshot_json TEXT DEFAULT '{}');
+CREATE TABLE users (
+      id INTEGER PRIMARY KEY,
+      username TEXT,
+      password TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    , mfa_enabled INTEGER DEFAULT 0, mfa_secret TEXT);
+CREATE TABLE processing_status (
+      id INTEGER PRIMARY KEY,
+      document_id INTEGER UNIQUE,
+      title TEXT,
+      start_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+      status TEXT
+    );
+CREATE UNIQUE INDEX idx_original_document_id ON original_documents(document_id);
+CREATE TABLE ocr_queue (
+          id INTEGER PRIMARY KEY,
+          document_id INTEGER NOT NULL UNIQUE,
+          title TEXT,
+          reason TEXT NOT NULL DEFAULT 'manual',
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          ocr_text TEXT,
+          last_error TEXT,
+          added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          processed_at DATETIME
+        );
+CREATE INDEX idx_ocr_queue_status ON ocr_queue(status, added_at DESC);
+CREATE TABLE failed_documents (
+          id INTEGER PRIMARY KEY,
+          document_id INTEGER NOT NULL UNIQUE,
+          title TEXT,
+          failed_reason TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'ai',
+          attempts INTEGER NOT NULL DEFAULT 1,
+          last_error TEXT,
+          failed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_failed_documents_updated ON failed_documents(updated_at DESC);
+CREATE INDEX idx_history_created ON history_documents(created_at DESC);
+CREATE INDEX idx_history_document ON history_documents(document_id, created_at DESC);
+CREATE TABLE review_suggestions (
+          id INTEGER PRIMARY KEY,
+          document_id INTEGER NOT NULL,
+          source TEXT NOT NULL DEFAULT 'automatic',
+          status TEXT NOT NULL DEFAULT 'staging',
+          title TEXT,
+          proposed_metadata TEXT NOT NULL DEFAULT '{}',
+          original_metadata TEXT,
+          diff TEXT,
+          analysis_metrics TEXT,
+          reviewed_by TEXT,
+          review_note TEXT,
+          last_error TEXT,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          staged_at DATETIME,
+          reviewed_at DATETIME,
+          applied_at DATETIME,
+          rejected_at DATETIME
+        );
+CREATE INDEX idx_review_suggestions_pending
+          ON review_suggestions(status, created_at DESC);
+CREATE INDEX idx_review_suggestions_document
+          ON review_suggestions(document_id, created_at DESC);
+CREATE UNIQUE INDEX idx_review_suggestions_active_document
+          ON review_suggestions(document_id)
+          WHERE status IN ('staging', 'pending', 'applying');
+CREATE TABLE households (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'solo' CHECK (kind IN ('solo', 'family')),
+          created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE TABLE household_members (
+          id TEXT PRIMARY KEY,
+          household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+          user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'adult' CHECK (role IN ('owner', 'adult', 'member', 'viewer')),
+          paperless_user_id INTEGER,
+          paperless_token_encrypted TEXT,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(household_id, user_id)
+        );
+CREATE INDEX idx_household_members_user ON household_members(user_id, active);
+CREATE TABLE action_cases (
+          id TEXT PRIMARY KEY,
+          household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+          paperless_document_id INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('suggested', 'open', 'waiting', 'done', 'dismissed')),
+          priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
+          due_at DATETIME,
+          assignee_member_id TEXT REFERENCES household_members(id) ON DELETE SET NULL,
+          source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'ai', 'paperless', 'telegram')),
+          confidence REAL,
+          paperless_fingerprint TEXT,
+          sync_status TEXT NOT NULL DEFAULT 'pending' CHECK (sync_status IN ('pending', 'synced', 'conflict', 'error')),
+          sync_error TEXT,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          last_synced_at DATETIME,
+          UNIQUE(household_id, paperless_document_id)
+        );
+CREATE INDEX idx_action_cases_household_status ON action_cases(household_id, status, due_at);
+CREATE INDEX idx_action_cases_document ON action_cases(paperless_document_id);
+CREATE TABLE action_steps (
+          id TEXT PRIMARY KEY,
+          case_id TEXT NOT NULL REFERENCES action_cases(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'dismissed')),
+          due_at DATETIME,
+          position INTEGER NOT NULL DEFAULT 0,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_action_steps_case ON action_steps(case_id, position);
+CREATE TABLE action_events (
+          id TEXT PRIMARY KEY,
+          case_id TEXT NOT NULL REFERENCES action_cases(id) ON DELETE CASCADE,
+          actor_member_id TEXT REFERENCES household_members(id) ON DELETE SET NULL,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_action_events_case ON action_events(case_id, created_at DESC);
+CREATE TABLE companion_sessions (
+          id TEXT PRIMARY KEY,
+          household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+          member_id TEXT REFERENCES household_members(id) ON DELETE SET NULL,
+          channel TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web', 'telegram')),
+          title TEXT NOT NULL DEFAULT 'New conversation',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE TABLE companion_messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES companion_sessions(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')),
+          content_json TEXT NOT NULL,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_companion_messages_session ON companion_messages(session_id, created_at);
+CREATE TABLE agent_approvals (
+          id TEXT PRIMARY KEY,
+          household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+          session_id TEXT REFERENCES companion_sessions(id) ON DELETE SET NULL,
+          requested_by_member_id TEXT REFERENCES household_members(id) ON DELETE SET NULL,
+          action_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'failed', 'expired')),
+          result_json TEXT,
+          decided_by_member_id TEXT REFERENCES household_members(id) ON DELETE SET NULL,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          decided_at DATETIME,
+          executed_at DATETIME
+        );
+CREATE INDEX idx_agent_approvals_pending ON agent_approvals(household_id, status, created_at DESC);
+CREATE TABLE tag_unification_runs (
+          id TEXT PRIMARY KEY,
+          provider_instance_id TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'analyzing'
+            CHECK (status IN ('analyzing', 'completed', 'failed')),
+          tag_snapshot_hash TEXT NOT NULL,
+          tags_count INTEGER NOT NULL,
+          error TEXT,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          finished_at DATETIME
+        );
+CREATE INDEX idx_tag_unification_runs_created
+          ON tag_unification_runs(created_at DESC);
+CREATE TABLE tag_unification_suggestions (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES tag_unification_runs(id) ON DELETE CASCADE,
+          source_tag_id INTEGER NOT NULL,
+          source_tag_name TEXT NOT NULL,
+          source_document_count INTEGER NOT NULL DEFAULT 0,
+          target_tag_id INTEGER NOT NULL,
+          target_tag_name TEXT NOT NULL,
+          target_document_count INTEGER NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL,
+          confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+          status TEXT NOT NULL DEFAULT 'suggested'
+            CHECK (status IN ('suggested', 'approved', 'rejected', 'moving', 'moved', 'deleting', 'completed', 'failed')),
+          current_phase TEXT CHECK (current_phase IS NULL OR current_phase IN ('move', 'delete')),
+          approved_by TEXT,
+          rejected_by TEXT,
+          last_error TEXT,
+          phase_started_at DATETIME,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(run_id, source_tag_id, target_tag_id)
+        );
+CREATE INDEX idx_tag_unification_suggestions_status
+          ON tag_unification_suggestions(status, created_at DESC);
+CREATE TABLE tag_unification_audit (
+          id TEXT PRIMARY KEY,
+          suggestion_id TEXT NOT NULL REFERENCES tag_unification_suggestions(id) ON DELETE CASCADE,
+          actor TEXT NOT NULL,
+          phase TEXT NOT NULL CHECK (phase IN ('decision', 'move', 'delete')),
+          action TEXT NOT NULL,
+          document_id INTEGER,
+          outcome TEXT NOT NULL CHECK (outcome IN ('success', 'skipped', 'failed')),
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          error TEXT,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_tag_unification_audit_suggestion
+          ON tag_unification_audit(suggestion_id, created_at);
+CREATE TABLE ignored_documents (
+          id INTEGER PRIMARY KEY,
+          document_id INTEGER NOT NULL UNIQUE,
+          title TEXT,
+          reason TEXT,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_ignored_documents_updated
+          ON ignored_documents(updated_at DESC);
+CREATE TABLE rescan_requests (
+          id INTEGER PRIMARY KEY,
+          document_id INTEGER NOT NULL UNIQUE,
+          requested_by TEXT NOT NULL DEFAULT 'history',
+          requested_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+CREATE INDEX idx_rescan_requests_requested
+          ON rescan_requests(requested_at);
+"#

@@ -1,0 +1,52 @@
+/// Tagvico, written in Blood (pre-alpha).
+///
+/// `toolchain` is an exact pin. The Dockerfile downloads that version and checks its SHA-256.
+Package {
+    name: "tagvico"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    src: "src"
+    entry: "tagvico.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "sqlite3_open_v2",
+            "sqlite3_close_v2",
+            "sqlite3_errmsg",
+            "sqlite3_extended_errcode",
+            "sqlite3_busy_timeout",
+            "sqlite3_exec",
+            "sqlite3_prepare_v2",
+            "sqlite3_bind_int64",
+            "sqlite3_bind_double",
+            "sqlite3_bind_null",
+            "sqlite3_bind_text",
+            "sqlite3_step",
+            "sqlite3_column_count",
+            "sqlite3_column_name",
+            "sqlite3_column_type",
+            "sqlite3_column_int64",
+            "sqlite3_column_double",
+            "sqlite3_column_text",
+            "sqlite3_column_bytes",
+            "sqlite3_finalize",
+            "sqlite3_changes",
+            "sqlite3_last_insert_rowid",
+            "crypt_r",
+            "strlen",
+            "memcpy",
+        ]
+        linux: Link {
+            libs: ["sqlite3", "crypt"]
+        }
+    }
+}

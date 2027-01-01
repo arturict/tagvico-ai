@@ -1,0 +1,135 @@
+/// Households, their members, and which Paperless token acts for whom.
+namespace tagvico.household
+
+pub struct Workspace {
+    pub household: str
+    pub member: str
+    pub name: str
+    pub kind: str
+    pub role: str
+}
+
+pub fn Workspace.is_decider(w: Workspace) -> bool { w.role == "owner" || w.role == "adult" }
+
+/// The signed-in user's household; made on first use, exactly like the current version.
+pub fn of_user(db: tagvico.db.Conn, user: tagvico.crypt.Session) -> Workspace needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    let sql = "SELECT h.*, hm.id AS member_id, hm.role AS member_role
+      FROM household_members hm JOIN households h ON h.id = hm.household_id
+      WHERE hm.user_id = ? AND hm.active = 1 ORDER BY h.created_at LIMIT 1"
+    let row = db.row(sql, [.I(user.id)])?
+    if row.is_none() {
+        let name = tagvico.actions.required(user.username, "Username", 80)?
+        db.script("BEGIN IMMEDIATE")?
+        errdefer db.rollback()
+        // Two first requests can race; the second finds the household the first one made.
+        if db.row(sql, [.I(user.id)])?.is_none() {
+            let id = tagvico.crypt.uuid()?
+            let _ = db.run("INSERT INTO households (id, name, kind, created_by) VALUES (?, ?, ?, ?)", [tagvico.db.t(id), tagvico.db.t("$name's household"), tagvico.db.t("solo"), .I(user.id)])?
+            let _ = db.run("INSERT INTO household_members (id, household_id, user_id, display_name, role) VALUES (?, ?, ?, ?, 'owner')",
+                [tagvico.db.t(tagvico.crypt.uuid()?), tagvico.db.t(id), .I(user.id), tagvico.db.t(user.username)])?
+        }
+        db.script("COMMIT")?
+        row = db.row(sql, [.I(user.id)])?
+    }
+    let r = row ?? fail tagvico.Fault.new(500, "The household could not be created")
+    Workspace {
+        household: tagvico.js.s(r, "id"), member: tagvico.js.s(r, "member_id"), name: tagvico.js.s(r, "name"),
+        kind: tagvico.js.s(r, "kind"), role: tagvico.js.s(r, "member_role"),
+    }
+}
+
+pub fn members(db: tagvico.db.Conn, household: str) -> Vec<std.json.Value> needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let out: Vec<std.json.Value> = []
+    for r in db.rows("SELECT id, display_name, role, paperless_user_id,
+      paperless_token_encrypted IS NOT NULL AS paperless_configured, user_id IS NOT NULL AS has_login
+      FROM household_members WHERE household_id=? AND active=1
+      ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'adult' THEN 1 WHEN 'member' THEN 2 ELSE 3 END, display_name", [tagvico.db.t(household)])? {
+        out.push(tagvico.js.obj([
+            ("id", tagvico.js.get(r, "id")), ("display_name", tagvico.js.get(r, "display_name")), ("role", tagvico.js.get(r, "role")),
+            ("paperless_user_id", tagvico.js.get(r, "paperless_user_id")),
+            ("paperless_configured", tagvico.js.yes(tagvico.js.b(r, "paperless_configured"))),
+            ("has_login", tagvico.js.yes(tagvico.js.b(r, "has_login"))),
+        ]))
+    }
+    out
+}
+
+fn one(db: tagvico.db.Conn, household: str, id: str) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    for m in members(db, household)? { if tagvico.js.s(m, "id") == id { return m.clone() } }
+    fail tagvico.Fault.missing("This profile no longer exists.")
+}
+
+fn owner_only(w: Workspace) fails { tagvico.Fault } {
+    if !(w.role == "owner") { fail tagvico.Fault.new(403, "Only the household owner can manage profiles.") }
+}
+
+fn clean_name(v: std.json.Value) -> str fails { tagvico.Fault } {
+    let name = tagvico.text.squash(tagvico.js.to_text(v))
+    if name.is_empty() { fail tagvico.Fault.on_field(400, "displayName", "Enter a name.") }
+    if tagvico.text.len16(name) > 100 { fail tagvico.Fault.on_field(400, "displayName", "Use at most 100 characters.") }
+    name
+}
+
+fn clean_role(role: str) -> str fails { tagvico.Fault } {
+    if role == "adult" || role == "member" || role == "viewer" { return role.clone() }
+    fail tagvico.Fault.on_field(400, "role", "Choose adult, member or viewer. There is one owner per household.")
+}
+
+fn name_free(db: tagvico.db.Conn, household: str, name: str, except: str) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    if db.count("SELECT COUNT(*) FROM household_members WHERE household_id = ? AND active = 1 AND lower(display_name) = lower(?) AND id <> ?", [tagvico.db.t(household), tagvico.db.t(name), tagvico.db.t(except)])? > 0 {
+        fail tagvico.Fault.on_field(409, "displayName", "Someone in this household already has this name.")
+    }
+}
+
+pub fn add(db: tagvico.db.Conn, w: Workspace, body: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, std.sys.Random } fails { tagvico.Fault } {
+    owner_only(w)?
+    let name = clean_name(tagvico.js.get(body, "displayName"))?
+    let role = clean_role(tagvico.js.opt(body, "role") ?? "member")?
+    let id = tagvico.crypt.uuid()?
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    name_free(db, w.household, name, "")?
+    let _ = db.run("INSERT INTO household_members (id, household_id, display_name, role) VALUES (?, ?, ?, ?)", [tagvico.db.t(id), tagvico.db.t(w.household), tagvico.db.t(name), tagvico.db.t(role)])?
+    let _ = db.run("UPDATE households SET kind='family', updated_at=CURRENT_TIMESTAMP WHERE id=?", [tagvico.db.t(w.household)])?
+    db.script("COMMIT")?
+    one(db, w.household, id)?
+}
+
+pub fn update(db: tagvico.db.Conn, w: Workspace, id: str, body: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    owner_only(w)?
+    let now = one(db, w.household, id)?
+    let name = tagvico.js.s(now, "display_name")
+    if tagvico.js.has(body, "displayName") { name = clean_name(tagvico.js.get(body, "displayName"))? }
+    let role = tagvico.js.s(now, "role")
+    let wanted = tagvico.js.s(body, "role")
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    name_free(db, w.household, name, id)?
+    if tagvico.js.has(body, "role") && !(wanted == role) {
+        if role == "owner" { fail tagvico.Fault.on_field(400, "role", "The owner role cannot be changed.") }
+        role = clean_role(wanted)?
+    }
+    let _ = db.run("UPDATE household_members SET display_name = ?, role = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND household_id = ?", [tagvico.db.t(name), tagvico.db.t(role), tagvico.db.t(id), tagvico.db.t(w.household)])?
+    db.script("COMMIT")?
+    one(db, w.household, id)?
+}
+
+/// The profile stays for the history; its token goes and its open cases lose the assignee.
+pub fn remove(db: tagvico.db.Conn, w: Workspace, id: str) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let m = removable(db, w, id)?
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    let _ = db.run("UPDATE household_members SET active = 0, paperless_token_encrypted = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND household_id = ?", [tagvico.db.t(id), tagvico.db.t(w.household)])?
+    let _ = db.run("UPDATE action_cases SET assignee_member_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE household_id = ? AND assignee_member_id = ?", [tagvico.db.t(w.household), tagvico.db.t(id)])?
+    db.script("COMMIT")?
+    tagvico.js.obj([("ok", .Bool { value: true }), ("id", tagvico.js.text(id)), ("displayName", tagvico.js.get(m, "display_name"))])
+}
+
+/// The member, when this owner may remove it.
+pub fn removable(db: tagvico.db.Conn, w: Workspace, id: str) -> std.json.Value needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    owner_only(w)?
+    let m = one(db, w.household, id)?
+    if tagvico.js.s(m, "role") == "owner" || w.member == id { fail tagvico.Fault.bad("The owner profile cannot be removed.") }
+    if tagvico.js.b(m, "has_login") { fail tagvico.Fault.bad("This person has a Tagvico sign-in, so their profile stays. Remove their account first.") }
+    m
+}

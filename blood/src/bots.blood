@@ -1,0 +1,136 @@
+/// Who may talk to the Telegram and Discord bots, as the current version saves it. This version
+/// has no bots. But each entry holds a copy of a person's Paperless token, and at its next start
+/// the current version would put an old copy back into the profile. So whoever changes a token
+/// here changes the copies too, the way `services/channelSettingsService.ts` does.
+namespace tagvico.bots
+
+/// The setting, and the key that holds the person's number there.
+pub const LISTS: [(str, str); 2] = [("TELEGRAM_USERS_JSON", "telegramId"), ("DISCORD_USERS_JSON", "discordId")]
+const FIELDS: [str; 3] = ["paperlessToken", "paperless_token", "token"]
+fn holds_token(key: str) -> bool { for f in FIELDS { if f == key { return true } }; false }
+
+/// Every Paperless token in a list.
+pub fn tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = tagvico.js.parse(raw) ?? .Null
+    let entries = tagvico.js.items(all)
+    for k in tagvico.js.keys(all) { entries.push(tagvico.js.get(all, k)) }
+    for e in entries {
+        let found: Vec<std.json.Value> = [e.clone()]
+        for f in FIELDS { found.push(tagvico.js.get(e, f)) }
+        for v in found { if v.is_str() { let t = tagvico.text.trimmed(tagvico.js.to_text(v)); if !t.is_empty() { out.push(t) } } }
+    }
+    out
+}
+
+/// The entries of a list. An older form names them by the person's number.
+fn people(raw: str, id: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let all = tagvico.js.parse(raw) ?? .Null
+    for e in tagvico.js.items(all) { if e.is_object() { out.push(e.clone()) } }
+    for k in tagvico.js.keys(all) {
+        let v = tagvico.js.get(all, k)
+        let e = tagvico.js.obj([(id.clone(), tagvico.js.text(k))])
+        if v.is_str() { e = tagvico.js.with(e, "paperlessToken", v) }
+        for f in tagvico.js.keys(v) { e = tagvico.js.with(e, f, tagvico.js.get(v, f)) }
+        out.push(e)
+    }
+    out
+}
+
+fn first(e: std.json.Value, a: str, b: str) -> str { tagvico.text.trimmed(tagvico.js.opt(e, a) ?? tagvico.js.s(e, b)) }
+fn is_of(e: std.json.Value, household: str, member: str) -> bool {
+    !member.is_empty() && first(e, "memberId", "member_id") == member && first(e, "householdId", "household_id") == household
+}
+
+/// The token a profile acts with in a bot, and whether it is the one of the installation. Empty
+/// when it has none: only the owner may use the one of the installation.
+fn acts_with(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str) -> (str, bool) needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let m = db.row("SELECT role, paperless_token_encrypted AS sealed FROM household_members WHERE id = ? AND household_id = ? AND active = 1", [tagvico.db.t(member), tagvico.db.t(household)])? ?? return ("", false)
+    let sealed = tagvico.js.s(m, "sealed")
+    if !sealed.is_empty() { return ((try tagvico.crypt.unseal(tagvico.conf.session_secret()?, sealed)).ok() ?? "", false) }
+    if tagvico.js.s(m, "role") == "owner" { (c.get("PAPERLESS_API_TOKEN"), true) } else { ("", false) }
+}
+
+// Each of these answers the settings to save. Only what is saved in `data/.env` can change here.
+
+/// Both lists without the tokens of an earlier Paperless. The people stay on them.
+pub fn without_retired(db: tagvico.db.Conn, c: tagvico.conf.Conf) -> Vec<(str, str)> needs { tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    let patch: Vec<(str, str)> = []
+    for (list, id) in LISTS {
+        if tagvico.conf.injected(list) { continue }
+        let changed = false
+        let next: Vec<std.json.Value> = []
+        for e in people(c.saved_value(list) ?? "", id) {
+            let kept = std.json.object()
+            for k in tagvico.js.keys(e) {
+                if holds_token(k) && tagvico.retired.is_token(db, c, tagvico.text.trimmed(tagvico.js.s(e, k)))? { changed = true } else { kept.push(k, tagvico.js.get(e, k)) }
+            }
+            next.push(kept.finish())
+        }
+        if changed { patch.push((list.clone(), tagvico.js.list(next).encode())) }
+    }
+    patch
+}
+
+/// After a new token of the installation: the entries that act with it get it.
+pub fn with_installation(db: tagvico.db.Conn, c: tagvico.conf.Conf) -> Vec<(str, str)> needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let patch: Vec<(str, str)> = []
+    for (list, id) in LISTS {
+        if tagvico.conf.injected(list) { continue }
+        let changed = false
+        let next: Vec<std.json.Value> = []
+        for e in people(c.saved_value(list) ?? "", id) {
+            let (token, installation) = acts_with(db, c, first(e, "householdId", "household_id"), first(e, "memberId", "member_id"))?
+            if installation && !token.is_empty() && !(tagvico.js.s(e, "paperlessToken") == token) { changed = true; next.push(tagvico.js.with(e, "paperlessToken", tagvico.js.text(token))) } else { next.push(e.clone()) }
+        }
+        if changed { patch.push((list.clone(), tagvico.js.list(next).encode())) }
+    }
+    patch
+}
+
+/// After a person's token changed or went: their entries get the new one. Without any they go,
+/// and with `gone` in any case.
+pub fn of_member(db: tagvico.db.Conn, c: tagvico.conf.Conf, household: str, member: str, gone: bool = false) -> Vec<(str, str)> needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let (token, _installation) = acts_with(db, c, household, member)?
+    let patch: Vec<(str, str)> = []
+    for (list, id) in LISTS {
+        let changed = false
+        let next: Vec<std.json.Value> = []
+        for e in people(c.saved_value(list) ?? "", id) {
+            if !is_of(e, household, member) { next.push(e.clone()); continue }
+            if gone || token.is_empty() { changed = true; continue }
+            if !(tagvico.js.s(e, "paperlessToken") == token) { changed = true }
+            next.push(tagvico.js.with(e, "paperlessToken", tagvico.js.text(token)))
+        }
+        if changed { patch.push((list.clone(), tagvico.js.list(next).encode())) }
+    }
+    patch
+}
+
+test "finds every token in both forms of a list" {
+    assert tokens("[{\"paperlessToken\":\" a \",\"token\":\"b\"},\"c\",{\"paperless_token\":5},null]") == ["a", "b", "c"]
+    assert tokens("{\"1\":\"a\",\"2\":{\"token\":\"b\"}}") == ["a", "b"]
+    assert tokens("").is_empty() && tokens("broken").is_empty() && tokens("\"text\"").is_empty()
+    let p = people("{\"1\":\"a\",\"2\":{\"memberId\":\"m\",\"token\":\"b\"},\"3\":null}", "discordId")
+    assert std.json.encode(p) == r#"[{"discordId":"1","paperlessToken":"a"},{"discordId":"2","memberId":"m","token":"b"},{"discordId":"3"}]"#
+}
+
+test "the lists follow the people's tokens" {
+    provide { tagvico.db.Sqlite, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/data")?
+        provide { tagvico.conf.Boot.With([], "/data", "/web") } {
+            let db = tagvico.db.open(":memory:", true)?
+            defer db.close()
+            db.script("CREATE TABLE household_members (id TEXT, household_id TEXT, role TEXT, active INTEGER, paperless_token_encrypted TEXT); INSERT INTO household_members VALUES ('o', 'h', 'owner', 1, NULL), ('m', 'h', 'member', 1, NULL)")?
+            let c = tagvico.conf.of_pairs([("PAPERLESS_API_TOKEN", "main"), ("TELEGRAM_USERS_JSON", "[{\"telegramId\":\"1\",\"memberId\":\"o\",\"householdId\":\"h\",\"paperlessToken\":\"old\"},{\"telegramId\":\"2\",\"memberId\":\"m\",\"householdId\":\"h\",\"paperlessToken\":\"old\"},{\"telegramId\":\"3\",\"paperlessToken\":\"old\"}]")])
+            let owner = with_installation(db, c)?
+            assert owner.len() == 1 && owner[0].1 == r#"[{"telegramId":"1","memberId":"o","householdId":"h","paperlessToken":"main"},{"telegramId":"2","memberId":"m","householdId":"h","paperlessToken":"old"},{"telegramId":"3","paperlessToken":"old"}]"#
+            let none = of_member(db, c, "h", "m")?
+            assert none[0].1 == r#"[{"telegramId":"1","memberId":"o","householdId":"h","paperlessToken":"old"},{"telegramId":"3","paperlessToken":"old"}]"#
+            let _ = db.run("UPDATE household_members SET paperless_token_encrypted = ? WHERE id = 'm'", [tagvico.db.t(tagvico.crypt.seal(tagvico.conf.session_secret()?, "mine")?)])?
+            assert tokens(of_member(db, c, "h", "m")?[0].1) == ["old", "mine", "old"]
+            assert tokens(of_member(db, c, "h", "m", true)?[0].1) == ["old", "old"] && of_member(db, c, "other", "m", true)?.is_empty()
+        }
+    }
+}

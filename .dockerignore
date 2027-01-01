@@ -13,3 +13,5 @@ logs
 coverage
 *.log
 *.local.*
+blood
+tagvico-backup-*

@@ -1,0 +1,132 @@
+/// Tagvico in Blood: one process that serves the web interface and does the background work.
+/// Pre-alpha. The current version in this repository stays the default.
+namespace tagvico
+
+/// The Tagvico release this rewrite follows, and that it is not that release.
+pub const VERSION: str = "3.5.1-blood-pre-alpha"
+pub const TOOLCHAIN: str = "0.0.28"
+
+const HEALTH: u32 = 1
+const SITE: u32 = 2
+/// The largest body a chat request may have; every route checks its own smaller limit.
+const MAX_BODY: u64 = 600000
+const WORKERS: u64 = 16
+
+/// Answers health checks itself, so a busy server is not mistaken for a dead one.
+layer Exchange.Site: http.Exchange needs { tagvico.conf.Boot, tagvico.state.State, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/health", HEALTH, http.BodyPlan.Discard)?
+        // Every registration needs its own number.
+        let id = SITE
+        b.add_with_plan(http.Method.Get, "/", id, http.BodyPlan.Worker {})?
+        for m in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
+            id += 1
+            b.add_with_plan(m, "/*rest", id, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+        }
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH { tagvico.web.finish(tagvico.web.health()) } else { http.Outcome.Reply(http.Response.status(meta.match_status)) }
+    }
+}
+
+layer WorkerHandler.Site: http.WorkerHandler needs { tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State, tagvico.net.Http, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { tagvico.web.respond(req) }
+}
+
+fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Prepares the data folder, serves until told to stop, and answers the exit code.
+fn serve(port: u16) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, tagvico.net.Http, tagvico.db.Sqlite, tagvico.crypt.Bcrypt, tagvico.conf.Boot, tagvico.state.State } fails { tagvico.Fault } {
+    tagvico.conf.one_folder()?
+    std.sys.Fs.make_dir_all(tagvico.conf.Boot.data_dir()) catch { e => fail tagvico.Fault.new(500, "Cannot use ${tagvico.conf.Boot.data_dir()}: ${e.kind}") }
+    // Before anything is read or written: the folder must be ours alone.
+    let folder = tagvico.guard.take_folder()?
+    defer { tagvico.guard.leave_folder(); std.sys.Fs.close(move folder) catch { _e => {} } }
+    tagvico.setup.database()?
+    let _ = tagvico.conf.session_secret()?
+    // One connection stays open, so SQLite does not fold the journal away after every request.
+    let keeper = tagvico.db.open(tagvico.conf.db_path())?
+    defer keeper.close()
+    let recovered = tagvico.review.recover(keeper)?
+    if recovered > 0 { log("$recovered interrupted review decisions are back in the queue") }
+    let _ = keeper.run("UPDATE processing_status SET status = 'failed' WHERE status = 'processing'")?
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 256 }, workers: WORKERS }) catch { _e => fail tagvico.Fault.new(500, "This machine has too few threads") }
+    defer pool.release()
+    // Before the server, so a stop signal that comes early is not lost.
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch { _e => fail tagvico.Fault.new(500, "Cannot listen for stop signals") }
+    defer { signals.close() catch { _e => {} } }
+    let bound = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, max_conns: 512, drain_ms: 3000 }) catch { e => fail tagvico.Fault.new(500, "Cannot listen on port $port: ${e.kind}") }
+    let (server, handle) = move bound
+    defer handle.release()
+    log("Listening on port $port")
+    let ended: str = provide { http.SseHub.None, WorkerHandler.Site } {
+        scope {
+            let workers = fork { pool.run() }
+            let guard = fork { tagvico.work.guard() }
+            let jobs = fork { tagvico.work.schedule() }
+            let why: str = provide { http.WorkerLane.FromPool(pool), tls.Disabled, Exchange.Site, http.Ticker.None, http.PipeLane.None } {
+                try {
+                    server.run_on_signals(signals)?
+                    ""
+                } catch { std.sys.IoError { kind, .. } => "The server stopped: $kind", _ => "The server stopped: two routes conflict" }
+            }
+            tagvico.state.State.put("stop", "yes")
+            tagvico.state.State.put("scan:stop", "Tagvico is stopping")
+            let left: i64 = 80
+            while left > 0 && tagvico.state.State.get("released").is_empty() { std.sys.Clock.sleep(std.time.millis(100)); left -= 1 }
+            // An AI request can take two minutes. Nothing is written any more, so do not wait for it.
+            if !why.is_empty() { log(why) }
+            log("Tagvico stopped")
+            tagvico.guard.leave_folder()
+            std.sys.Process.exit(if why.is_empty() { 0 } else { 1 })
+            pool.close()
+            workers.join_ok()
+            guard.join_ok()
+            jobs.join_ok()
+            why
+        }
+    }
+    if ended.is_empty() { 0 } else { 1 }
+}
+
+/// `tagvico paperless-connection`: prints whether the question about the Paperless is open, for
+/// `scripts/switch-version.sh`. It reads only, and works while Tagvico runs.
+fn connection() -> u8 needs { std.sys.Fs, std.sys.Stdio, tagvico.db.Sqlite, tagvico.conf.Boot } fails { tagvico.Fault } {
+    tagvico.conf.one_folder()?
+    let status = "none"
+    if std.sys.Fs.exists(tagvico.conf.db_path()) catch { _e => true } {
+        let db = tagvico.db.open(tagvico.conf.db_path())?
+        defer db.close()
+        status = tagvico.guard.peek(db, tagvico.conf.load().paperless_url())
+        if tagvico.retired.still_set(db)? { status.push("\nretired-credentials: still-set") }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("paperless-connection: $status\n")) catch { _e => fail tagvico.Fault.new(500, "Cannot print the answer") }
+    0
+}
+
+fn pick(vars: Vec<(str, str)>, name: str, fallback: str) -> str {
+    for (k, v) in vars { if k == name { let t = tagvico.text.trimmed(v); if !t.is_empty() { return t } } }
+    fallback.clone()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots } {
+    let vars = tagvico.conf.process_env()
+    let port = (try std.text.parse_i64(pick(vars, "TAGVICO_AI_PORT", pick(vars, "PORT", "3000")))).ok() ?? 0
+    let data = std.path.normalize(pick(vars, "TAGVICO_DATA_DIR", "data"))
+    let web = pick(vars, "TAGVICO_WEB_DIR", "web")
+    if std.sys.Env.arg(0) is .Some(what) {
+        if !(what == "paperless-connection") { log("Unknown command $what"); return 2 }
+        return provide { tagvico.db.Sqlite, tagvico.conf.Boot.With(vars, data, web) } { connection() catch { e => { log(e.message); 1 } } }
+    }
+    log("Tagvico $VERSION. This is the Blood version: a pre-alpha for testing, not for your only copy of anything.")
+    log("Go back any time with scripts/switch-version.sh node; see blood/README.md.")
+    if port < 1 || port > 65535 { log("TAGVICO_AI_PORT or PORT must be 1 to 65535"); return 2 }
+    provide { http.DnsLookup, std.tasks.PoolTasks, tagvico.db.Sqlite, tagvico.crypt.Bcrypt } {
+        let cells = tagvico.state.cells() catch { e => { log(e.message); return 1 } }
+        provide { tls.awslc.Sys, tls.awslc.Live, tagvico.conf.Boot.With(vars, data, web), tagvico.state.State.Live(move cells) } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tagvico.net.Http.Live } {
+                serve(port.to_u16()) catch { e => { log("Tagvico cannot start: ${e.message}"); 1 } }
+            }
+        }
+    }
+}

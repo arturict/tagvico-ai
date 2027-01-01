@@ -1,0 +1,227 @@
+/// Which tags a document may get: the household's tag groups, the limit per document, and the
+/// lookup of names in Paperless. Rules of `tagGroupService`, `controlledTaggingService` and
+/// `tagExceptionService`.
+namespace tagvico.tags
+
+pub struct Policy { pub enabled: bool, pub maximum: u64, pub vocabulary: Vec<str> }
+pub struct Checked { pub valid: Vec<str>, pub unknown: Vec<str> }
+
+pub fn key(s: str) -> str { std.text.lower(tagvico.text.squash(s)) }
+
+/// Trimmed names without repeats, in their first spelling.
+pub fn clean(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for raw in names {
+        let name = tagvico.text.squash(raw)
+        let k = key(name)
+        if k.is_empty() || seen.contains(k) || tagvico.guard.is_claim(name) { continue }
+        seen.push(k.clone())
+        out.push(name.clone())
+    }
+    out
+}
+
+fn preset(id: str) -> (str, Vec<str>) {
+    match id {
+        "finance" => ("Finance", ["Invoice", "Receipt", "Bank Statement", "Tax", "Payment", "Budget"])
+        "legal-contracts" => ("Legal & Contracts", ["Contract", "Agreement", "Legal Notice", "Terms", "Power of Attorney"])
+        "home-utilities" => ("Home & Utilities", ["Rent", "Utilities", "Maintenance", "Warranty", "Property"])
+        "insurance" => ("Insurance", ["Insurance Policy", "Claim", "Premium Notice", "Coverage", "Insurance Correspondence"])
+        "health" => ("Health", ["Medical Report", "Prescription", "Lab Result", "Appointment", "Health Insurance"])
+        "work-employment" => ("Work & Employment", ["Employment Contract", "Payslip", "Expense Report", "Work Certificate", "HR Correspondence"])
+        "education" => ("Education", ["Certificate", "Transcript", "Course", "Exam", "School Correspondence"])
+        "identity-government" => ("Identity & Government", ["Identity Document", "Government Notice", "Civil Record", "Permit", "Travel Document"])
+        "action-workflow" => ("Action & Workflow", ["Action Required", "To Pay", "To Review", "Deadline", "Reference"])
+        "other" => ("Other", [])
+        _ => ("", [])
+    }
+}
+
+const PRESETS: [str; 10] = ["finance", "legal-contracts", "home-utilities", "insurance", "health", "work-employment", "education", "identity-government", "action-workflow", "other"]
+
+/// Every group: the presets with the household's changes, then its own groups.
+pub fn groups(saved: str) -> Vec<std.json.Value> {
+    let supplied = tagvico.js.items(tagvico.js.parse(saved) ?? .Null)
+    let out: Vec<std.json.Value> = []
+    for id in PRESETS {
+        let (name, names) = preset(id)
+        let on = false
+        let mine = names.clone()
+        for g in supplied {
+            if tagvico.js.s(g, "id") == id { on = tagvico.js.b(g, "enabled"); mine = clean(tagvico.js.texts(tagvico.js.arr(g, "tags"))) }
+        }
+        out.push(tagvico.js.obj([("id", tagvico.js.text(id)), ("name", tagvico.js.text(name)), (if id == "other" { "permanent" } else { "preset" }, tagvico.js.yes(true)), ("tags", tagvico.js.strings(mine)), ("enabled", tagvico.js.yes(on))]))
+    }
+    for g in supplied {
+        let id = tagvico.js.s(g, "id")
+        let name = tagvico.js.s(g, "name")
+        let (known, _names) = preset(id)
+        if id.trim().is_empty() || name.trim().is_empty() || !known.is_empty() { continue }
+        out.push(tagvico.js.obj([("id", tagvico.js.text(id.trim())), ("name", tagvico.js.text(name.trim())), ("enabled", tagvico.js.yes(tagvico.js.b(g, "enabled"))), ("tags", tagvico.js.strings(clean(tagvico.js.texts(tagvico.js.arr(g, "tags")))))]))
+    }
+    out
+}
+
+pub fn policy(c: tagvico.conf.Conf) -> Policy needs { tagvico.conf.Boot } {
+    let words: Vec<str> = []
+    for g in groups(c.get("TAG_GROUPS_JSON")) {
+        if tagvico.js.b(g, "enabled") { for x in tagvico.js.texts(tagvico.js.arr(g, "tags")) { words.push(x.clone()) } }
+    }
+    let max = c.int("TAG_MAX_PER_DOCUMENT", 4)
+    Policy {
+        enabled: c.limited("CONTROLLED_TAGGING_ENABLED")
+        maximum: (if max < 1 { 4 } else if max > 10 { 10 } else { max }).to_u64()
+        vocabulary: clean(words)
+    }
+}
+
+/// Keeps the first allowed names up to the limit. With a vocabulary, others are set aside.
+pub fn enforce(p: Policy, suggestions: Vec<str>) -> Checked {
+    let valid: Vec<str> = []
+    let unknown: Vec<str> = []
+    for name in clean(suggestions) {
+        if !p.enabled { if valid.len() < p.maximum { valid.push(name.clone()) }; continue }
+        let hit = false
+        for w in p.vocabulary { if key(w) == key(name) { hit = true; if valid.len() < p.maximum { valid.push(w.clone()) } } }
+        if !hit { unknown.push(name.clone()) }
+    }
+    Checked { valid, unknown }
+}
+
+pub fn contract(p: Policy) -> str {
+    let base = "TAGGING POLICY: Return at most ${p.maximum} tags, but choose the smallest sufficient set. Zero tags is valid when no tag clearly improves filing. Do not repeat the document language, correspondent, document type, title words or one-off document details as tags."
+    if !p.enabled { return base }
+    "$base CONTROLLED TAGGING: Use only exact, case-sensitive names from this JSON vocabulary: ${tagvico.js.strings(p.vocabulary).encode()}. Never translate, alter, or invent a tag."
+}
+
+pub fn tables(db: tagvico.db.Conn) needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    db.script("CREATE TABLE IF NOT EXISTS tag_exceptions (
+      id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, suggested_name TEXT NOT NULL,
+      normalized_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP, resolved_at DATETIME,
+      resolution_group TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_exceptions_pending ON tag_exceptions(document_id, normalized_name) WHERE status = 'pending';
+    CREATE TABLE IF NOT EXISTS tag_ai_assignments (
+      document_id INTEGER NOT NULL, normalized_name TEXT NOT NULL, tag_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(document_id, normalized_name)
+    );")?
+}
+
+/// The Paperless id of a tag; `0` when it does not exist and may not be made.
+fn resolve(api: tagvico.paperless.Api, name: str, create: bool) -> i64 needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
+    if api.named("/tags/", name)? is .Some(t) { return tagvico.js.n(t, "id") }
+    if !create { return 0 }
+    tagvico.js.n(api.post("/tags/", tagvico.js.obj([("name", tagvico.js.text(name))]))?, "id")
+}
+
+/// The tag ids for a document's suggestions, creating tags only where Settings allow it. Unknown
+/// names of a controlled vocabulary wait for a person instead.
+pub fn process(db: tagvico.db.Conn, c: tagvico.conf.Conf, api: tagvico.paperless.Api, doc: i64, suggestions: Vec<str>) -> Vec<i64> needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
+    let p = policy(c)
+    let checked = enforce(p, suggestions)
+    let create = !p.enabled && !c.limited("RESTRICT_TO_EXISTING_TAGS")
+    let ids: Vec<i64> = []
+    if p.enabled {
+        for name in checked.unknown {
+            let _ = db.run("INSERT OR IGNORE INTO tag_exceptions (id, document_id, suggested_name, normalized_name) VALUES (${tagvico.db.NEW_ID}, ?, ?, ?)", [.I(doc), tagvico.db.t(name), tagvico.db.t(key(name))])?
+        }
+    }
+    for name in checked.valid {
+        let id = resolve(api, name, create)?
+        if p.enabled {
+            let _ = db.run("INSERT OR IGNORE INTO tag_ai_assignments (document_id, normalized_name, tag_id) VALUES (?, ?, ?)", [.I(doc), tagvico.db.t(key(name)), if id > 0 { .I(id) } else { .Null }])?
+        }
+        if id > 0 && !ids.contains(id) { ids.push(id) }
+    }
+    let mark = c.or("AI_PROCESSED_TAG_NAME", "ai-processed")
+    if c.on("ADD_AI_PROCESSED_TAG", false) && !mark.trim().is_empty() {
+        let id = resolve(api, mark.trim(), true)?
+        if id > 0 && !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+const EXCLUDED: str = "This document has an ignore tag, so Tagvico leaves it alone. Remove the tag in Paperless or change the ignore tags in Settings."
+const HIDDEN: str = "Tagvico cannot see every tag of this document, so it cannot rule out an ignore tag and leaves the document alone. Let the Paperless account of Tagvico view all tags."
+
+/// The ids in `tags` of a document, or `.None` when it does not say them all.
+fn ids_of(document: std.json.Value) -> Option<Vec<i64>> {
+    let v = tagvico.js.get(document, "tags")
+    let ids = tagvico.js.ints(tagvico.js.items(v))
+    if tagvico.js.is_list(v) && ids.len() == tagvico.js.items(v).len() { .Some(ids) } else { .None }
+}
+
+/// Why each of these documents stays out, or `""`. Asked by the ids of their own tags and
+/// compared by name: every owner can have a tag called "Private", and a remembered id would miss
+/// a renamed one. The saved account asks, because a member may see fewer tags. A tag it cannot see
+/// is not in the answer.
+pub fn excluded(c: tagvico.conf.Conf, documents: Vec<std.json.Value>) -> Vec<str> needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
+    let names = c.list("IGNORE_TAGS")
+    let out: Vec<str> = []
+    if names.is_empty() { for _d in documents { out.push("") }; return out }
+    let wanted: Vec<i64> = []
+    let asked = std.Set.new<i64>()
+    for d in documents { for id in ids_of(d) ?? [] { if !asked.contains(id) { asked.insert(id); wanted.push(id) } } }
+    let known = std.Set.new<i64>()
+    let bad = std.Set.new<i64>()
+    let api = tagvico.paperless.of_conf(c)?
+    let from: u64 = 0
+    while from < wanted.len() {
+        let part = ""
+        for id in wanted[from..std.num.min(from + 100, wanted.len())] { if !part.is_empty() { part.push(",") }; part.push("$id") }
+        for t in api.all("/tags/", [("id__in", part)])? {
+            let id = tagvico.js.n(t, "id")
+            known.insert(id)
+            for name in names { if tagvico.text.same(tagvico.js.s(t, "name"), name) { bad.insert(id) } }
+        }
+        from += 100
+    }
+    for d in documents {
+        let why = if ids_of(d).is_none() { HIDDEN } else { "" }
+        for id in ids_of(d) ?? [] { if bad.contains(id) { why = EXCLUDED; break }; if !known.contains(id) { why = HIDDEN } }
+        out.push(why.clone())
+    }
+    out
+}
+
+/// Refuses a document with an ignore tag, or with a tag nobody can name.
+pub fn allow(c: tagvico.conf.Conf, document: std.json.Value) needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
+    for why in excluded(c, [document.clone()])? { if !why.is_empty() { fail tagvico.Fault.plain(409, why) } }
+}
+
+/// The document as it is right now, and that Tagvico may work on it. Looking up its tags takes a
+/// moment, so it is read again after that until it has no new one.
+pub fn read(c: tagvico.conf.Conf, api: tagvico.paperless.Api, id: i64, params: Vec<(str, str)> = []) -> std.json.Value needs { tagvico.conf.Boot, tagvico.net.Http } fails { tagvico.Fault } {
+    let d = api.get("/documents/$id/", params)?
+    if c.list("IGNORE_TAGS").is_empty() { return d }
+    let checked: Vec<i64> = []
+    for _round in 0..10u64 {
+        let now = ids_of(d)
+        let fresh = now.is_none()
+        for t in now ?? [] { if !checked.contains(t) { fresh = true } }
+        if !fresh { return d }
+        allow(c, d)?
+        checked = now ?? []
+        d = api.get("/documents/$id/", params)?
+    }
+    fail tagvico.Fault.plain(409, "The tags of this document keep changing. Try again later.")
+}
+
+test "keeps to the vocabulary and the limit" {
+    let p = Policy { enabled: true, maximum: 2, vocabulary: ["Invoice", "Tax", "Rent"] }
+    let r = enforce(p, ["invoice ", "Beach", "TAX", "Invoice", "rent"])
+    assert r.valid == ["Invoice", "Tax"]
+    assert r.unknown == ["Beach"]
+    let open = enforce(Policy { enabled: false, maximum: 2, vocabulary: [] }, ["a", "A", "b", "c"])
+    assert open.valid == ["a", "b"]
+}
+
+test "merges saved groups over the presets" {
+    let all = groups(r#"[{"id":"finance","enabled":true,"tags":["Bill","bill"]},{"id":"mine","name":"Mine","enabled":true,"tags":["X"]}]"#)
+    assert all.len() == 11
+    assert tagvico.js.arr(all[0], "tags").len() == 1
+    assert tagvico.js.s(all[10], "name") == "Mine"
+}

@@ -1,0 +1,324 @@
+/// The settings page: what it shows, and which changes it saves.
+namespace tagvico.settings
+
+/// How a setting is checked and written.
+enum Kind { Flag, Inverse, Words, Cron, Choice, Number, Names, Groups, Fields, Secret, Url, Address, Missing }
+
+struct Rule { section: str, name: str, env: str, kind: Kind, max: u64 = 0, choices: str = "" }
+
+fn r(section: str, name: str, env: str, move kind: Kind, max: u64 = 0, choices: str = "") -> Rule { Rule { section: section.clone(), name: name.clone(), env: env.clone(), kind, max, choices: choices.clone() } }
+
+fn rules() -> Vec<Rule> {
+    [
+        r("general", "telemetryEnabled", "telemetry", .Missing)
+        r("paperless", "baseUrl", "PAPERLESS_API_URL", .Address)
+        r("paperless", "publicUrl", "PAPERLESS_PUBLIC_URL", .Url)
+        r("paperless", "username", "PAPERLESS_USERNAME", .Words, 120)
+        r("paperless", "token", "PAPERLESS_API_TOKEN", .Secret)
+        r("automation", "scanInterval", "SCAN_INTERVAL", .Cron)
+        r("automation", "automaticProcessing", "DISABLE_AUTOMATIC_PROCESSING", .Inverse)
+        r("automation", "processPredefinedDocuments", "PROCESS_PREDEFINED_DOCUMENTS", .Flag)
+        r("automation", "processingMode", "flex and batch processing", .Missing)
+        r("automation", "writeMode", "TAGVICO_WRITE_MODE", .Choice, 0, "review automatic")
+        r("automation", "useExistingData", "USE_EXISTING_DATA", .Flag)
+        r("automation", "assignCustomFields", "ACTIVATE_CUSTOM_FIELDS", .Flag)
+        r("automation", "assignOwner", "owner suggestions", .Missing)
+        r("automation", "ownerProfiles", "owner suggestions", .Missing)
+        r("automation", "customPrompt", "CUSTOM_PROMPT", .Words, 20000)
+        r("automation", "advancedSystemPrompt", "SYSTEM_PROMPT", .Words, 40000)
+        r("tags", "controlled", "CONTROLLED_TAGGING_ENABLED", .Flag)
+        r("tags", "maximumPerDocument", "TAG_MAX_PER_DOCUMENT", .Number, 10)
+        r("tags", "groups", "TAG_GROUPS_JSON", .Groups)
+        r("tags", "addProcessedTag", "ADD_AI_PROCESSED_TAG", .Flag)
+        r("tags", "processedTagName", "AI_PROCESSED_TAG_NAME", .Words, 100)
+        r("tags", "assignTags", "ACTIVATE_TAGGING", .Flag)
+        r("tags", "assignCorrespondents", "ACTIVATE_CORRESPONDENTS", .Flag)
+        r("tags", "assignDocumentType", "ACTIVATE_DOCUMENT_TYPE", .Flag)
+        r("tags", "assignTitle", "ACTIVATE_TITLE", .Flag)
+        r("tags", "triggerTags", "TAGS", .Names)
+        r("tags", "restrictToExistingTags", "RESTRICT_TO_EXISTING_TAGS", .Flag)
+        r("tags", "restrictToExistingCorrespondents", "RESTRICT_TO_EXISTING_CORRESPONDENTS", .Flag)
+        r("tags", "restrictToExistingDocumentTypes", "RESTRICT_TO_EXISTING_DOCUMENT_TYPES", .Flag)
+        r("security", "apiKey", "API_KEY", .Secret)
+        r("security", "customFields", "CUSTOM_FIELDS", .Fields)
+        r("security", "externalApiEnabled", "the external API lookup", .Missing)
+        r("security", "externalApiUrl", "the external API lookup", .Missing)
+        r("security", "externalApiMethod", "the external API lookup", .Missing)
+        r("security", "externalApiTimeout", "the external API lookup", .Missing)
+        r("security", "externalApiHeaders", "the external API lookup", .Missing)
+        r("security", "externalApiBody", "the external API lookup", .Missing)
+        r("security", "externalApiSelector", "the external API lookup", .Missing)
+    ]
+}
+
+/// Changes whenever a setting Tagvico manages changes, so two open pages cannot overwrite each other.
+fn revision(c: tagvico.conf.Conf) -> str needs { tagvico.conf.Boot } {
+    let names: Vec<str> = ["AI_PROVIDER", "AI_MODEL", "AI_REASONING_EFFORT", "TAGVICO_AI_INITIAL_SETUP", "TAGVICO_UI_MANAGED_AI_SELECTION"]
+    for x in rules() { if !(x.kind is .Missing) { names.push(x.env.clone()) } }
+    for p in tagvico.providers.all() { names.push(p.model_env.clone()); for f in p.fields { names.push(f.env.clone()); if !f.old.is_empty() { names.push(f.old.clone()) } } }
+    let all = ""
+    for n in names { all.push(tagvico.js.text("$n=${c.get(n)}").encode()) }
+    std.enc.hex_str(std.crypto.sha256(all))[0..24].clone()
+}
+
+fn active(c: tagvico.conf.Conf) -> str needs { tagvico.conf.Boot } {
+    let p = c.or("AI_PROVIDER", c.or("COMPANION_PROVIDER", "openrouter"))
+    if p == "custom" { "compatible" } else if p == "anthropic" || p == "azure" { "openrouter" } else { p }
+}
+
+fn model_of(c: tagvico.conf.Conf, id: str) -> str needs { tagvico.conf.Boot } {
+    for p in tagvico.providers.all() { if p.id == id { return c.or(p.model_env, c.or(if id == "compatible" { "CUSTOM_MODEL" } else { "AI_MODEL" }, c.get("AI_MODEL"))) } }
+    c.get("AI_MODEL")
+}
+
+fn provider_view(c: tagvico.conf.Conf, p: tagvico.providers.Provider) -> std.json.Value needs { tagvico.conf.Boot } {
+    let ported = !p.fields.is_empty()
+    let fields: Vec<std.json.Value> = []
+    let values = std.json.object()
+    for f in p.fields {
+        let v = tagvico.providers.value(c, f)
+        fields.push(tagvico.js.obj([
+            ("key", tagvico.js.text(f.key)), ("label", tagvico.js.text(f.label)), ("type", tagvico.js.text(if f.url { "url" } else { "password" })),
+            ("required", tagvico.js.yes(f.required)), ("placeholder", tagvico.js.text(f.placeholder)), ("secret", tagvico.js.yes(!f.url)),
+        ]))
+        values.push(f.key, if f.url { tagvico.js.text(tagvico.providers.public_url(v)) } else { configured(v) })
+    }
+    let suggested: Vec<std.json.Value> = []
+    for s in p.suggested { suggested.push(tagvico.js.obj([("id", tagvico.js.text(s)), ("name", tagvico.js.text(s))])) }
+    tagvico.js.obj([
+        ("instanceId", tagvico.js.text(p.id)), ("driverId", tagvico.js.text(p.id)), ("name", tagvico.js.text(p.name)),
+        ("description", tagvico.js.text(if ported { p.description } else { "Not available in the Blood version yet." })),
+        ("icon", if p.icon.is_empty() { .Null } else { tagvico.js.obj([("path", tagvico.js.text("/provider-icons/${p.icon}.svg"))]) }),
+        ("runtimeAdapter", tagvico.js.text(if ported { "openai-chat" } else { "unknown" })), ("recommended", tagvico.js.yes(p.id == "openrouter")), ("badge", .Null),
+        ("available", tagvico.js.yes(ported)), ("discovery", tagvico.js.text(if ported { "openai" } else { "manual" })), ("manualModelInput", tagvico.js.yes(p.manual)),
+        ("fields", tagvico.js.list(fields)), ("configuration", values.finish()), ("suggestedModels", tagvico.js.list(suggested)),
+    ])
+}
+
+fn configured(v: str) -> std.json.Value { tagvico.js.obj([("configured", tagvico.js.yes(!v.is_empty()))]) }
+fn on(c: tagvico.conf.Conf, name: str, fallback: bool = false) -> std.json.Value needs { tagvico.conf.Boot } { tagvico.js.yes(c.on(name, fallback)) }
+fn limited(c: tagvico.conf.Conf, name: str) -> std.json.Value needs { tagvico.conf.Boot } { tagvico.js.yes(c.limited(name)) }
+
+/// `retired` says that the API key was made for an earlier Paperless and is refused.
+pub fn show(c: tagvico.conf.Conf, retired: bool = false) -> std.json.Value needs { tagvico.conf.Boot, std.sys.Fs } {
+    let chosen = active(c)
+    let providers: Vec<std.json.Value> = []
+    let known = false
+    for p in tagvico.providers.all() { if p.id == chosen { known = true }; providers.push(provider_view(c, p)) }
+    if !known { providers.push(provider_view(c, tagvico.providers.Provider { id: chosen.clone(), name: chosen.clone(), description: "", icon: "", model_env: "", fields: [], suggested: [], manual: true })) }
+    let policy = tagvico.tags.policy(c)
+    let paperless = tagvico.text.slashless(c.get("PAPERLESS_API_URL"))
+    if paperless.ends_with("/api") { paperless = paperless[0..paperless.len() - 4].clone() }
+    let custom = tagvico.js.parse(c.get("CUSTOM_FIELDS")) ?? .Null
+    tagvico.js.obj([
+        ("revision", tagvico.js.text(revision(c)))
+        ("general", tagvico.js.obj([("telemetryEnabled", tagvico.js.yes(false)), ("telemetryAvailable", tagvico.js.yes(false))]))
+        ("paperless", tagvico.js.obj([
+            ("baseUrl", tagvico.js.text(tagvico.providers.public_url(paperless))), ("publicUrl", tagvico.js.text(tagvico.providers.public_url(c.get("PAPERLESS_PUBLIC_URL")))),
+            ("username", tagvico.js.text(c.get("PAPERLESS_USERNAME"))), ("token", configured(c.get("PAPERLESS_API_TOKEN"))),
+        ]))
+        ("ai", tagvico.js.obj([
+            ("activeProviderInstanceId", tagvico.js.text(chosen)), ("activeModelId", tagvico.js.text(model_of(c, chosen))),
+            ("modelOptions", tagvico.js.obj([("reasoningEffort", tagvico.js.text(c.or("AI_REASONING_EFFORT", "auto")))])), ("providers", tagvico.js.list(providers)),
+        ]))
+        ("automation", tagvico.js.obj([
+            ("scanInterval", tagvico.js.text(c.or("SCAN_INTERVAL", "*/30 * * * *"))), ("automaticProcessing", tagvico.js.yes(!c.limited("DISABLE_AUTOMATIC_PROCESSING"))),
+            ("processPredefinedDocuments", tagvico.js.yes(c.on("PROCESS_PREDEFINED_DOCUMENTS", false) && !c.list("TAGS").is_empty())), ("processingMode", tagvico.js.text("standard")),
+            ("writeMode", tagvico.js.text(tagvico.conf.write_mode(c))), ("useExistingData", on(c, "USE_EXISTING_DATA")), ("assignCustomFields", on(c, "ACTIVATE_CUSTOM_FIELDS", true)),
+            ("assignOwner", tagvico.js.yes(false)), ("ownerProfiles", tagvico.js.text(c.get("OWNER_PROFILES"))),
+            ("customPrompt", tagvico.js.text(c.or("CUSTOM_PROMPT", c.get("TAGVICO_CUSTOM_PROMPT")))), ("advancedSystemPrompt", tagvico.js.text(c.get("SYSTEM_PROMPT"))),
+        ]))
+        ("tags", tagvico.js.obj([
+            ("controlled", tagvico.js.yes(policy.enabled)), ("maximumPerDocument", tagvico.js.num(policy.maximum.to_i64())), ("groups", tagvico.js.list(tagvico.tags.groups(c.get("TAG_GROUPS_JSON")))),
+            ("vocabularySize", tagvico.js.num(policy.vocabulary.len().to_i64())), ("addProcessedTag", on(c, "ADD_AI_PROCESSED_TAG")), ("processedTagName", tagvico.js.text(c.or("AI_PROCESSED_TAG_NAME", "ai-processed"))),
+            ("assignTags", on(c, "ACTIVATE_TAGGING", true)), ("assignCorrespondents", on(c, "ACTIVATE_CORRESPONDENTS", true)), ("assignDocumentType", on(c, "ACTIVATE_DOCUMENT_TYPE", true)), ("assignTitle", on(c, "ACTIVATE_TITLE", true)),
+            ("triggerTags", tagvico.js.strings(c.list("TAGS"))), ("restrictToExistingTags", limited(c, "RESTRICT_TO_EXISTING_TAGS")),
+            ("restrictToExistingCorrespondents", limited(c, "RESTRICT_TO_EXISTING_CORRESPONDENTS")), ("restrictToExistingDocumentTypes", limited(c, "RESTRICT_TO_EXISTING_DOCUMENT_TYPES")),
+        ]))
+        ("security", tagvico.js.obj([
+            ("externalApiEnabled", tagvico.js.yes(false)), ("apiKey", tagvico.js.obj([("configured", tagvico.js.yes(!c.get("API_KEY").is_empty())), ("retired", tagvico.js.yes(retired)), ("fromEnvironment", tagvico.js.yes(tagvico.conf.injected("API_KEY")))])), ("customFields", tagvico.js.list(tagvico.js.arr(custom, "custom_fields"))),
+        ]))
+        ("diagnostics", tagvico.js.obj([("version", tagvico.js.text(tagvico.VERSION)), ("configured", tagvico.js.yes(c.configured())), ("providerRegistrySize", tagvico.js.num(providers.len().to_i64())), ("engine", tagvico.js.text("blood"))]))
+    ])
+}
+
+fn flag(v: std.json.Value, field: str, flip: bool) -> str fails { tagvico.Fault } {
+    if !v.is_bool() { fail tagvico.Fault.on_field(400, field, "Use true or false.") }
+    if tagvico.js.b(tagvico.js.obj([("v", v.clone())]), "v") != flip { "yes" } else { "no" }
+}
+
+fn names(v: std.json.Value, field: str, most: u64) -> Vec<str> fails { tagvico.Fault } {
+    let out: Vec<str> = []
+    if !tagvico.js.is_list(v) { fail tagvico.Fault.on_field(400, field, "Use a list.") }
+    for x in tagvico.js.items(v) {
+        let t = tagvico.js.to_text(x).trim().clone()
+        if !x.is_str() || t.is_empty() || t.len() > 100 || t.contains(",") { fail tagvico.Fault.on_field(400, field, "Use names of 1 to 100 characters without commas.") }
+        out.push(t)
+    }
+    if out.len() > most { fail tagvico.Fault.on_field(400, field, "Use at most $most entries.") }
+    out
+}
+
+fn groups(v: std.json.Value, field: str) -> str fails { tagvico.Fault } {
+    if !tagvico.js.is_list(v) || tagvico.js.items(v).len() > 100 { fail tagvico.Fault.on_field(400, field, "Use a list of at most 100 groups.") }
+    for g in tagvico.js.items(v) {
+        if tagvico.js.s(g, "id").trim().is_empty() || tagvico.js.s(g, "name").trim().is_empty() || !tagvico.js.get(g, "enabled").is_bool() { fail tagvico.Fault.on_field(400, field, "Every group needs an id, a name and an enabled switch.") }
+        let _ = names(tagvico.js.get(g, "tags"), field, 100)?
+    }
+    tagvico.js.list(tagvico.tags.groups(v.encode())).encode()
+}
+
+fn custom_fields(v: std.json.Value, field: str) -> str fails { tagvico.Fault } {
+    if !tagvico.js.is_list(v) || tagvico.js.items(v).len() > 100 { fail tagvico.Fault.on_field(400, field, "Use a list of at most 100 fields.") }
+    for f in tagvico.js.items(v) {
+        let kinds: Vec<str> = ["string", "integer", "float", "boolean", "date", "monetary"]
+        if tagvico.js.s(f, "value").trim().is_empty() || !kinds.contains(tagvico.js.s(f, "data_type")) { fail tagvico.Fault.on_field(400, field, "Every field needs a name and a known type.") }
+    }
+    tagvico.js.obj([("custom_fields", v.clone())]).encode()
+}
+
+fn checked(x: Rule, v: std.json.Value) -> Option<str> fails { tagvico.Fault } {
+    let field = "${x.section}.${x.name}"
+    let text = tagvico.js.to_text(v)
+    match x.kind {
+        .Missing => fail tagvico.Fault.not_ported("Changing ${x.env}")
+        .Flag => .Some(flag(v, field, false)?)
+        .Inverse => .Some(flag(v, field, true)?)
+        .Names => .Some({ let out = ""; for n in names(v, field, 100)? { if !out.is_empty() { out.push(",") }; out.push(n) }; out })
+        .Groups => .Some(groups(v, field)?)
+        .Fields => .Some(custom_fields(v, field)?)
+        .Number => {
+            let n = v.as_i64() ?? 0
+            if !v.is_number() || n < 1 || n > x.max.to_i64() { fail tagvico.Fault.on_field(400, field, "Use a whole number from 1 to ${x.max}.") }
+            .Some("$n")
+        }
+        _ => {
+            if !v.is_str() { fail tagvico.Fault.on_field(400, field, "Use text.") }
+            match x.kind {
+                .Url => .Some(tagvico.text.slashless(tagvico.providers.checked_url(text, field, true)?))
+                .Address => .Some(tagvico.conf.api_url(tagvico.providers.checked_url(text, field)?))
+                .Secret => {
+                    let t = text.trim().clone()
+                    if t.len() > 4096 { fail tagvico.Fault.on_field(400, field, "This value is too long.") }
+                    if x.name == "apiKey" && !t.is_empty() && t.len() < 32 { fail tagvico.Fault.on_field(400, field, "Use at least 32 characters.") }
+                    // Empty means "keep the saved one".
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .Cron => {
+                    if tagvico.cron.parse(text).is_none() || text.len() > 120 { fail tagvico.Fault.on_field(400, field, "This is not a valid cron expression. Five fields, for example */30 * * * * for every 30 minutes.") }
+                    .Some(text.trim().clone())
+                }
+                .Choice => {
+                    if text.is_empty() || !x.choices.split(" ").contains(text) { fail tagvico.Fault.on_field(400, field, "Choose one of: ${x.choices}.") }
+                    .Some(text)
+                }
+                _ => {
+                    let t = text.replace("\r\n", "\n").trim().clone()
+                    if tagvico.text.len16(t) > x.max { fail tagvico.Fault.on_field(400, field, "Use at most ${x.max} characters.") }
+                    if x.name == "processedTagName" && t.is_empty() { fail tagvico.Fault.on_field(400, field, "Enter a tag name.") }
+                    .Some(t)
+                }
+            }
+        }
+    }
+}
+
+fn ai_changes(c: tagvico.conf.Conf, ai: std.json.Value, patch: Vec<(str, str)>) -> Vec<(str, str)> needs { tagvico.conf.Boot } fails { tagvico.Fault } {
+    let out: Vec<(str, str)> = []
+    for k in tagvico.js.keys(ai) { if !(k == "activeProviderInstanceId" || k == "activeModelId" || k == "modelOptions") { fail tagvico.Fault.bad("Unrecognized key: \"$k\"") } }
+    let given = tagvico.js.s(ai, "activeProviderInstanceId")
+    let id = if given.is_empty() { active(c) } else { given }
+    let p = tagvico.providers.need(id)?
+    if !given.is_empty() {
+        for f in p.fields {
+            if !f.required || f.url { continue }
+            let ready = !tagvico.providers.value(c, f).is_empty()
+            for (k, _v) in patch { if k == f.env { ready = true } }
+            if !ready { fail tagvico.Fault.on_field(400, "ai.activeProviderInstanceId", "${p.name} needs its ${std.text.lower(f.label)} before it can be used. Save it in the provider settings first.") }
+        }
+        out.push(("AI_PROVIDER", id.clone()))
+        out.push(("COMPANION_PROVIDER", id))
+    }
+    if tagvico.js.has(ai, "activeModelId") {
+        let m = tagvico.js.s(ai, "activeModelId").trim().clone()
+        if m.is_empty() || m.len() > 200 { fail tagvico.Fault.on_field(400, "ai.activeModelId", "Choose a model.") }
+        out.push((p.model_env, m.clone()))
+        out.push(("AI_MODEL", m))
+    }
+    let options = tagvico.js.get(ai, "modelOptions")
+    if tagvico.js.has(options, "reasoningEffort") { out.push(("AI_REASONING_EFFORT", tagvico.text.clip(tagvico.js.s(options, "reasoningEffort"), 40))) }
+    if !out.is_empty() { out.push(("TAGVICO_UI_MANAGED_AI_SELECTION", "yes")) }
+    out
+}
+
+/// Checks and saves a patch made against `revision`, then answers the new settings.
+pub fn change(db: tagvico.db.Conn, input: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, std.sys.Fs, std.sys.Random } fails { tagvico.Fault } {
+    let patch = tagvico.js.get(input, "patch")
+    if !patch.is_object() || tagvico.js.s(input, "revision").len() < 8 { fail tagvico.Fault.bad("A settings revision and patch are required") }
+    let all = rules()
+    for section in tagvico.js.keys(patch) {
+        let body = tagvico.js.get(patch, section)
+        if !body.is_object() { fail tagvico.Fault.bad("Unrecognized key: \"$section\"") }
+        if section == "ai" || section == "provider" { continue }
+        let listed = false
+        for x in all { if x.section == section { listed = true } }
+        if !listed { fail tagvico.Fault.bad("Unrecognized key: \"$section\"") }
+        for name in tagvico.js.keys(body) {
+            let known = false
+            for x in all { if x.section == section && x.name == name { known = true } }
+            if !known { fail tagvico.Fault.bad("Unrecognized key: \"$section.$name\"") }
+        }
+    }
+    // One save at a time, so the revision check and the write belong together.
+    if !tagvico.state.State.begin("settings") { fail tagvico.Fault.new(409, "Settings are being saved in another session. Try again.") }
+    defer { tagvico.state.State.drop("settings") }
+    let c = tagvico.conf.load()
+    if !(revision(c) == tagvico.js.s(input, "revision")) { fail tagvico.Fault.new(409, "Settings changed in another session. Reload before saving again.") }
+    let out: Vec<(str, str)> = []
+    for x in all {
+        let body = tagvico.js.get(patch, x.section)
+        if !tagvico.js.has(body, x.name) { continue }
+        if checked(x, tagvico.js.get(body, x.name))? is .Some(v) {
+            if x.name == "apiKey" && tagvico.retired.is_key(db, v)? { fail tagvico.Fault.on_field(400, "security.apiKey", "This key was made for a Paperless that was connected before. Choose a new one.") }
+            out.push((x.env.clone(), v.clone()))
+            if x.name == "triggerTags" { out.push(("PROCESS_PREDEFINED_DOCUMENTS", if v.is_empty() { "no" } else { "yes" })) }
+        }
+    }
+    if tagvico.js.has(patch, "provider") {
+        let p = tagvico.js.get(patch, "provider")
+        for pair in tagvico.providers.to_env(tagvico.js.s(p, "instanceId"), tagvico.js.get(p, "values"))? { out.push(pair.clone()) }
+    }
+    if tagvico.js.has(patch, "ai") { for pair in ai_changes(c, tagvico.js.get(patch, "ai"), out)? { out.push(pair.clone()) } }
+    if !out.is_empty() { tagvico.conf.save(out)? }
+    // The owner's entries on the lists of the bots hold a copy of this token.
+    for (k, _v) in out { if k == "PAPERLESS_API_TOKEN" {
+        let copies = tagvico.bots.with_installation(db, tagvico.conf.load())?
+        if !copies.is_empty() { tagvico.conf.save(copies)? }
+    } }
+    let now = tagvico.conf.load()
+    show(now, tagvico.retired.is_key(db, now.get("API_KEY"))?)
+}
+
+test "saves checked settings once per revision" {
+    provide { tagvico.db.Sqlite, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } { provide { tagvico.conf.Boot.With([], "/data", "/web"), tagvico.state.State.Live(tagvico.state.cells()?) } {
+        std.sys.Fs.make_dir_all("/data")?
+        let db = tagvico.db.open(":memory:", true)?
+        defer db.close()
+        tagvico.retired.prepare(db)?
+        tagvico.conf.write_private("/data/.env", "PAPERLESS_API_URL=http://p:8000/api\nOPENROUTER_API_KEY=secret-value\nUNKNOWN=kept\n")?
+        let view = show(tagvico.conf.load())
+        assert !view.encode().contains("secret-value")
+        let rev = tagvico.js.s(view, "revision")
+        let next = change(db, tagvico.js.parse("{\"revision\":\"$rev\",\"patch\":{\"automation\":{\"scanInterval\":\"0 * * * *\",\"automaticProcessing\":false},\"tags\":{\"triggerTags\":[\"inbox\"]}}}") ?? .Null)?
+        assert tagvico.js.s(tagvico.js.get(next, "automation"), "scanInterval") == "0 * * * *"
+        let saved = tagvico.conf.load()
+        assert saved.get("DISABLE_AUTOMATIC_PROCESSING") == "yes" && saved.get("PROCESS_PREDEFINED_DOCUMENTS") == "yes" && saved.get("UNKNOWN") == "kept"
+        assert if (try change(db, tagvico.js.parse("{\"revision\":\"$rev\",\"patch\":{}}") ?? .Null)) is .Err(e) { e.status == 409 } else { false }
+        let now = tagvico.js.s(next, "revision")
+        for bad in ["\"automation\":{\"scanInterval\":\"nope\"}", "\"automation\":{\"writeMode\":\"yolo\"}", "\"nope\":{}", "\"tags\":{\"nope\":1}", "\"ai\":{\"activeProviderInstanceId\":\"openai\"}"] {
+            assert if (try change(db, tagvico.js.parse("{\"revision\":\"$now\",\"patch\":{$bad}}") ?? .Null)) is .Err(e) { e.status == 400 } else { false }
+        }
+        assert if (try change(db, tagvico.js.parse("{\"revision\":\"$now\",\"patch\":{\"security\":{\"externalApiEnabled\":true}}}") ?? .Null)) is .Err(e) { e.status == 501 } else { false }
+    }
+}
+}

@@ -1,0 +1,108 @@
+/// Paperless-ngx: reading, and writing only while the write gate is open.
+namespace tagvico.paperless
+
+pub const ACCEPT: str = "application/json; version=9"
+
+pub struct Api { pub url: str, pub token: str }
+
+pub fn Api.ready(a: Api) -> bool { !a.url.is_empty() && !a.token.is_empty() }
+
+/// The connection from Settings, or a refusal that says what is missing.
+pub fn of_conf(c: tagvico.conf.Conf) -> Api needs { tagvico.conf.Boot } fails { tagvico.Fault } {
+    let a = Api { url: c.paperless_url(), token: c.get("PAPERLESS_API_TOKEN") }
+    if !a.ready() { fail tagvico.Fault.bad("Paperless credentials are not configured") }
+    a
+}
+
+/// The status of a fault after which nobody knows whether Paperless made the change.
+pub const UNSURE: u16 = 504
+
+/// One request without the gate. Only the claim in `guard.blood` and reads may use it directly.
+pub fn Api.raw(a: Api, method: http.Method, path: str, body: Option<std.json.Value>, timeout_ms: u64 = 30000) -> tagvico.net.Reply needs { tagvico.net.Http } {
+    tagvico.net.send(tagvico.net.Call { method, url: "${a.url}$path", auth: "Token ${a.token}", accept: ACCEPT, body: body.clone(), timeout_ms })
+}
+
+fn answer(r: tagvico.net.Reply) -> std.json.Value fails { tagvico.Fault } {
+    if r.stopped is .Some(why) { fail why.clone() }
+    if !r.ok() { fail tagvico.Fault { status: 400, message: r.problem(), code: r.status.to_i32(), field: "" } }
+    // A web server in front that answers with a login page is not Paperless.
+    if r.body.is_null() && !r.text.trim().is_empty() { fail tagvico.Fault.bad("The address answered, but not with Paperless data. Check the Paperless address in Settings.") }
+    r.body.clone()
+}
+
+pub fn Api.get(a: Api, path: str, params: Vec<(str, str)> = []) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
+    answer(a.raw(.Get, "$path${tagvico.net.query(params)}", .None))?
+}
+
+/// Every write to Paperless goes through here.
+pub fn Api.write(a: Api, method: http.Method, path: str, body: Option<std.json.Value>) -> std.json.Value needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
+    // Asked again for every single change, and only for the Paperless the change was meant for.
+    let locked = tagvico.state.State.gate(a.url)
+    if !locked.is_empty() { fail tagvico.Fault.new(503, locked) }
+    let r = a.raw(method, path, body)
+    // No answer, or trouble on the server's side: the change may have happened. Never send it twice.
+    if r.stopped.is_none() && (r.status == 0 || r.status >= 500) { fail tagvico.Fault { status: UNSURE, message: "Paperless did not confirm the change (${r.problem()})", code: r.status.to_i32(), field: "" } }
+    answer(r)?
+}
+
+pub fn Api.patch(a: Api, path: str, body: std.json.Value) -> std.json.Value needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } { a.write(.Patch, path, .Some(body.clone()))? }
+pub fn Api.post(a: Api, path: str, body: std.json.Value) -> std.json.Value needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } { a.write(.Post, path, .Some(body.clone()))? }
+pub fn Api.delete(a: Api, path: str) needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } { let _ = a.write(.Delete, path, .None)? }
+
+/// Every row of a paged list, 100 at a time. Paging by number keeps the token on our address:
+/// the `next` link in the answer is never followed. Fails unless every row is there: half a list
+/// must never pass for the whole one.
+pub fn Api.all(a: Api, path: str, params: Vec<(str, str)> = []) -> Vec<std.json.Value> needs { tagvico.net.Http } fails { tagvico.Fault } {
+    // Somebody may add or remove a row between two pages, so a mismatch is worth another look.
+    for _attempt in 0..3u64 { if a.pages(path, params)? is .Some(all) { return all.clone() } }
+    fail tagvico.Fault.new(502, "Paperless did not return its complete list for $path")
+}
+
+fn Api.pages(a: Api, path: str, params: Vec<(str, str)>) -> Option<Vec<std.json.Value>> needs { tagvico.net.Http } fails { tagvico.Fault } {
+    let out: Vec<std.json.Value> = []
+    let seen = std.Set.new<i64>()
+    let page: i64 = 1
+    while true {
+        let q: Vec<(str, str)> = [("page", "$page"), ("page_size", "100")]
+        for (k, v) in params { q.push((k.clone(), v.clone())) }
+        let r = a.get(path, q)?
+        if !tagvico.js.is_list(tagvico.js.get(r, "results")) { return .None }
+        for x in tagvico.js.arr(r, "results") {
+            let id = tagvico.js.n(x, "id")
+            if id <= 0 || seen.contains(id) { return .None }
+            seen.insert(id)
+            out.push(x.clone())
+        }
+        if tagvico.js.is_null(r, "next") { return if tagvico.js.opt_n(r, "count") == .Some(out.len().to_i64()) { .Some(out) } else { .None } }
+        if tagvico.js.arr(r, "results").is_empty() || page >= 10000 { return .None }
+        page += 1
+    }
+    .None
+}
+
+pub fn Api.document(a: Api, id: i64, fields: str) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
+    a.get("/documents/$id/", [("fields", fields.clone())])?
+}
+
+/// Every row of `path` called `name`, ignoring case. Each owner can have one of their own. The one
+/// that belongs to nobody comes first, then the oldest.
+pub fn Api.all_named(a: Api, path: str, name: str) -> Vec<std.json.Value> needs { tagvico.net.Http } fails { tagvico.Fault } {
+    let rows = a.all(path, [("name__iexact", name.clone())])?
+    rows.sort_by { x, y =>
+        let (p, q) = (tagvico.js.b(x, "owner"), tagvico.js.b(y, "owner"))
+        if p != q { return if q { .Less } else { .Greater } }
+        if tagvico.js.n(x, "id") < tagvico.js.n(y, "id") { .Less } else { .Greater }
+    }
+    rows
+}
+
+/// The first of them, or `.None`.
+pub fn Api.named(a: Api, path: str, name: str) -> Option<std.json.Value> needs { tagvico.net.Http } fails { tagvico.Fault } {
+    a.all_named(path, name)?.get_cloned(0)
+}
+
+/// `named`, creating the row when it is missing.
+pub fn Api.ensure(a: Api, path: str, name: str, body: std.json.Value) -> std.json.Value needs { tagvico.net.Http, tagvico.state.State } fails { tagvico.Fault } {
+    if a.named(path, name)? is .Some(x) { return x.clone() }
+    a.post(path, body)?
+}

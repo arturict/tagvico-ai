@@ -1,0 +1,6 @@
+*
+!blood/package.blood
+!blood/package.lock
+!blood/src
+!blood/web
+!LICENSE

@@ -1,10 +1,21 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { lockDataFolders } = require('./single-writer');
+
+let folderLocks = [];
+try {
+  folderLocks = lockDataFolders();
+} catch (error) {
+  console.error(`[START] Tagvico cannot start: ${error.message}`);
+  process.exit(1);
+}
 
 const children = [];
 const launch = (command, args, env) => {
-  const child = spawn(command, args, { stdio: 'inherit', env: { ...process.env, ...env }, windowsHide: true });
+  // The children keep the lock on the data folder until the last of them has ended.
+  const stdio = ['inherit', 'inherit', 'inherit', ...folderLocks];
+  const child = spawn(command, args, { stdio, env: { ...process.env, ...env }, windowsHide: true });
   children.push(child);
   child.on('exit', (code, signal) => {
     if (stopping) return;

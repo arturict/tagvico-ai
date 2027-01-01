@@ -1,0 +1,87 @@
+/// The answer to the one question a changed Paperless address asks: is it the same Paperless? Only
+/// a person can say that, because document 12 is another document in another one.
+namespace tagvico.answer
+
+fn outdated() -> tagvico.Fault { tagvico.Fault.new(409, "This question is not open any more, or it is about other addresses now. Reload the page.") }
+
+/// The open question, if it is exactly the one the person saw.
+fn open(db: tagvico.db.Conn, seen: std.json.Value) -> tagvico.guard.Home needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs } fails { tagvico.Fault } {
+    let h = tagvico.guard.home(db, tagvico.conf.load().paperless_url())
+    let stored = tagvico.js.get(seen, "stored")
+    let address = tagvico.js.get(seen, "address")
+    let connection = tagvico.js.get(seen, "connection")
+    let old = if h.stored is .Some(s) { stored.is_str() && tagvico.js.to_text(stored) == s } else { tagvico.js.has(seen, "stored") && stored.is_null() }
+    if !(h.status == "changed" && old && address.is_str() && tagvico.guard.archive(tagvico.js.to_text(address)) == h.configured
+        && connection.is_str() && tagvico.js.to_text(connection) == h.connection) { fail outdated() }
+    h
+}
+
+/// Rows per table, to compare a copy with the original.
+fn counts(db: tagvico.db.Conn) -> str needs { tagvico.db.Sqlite } fails { tagvico.Fault } {
+    let out = ""
+    for r in db.rows("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")? {
+        let t = tagvico.js.s(r, "name")
+        out.push("$t:${db.count("SELECT COUNT(*) FROM \"$t\"")?} ")
+    }
+    out
+}
+
+fn fill(db: tagvico.db.Conn, file: str) needs { tagvico.db.Sqlite, std.sys.Clock } fails { tagvico.Fault } {
+    // Includes what is still in the write-ahead log, which copying the file would miss.
+    let _ = db.run("VACUUM INTO ?", [tagvico.db.t(file)])?
+    let copy = tagvico.db.open(file)?
+    defer copy.close()
+    if !(tagvico.js.s(copy.row("PRAGMA integrity_check")? ?? .Null, "integrity_check") == "ok") { fail tagvico.Fault.bad("the copy is damaged") }
+    if !(counts(copy)? == counts(db)?) { fail tagvico.Fault.bad("the copy is not complete") }
+    // Put back one day, it must not accept pages and answers from before.
+    if copy.run("UPDATE paperless_identity SET connection = ${tagvico.guard.NEW_CONNECTION} WHERE id = 1")? != 1 { fail tagvico.Fault.bad("the copy is not complete") }
+    tagvico.retired.mark_copy(copy)?
+}
+
+/// Copies the whole database next to it and opens the copy to check it. Answers its file name.
+fn saved_copy(db: tagvico.db.Conn) -> str needs { tagvico.db.Sqlite, tagvico.conf.Boot, std.sys.Fs, std.sys.Clock } fails { tagvico.Fault } {
+    let name = "documents.db.before-new-paperless-${tagvico.text.iso_now().replace(":", "-").replace(".", "-")}.bak"
+    let file = std.path.join(tagvico.conf.Boot.data_dir(), name)
+    let trouble = "The database could not be copied, so nothing was changed. Check the free disk space and try again."
+    // Made empty first, so that it is never readable by others: it holds keys and private titles.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600) catch { e => fail tagvico.Fault.new(500, "$trouble (${e.kind})") }
+    std.sys.Fs.close(move fd) catch { _e => {} }
+    if (try fill(db, file)) is .Err(e) {
+        let _ = try std.sys.Fs.remove(file)
+        fail tagvico.Fault.new(500, "$trouble (${e.message})")
+    }
+    name
+}
+
+/// `same` keeps every record. `different` lets the records about documents start empty after a
+/// verified copy of the database, and retires what was set up for the old Paperless. Both end all work, and every page, from before.
+pub fn give(db: tagvico.db.Conn, body: std.json.Value) -> std.json.Value needs { tagvico.db.Sqlite, tagvico.conf.Boot, tagvico.state.State, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { tagvico.Fault } {
+    let answer = tagvico.js.s(body, "answer")
+    if !(answer == "same" || answer == "different") { fail tagvico.Fault.bad("Send \"answer\" as \"same\" or \"different\".") }
+    let _ = open(db, body)?
+    if !tagvico.state.State.begin("answer") { fail tagvico.Fault.new(409, "Somebody is answering this right now. Reload the page.") }
+    defer { tagvico.state.State.drop("answer") }
+    let copy = if answer == "different" { saved_copy(db)? } else { "" }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    // Making the copy took a moment. The transaction holds the write lock, so this stays true
+    // until it is saved.
+    let h = open(db, body)?
+    let _ = db.run("UPDATE paperless_identity SET address = ?, connection = ${tagvico.guard.NEW_CONNECTION}, confirmed_at = CURRENT_TIMESTAMP WHERE id = 1", [tagvico.db.t(h.configured)])?
+    // Work that ended with the old address left these behind.
+    let _ = db.run("DELETE FROM processing_status")?
+    if answer == "different" {
+        for t in tagvico.guard.TABLES { let _ = db.run("DELETE FROM $t")? }
+        tagvico.retired.everything(db)?
+        // The people stay, but their Paperless accounts belong to the old one.
+        let _ = db.run("UPDATE household_members SET paperless_user_id = NULL, paperless_token_encrypted = NULL")?
+    }
+    db.script("COMMIT")?
+    let fresh = if answer == "different" { tagvico.retired.replace(db) } else { tagvico.retired.Fresh { key: "", needed: false } }
+    if answer == "same" { let _ = tagvico.review.recover(db)? }
+    // The numbers of the fields for actions, and what the guard thinks, belong to the old answer.
+    tagvico.state.State.drop("schema:${tagvico.conf.load().paperless_url()}")
+    tagvico.state.State.put("look", "yes")
+    tagvico.js.obj([("status", tagvico.js.text("ok")), ("copy", if copy.is_empty() { .Null } else { tagvico.js.text(copy) }),
+        ("apiKey", if fresh.key.is_empty() { .Null } else { tagvico.js.text(fresh.key) }), ("apiKeyNeeded", tagvico.js.yes(fresh.needed))])
+}
