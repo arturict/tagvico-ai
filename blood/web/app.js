@@ -195,7 +195,7 @@ function samePaperless(question, owner) {
   const sure = () => put(box, intro, h('p', {}, 'Tagvico first saves a copy of its whole database. Then it clears everything about the documents of the old Paperless:'),
     h('ul', {}, ['the history, and the original values that “Restore original” needs', 'suggestions waiting for review, proposed tag merges and tag exceptions', 'which tags the AI set, and the list of ignored documents', 'the queues for OCR, failed documents and new scans',
       'actions, approvals and all chats', 'usage metrics (tokens per document)', 'the Paperless token and user of every household member, also in the lists of the Telegram and Discord bots, who then enter them again'].map((text) => h('li', {}, text))),
-    h('p', {}, 'The Tagvico API key is replaced too, and you see the new one afterwards. A saved address for links is emptied unless it has the same host as the new Paperless.'),
+    h('p', {}, 'The Tagvico API key is replaced too, and you see the new one afterwards, only once. If you miss it, set another one in Settings. A saved address for links is emptied unless it has the same host as the new Paperless.'),
     h('p', {}, 'Users, other settings and prompts stay. Check that the saved Paperless token is one of this Paperless.'),
     h('div', { className: 'row' }, button('Save a copy and start fresh', send('different'), 'main'), button('Back', async () => ask())));
   ask();

@@ -1,4 +1,5 @@
-/// The AI provider: every service that speaks the OpenAI chat completions protocol.
+/// The AI provider: every service that speaks the OpenAI chat completions protocol. Filing with
+/// Ollama uses its own API, because only that one takes the size of the context.
 namespace tagvico.ai
 
 pub struct Model { pub provider: str, pub base: str, pub key: str, pub name: str, pub effort: str }
@@ -41,7 +42,7 @@ pub fn of_conf(c: tagvico.conf.Conf) -> Model needs { tagvico.conf.Boot } fails 
     }
     m.base = tagvico.text.slashless(m.base)
     // Models on Ollama think before every answer unless told not to, which takes minutes on a small
-    // machine. Filing does not need it; the current version turns it off as well.
+    // machine. Tagvico does not need it, unless a person chose an effort.
     let effort = c.or("AI_REASONING_EFFORT", "auto")
     if !(effort == "auto") { m.effort = effort } else if is_ollama(m.provider) { m.effort = "none" }
     if m.base.is_empty() { fail tagvico.Fault.bad("The AI provider has no address. Set it in Settings.") }
@@ -72,6 +73,13 @@ pub fn is_rejected(e: tagvico.Fault) -> bool { e.status == 502 && (e.code == 401
 /// a single document their filter refused.
 pub fn is_away(e: tagvico.Fault) -> bool { e.status == 502 && (e.code == UNREACHABLE || e.code == 403 || e.code == 408 || e.code == 429 || (e.code >= 500 && e.code < 600)) }
 
+fn post(m: Model, url: str, body: std.json.Value, timeout_ms: u64) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
+    let r = tagvico.net.send(tagvico.net.Call { method: .Post, url: url.clone(), auth: "Bearer ${if m.key.is_empty() { "tagvico" } else { m.key }}", body: .Some(body.clone()), timeout_ms })
+    if r.stopped is .Some(why) { fail why.clone() }
+    if !r.ok() { fail tagvico.Fault { status: 502, message: refusal(r), code: if r.status == 0 { UNREACHABLE } else { r.status.to_i32() }, field: "" } }
+    r.body
+}
+
 /// One chat completion. `extra` adds members such as `tools`. Answers the whole reply object.
 pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.json.Value)> = [], timeout_ms: u64 = 120000) -> std.json.Value needs { tagvico.net.Http } fails { tagvico.Fault } {
     let body = std.json.object()
@@ -79,14 +87,9 @@ pub fn complete(m: Model, messages: Vec<std.json.Value>, extra: Vec<(str, std.js
     body.push("messages", tagvico.js.list(messages))
     if !m.effort.is_empty() { body.push("reasoning_effort", tagvico.js.text(m.effort)) }
     for (k, v) in extra { body.push(k, v.clone()) }
-    let r = tagvico.net.send(tagvico.net.Call {
-        method: .Post, url: "${m.base}/chat/completions", auth: "Bearer ${if m.key.is_empty() { "tagvico" } else { m.key }}",
-        body: .Some(body.finish()), timeout_ms
-    })
-    if r.stopped is .Some(why) { fail why.clone() }
-    if !r.ok() { fail tagvico.Fault { status: 502, message: refusal(r), code: if r.status == 0 { UNREACHABLE } else { r.status.to_i32() }, field: "" } }
-    if tagvico.js.arr(r.body, "choices").is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
-    r.body
+    let reply = post(m, "${m.base}/chat/completions", body.finish(), timeout_ms)?
+    if tagvico.js.arr(reply, "choices").is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
+    reply
 }
 
 pub fn message(reply: std.json.Value) -> std.json.Value {
@@ -210,9 +213,43 @@ pub fn unfence(raw: str) -> Option<std.json.Value> {
     if v.is_object() { .Some(v.clone()) } else { .None }
 }
 
-/// Whether a document's preview goes along. Models on Ollama often read text only and refuse a
-/// request with an image, so they get the text alone, as in the current version.
-fn takes_picture(provider: str) -> bool { !is_ollama(provider) }
+/// What an answer about a document looks like, the same as in `services/ollamaService.ts`.
+const SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},"correspondent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},
+  "document_type":{"type":"string"},"document_date":{"type":"string"},"language":{"type":"string"},"custom_fields":{"type":"object","additionalProperties":true},
+  "confidence":{"type":"object","properties":{"title":{"type":"number"},"tags":{"type":"number"},"correspondent":{"type":"number"},"document_type":{"type":"number"},"document_date":{"type":"number"},"custom_fields":{"type":"number"},"owner":{"type":"number"}},
+    "required":["title","tags","correspondent","document_type","document_date","custom_fields","owner"],"additionalProperties":false}},
+  "required":["title","correspondent","tags","document_type","document_date","language","confidence"]}"#
+
+/// The context for a request of `tokens`, in steps, because Ollama loads the model again whenever
+/// it changes. For the same reason a larger one that is still `loaded` is used again.
+fn window(tokens: i64, loaded: i64, limit: i64) -> i64 {
+    let step = if tokens <= 4096 { 4096 } else { (tokens + 8191) / 8192 * 8192 }
+    std.num.min(std.num.max(step, loaded), limit)
+}
+
+/// Ollama unloads a model after five minutes without use.
+const LOADED_S: i64 = 300
+
+/// Files a document with Ollama. Models there often read text only, so no preview goes along. With
+/// the address for chat completions Ollama would cut everything after 4,096 tokens.
+fn ask_ollama(c: tagvico.conf.Conf, m: Model, system: str, text: str) -> (str, std.json.Value) needs { tagvico.net.Http, tagvico.conf.Boot, tagvico.state.State, std.sys.Clock } fails { tagvico.Fault } {
+    // Small models sometimes do not find an end, and Ollama sets no limit itself.
+    let answer = c.int("RESPONSE_TOKENS", 1000)
+    let key = "ollama:${m.base} ${m.name}"
+    let now = tagvico.text.now()
+    let last = tagvico.state.State.get(key).split(" ")
+    let loaded: i64 = if last.len() == 2 && now - ((try std.text.parse_i64(last[1])).ok() ?? 0) < LOADED_S { (try std.text.parse_i64(last[0])).ok() ?? 0 } else { 0 }
+    let size = window(((system.len() + text.len()) / 3).to_i64() + 1 + answer, loaded, c.int("TOKEN_LIMIT", 128000))
+    tagvico.state.State.put(key, "$size $now")
+    // Half an hour: without a graphics card a long document takes many minutes.
+    let r = post(m, "${m.base[0..m.base.len() - 3]}/api/generate", tagvico.js.obj([
+        ("model", tagvico.js.text(m.name)), ("system", tagvico.js.text(system)), ("prompt", tagvico.js.text(text)), ("stream", tagvico.js.yes(false)),
+        ("think", tagvico.js.yes(false)), ("format", tagvico.js.parse(SCHEMA) ?? tagvico.js.text("json")),
+        ("options", tagvico.js.obj([("num_ctx", tagvico.js.num(size)), ("num_predict", tagvico.js.num(answer))]))]), 1800000)?
+    let p = tagvico.js.n(r, "prompt_eval_count")
+    let a = tagvico.js.n(r, "eval_count")
+    (tagvico.js.s(r, "response"), tagvico.js.obj([("promptTokens", tagvico.js.num(p)), ("completionTokens", tagvico.js.num(a)), ("totalTokens", tagvico.js.num(p + a))]))
+}
 
 fn is_ollama(provider: str) -> bool { provider == "ollama" || provider == "ollama-cloud" }
 
@@ -230,10 +267,19 @@ fn picture(c: tagvico.conf.Conf, doc: i64) -> str needs { tagvico.net.Http, tagv
     "data:$kind;base64,${std.enc.base64_str(b, .Standard)}"
 }
 
+/// Files a document with every other provider, with its preview.
+fn ask(c: tagvico.conf.Conf, m: Model, system: str, text: str, doc: i64) -> (str, std.json.Value) needs { tagvico.net.Http, tagvico.conf.Boot } fails { tagvico.Fault } {
+    let parts: Vec<std.json.Value> = [tagvico.js.obj([("type", tagvico.js.text("text")), ("text", tagvico.js.text(text))])]
+    let image = picture(c, doc)
+    if !image.is_empty() { parts.push(tagvico.js.obj([("type", tagvico.js.text("image_url")), ("image_url", tagvico.js.obj([("url", tagvico.js.text(image))]))])) }
+    let r = complete(m, [say("system", system), tagvico.js.obj([("role", tagvico.js.text("user")), ("content", tagvico.js.list(parts))])])?
+    (tagvico.js.s(message(r), "content"), usage(r))
+}
+
 pub struct Found { pub document: std.json.Value, pub metrics: std.json.Value }
 
 /// Asks the model for a document's metadata.
-pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Found needs { tagvico.net.Http, tagvico.conf.Boot } fails { tagvico.Fault } {
+pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Found needs { tagvico.net.Http, tagvico.conf.Boot, tagvico.state.State, std.sys.Clock } fails { tagvico.Fault } {
     let m = of_conf(c)?
     let system = prompt(c, names)
     // Blood has no tokenizer, so the limit is checked with a cautious three bytes per token.
@@ -241,16 +287,8 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
     if room <= 0 { fail tagvico.Fault.bad("Token limit exceeded: prompt too large for available token limit") }
     let most = room.to_u64() * 3
     let text = if content.len() <= most { content.clone() } else { content[0..std.text.floor_char_boundary(content, most)].clone() }
-    let parts: Vec<std.json.Value> = [tagvico.js.obj([("type", tagvico.js.text("text")), ("text", tagvico.js.text(text))])]
-    let image = if takes_picture(m.provider) { picture(c, doc) } else { "" }
-    if !image.is_empty() { parts.push(tagvico.js.obj([("type", tagvico.js.text("image_url")), ("image_url", tagvico.js.obj([("url", tagvico.js.text(image))]))])) }
-    // Small models sometimes do not find an end, and Ollama sets no limit itself. The current
-    // version sends the same one.
-    let limit: Vec<(str, std.json.Value)> = if is_ollama(m.provider) { [("max_tokens", tagvico.js.num(c.int("RESPONSE_TOKENS", 1000)))] } else { [] }
-    let r = complete(m, [say("system", system), tagvico.js.obj([("role", tagvico.js.text("user")), ("content", tagvico.js.list(parts))])], limit)?
-    let raw = tagvico.js.s(message(r), "content")
+    let (raw, metrics) = if is_ollama(m.provider) { ask_ollama(c, m, system, text)? } else { ask(c, m, system, text, doc)? }
     if raw.trim().is_empty() { fail tagvico.Fault.new(502, "Invalid API response structure") }
-    let metrics = usage(r)
     let .Some(found) = unfence(raw) else {
         fail tagvico.Fault.new(502, "The AI model did not answer with metadata Tagvico can read")
     }
@@ -262,9 +300,10 @@ pub fn analyze(c: tagvico.conf.Conf, names: Names, doc: i64, content: str) -> Fo
     Found { document: found, metrics }
 }
 
-test "sends the preview to every provider but Ollama" {
-    for p in ["ollama", "ollama-cloud"] { assert !takes_picture(p) }
-    for p in ["openai", "openrouter", "opencode", "compatible"] { assert takes_picture(p) }
+test "gives Ollama a context that holds the request" {
+    let cases: Vec<(i64, i64, i64)> = [(900, 0, 4096), (4096, 0, 4096), (4097, 0, 8192), (8193, 0, 16384), (900, 16384, 16384), (20000, 16384, 24576), (31000, 0, 32000)]
+    for (tokens, loaded, want) in cases { assert window(tokens, loaded, 32000) == want }
+    assert tagvico.js.parse(SCHEMA).is_some()
 }
 
 test "reads fenced answers and holds unsure fields" {

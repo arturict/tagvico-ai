@@ -1,4 +1,4 @@
-// An OpenAI-compatible endpoint with scripted answers. It never leaves this machine and needs no
+// An OpenAI-compatible endpoint with scripted answers, and the address Ollama has for filing. It never leaves this machine and needs no
 // real key. Answers streaming and plain requests, because the two versions ask differently.
 import http from 'node:http';
 
@@ -72,6 +72,11 @@ export function startFakeAi(port, host = '0.0.0.0') {
     };
     if (request.headers.authorization !== `Bearer ${FAKE_KEY}`) return json(401, { error: { message: 'bad key' } });
     if (request.url === '/v1/models') return json(200, { object: 'list', data: [{ id: FAKE_MODEL, object: 'model' }] });
+    if (request.url === '/api/generate') {
+      const plan = await decide({ messages: [{ role: 'system', content: body.system }, { role: 'user', content: body.prompt }] });
+      if (plan.status) return json(plan.status, { error: plan.message || 'scripted failure' });
+      return json(200, { model: body.model, response: plan.text, done: true, done_reason: 'stop', prompt_eval_count: 11, eval_count: 7 });
+    }
     if (request.url !== '/v1/chat/completions') return json(404, { error: { message: 'not here' } });
     const plan = await decide(body);
     if (plan.status) return json(plan.status, { error: { message: plan.message || 'scripted failure' } });

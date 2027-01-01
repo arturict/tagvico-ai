@@ -346,6 +346,35 @@ test('files without a review only when asked to', async () => {
   await paperless(`/documents/${id}/`, { method: 'DELETE' });
 });
 
+test('asks Ollama for a context that holds the whole document', async () => {
+  const use = (instanceId, values) => save({ provider: { instanceId, values }, ai: { activeProviderInstanceId: instanceId, activeModelId: FAKE_MODEL } });
+  const filed = async (title, text) => {
+    const from = ai.requests.length;
+    const id = await upload(title, text);
+    const scan = await call('POST', '/api/scan/now', {});
+    assert.equal(scan.data.stagedForReview, 1, scan.text);
+    const row = (await call('GET', '/api/review-queue')).data.suggestions.find((entry) => entry.document_id === id);
+    assert.equal(row.proposed_metadata.title, filing.title);
+    assert.equal((await call('POST', `/api/review-queue/${row.id}`, { action: 'reject' })).status, 200);
+    await paperless(`/documents/${id}/`, { method: 'DELETE' });
+    const [{ path, body }, ...more] = ai.requests.slice(from);
+    assert.deepEqual([path, more], ['/api/generate', []]);
+    return body;
+  };
+  await use('ollama', { baseUrl: APP_AI.replace(/\/v1$/, ''), apiKey: FAKE_KEY });
+  try {
+    const long = await filed('ollama-long', `${'Contract Power Ltd. One line of a very long letter about electricity. '.repeat(600)}The very last words.`);
+    assert.match(long.prompt, /The very last words/);
+    const { num_ctx: size, num_predict: answer } = long.options;
+    assert.ok(size % 8192 === 0 && size >= (long.system.length + long.prompt.length) / 3 + answer, `${size}`);
+    assert.ok(answer >= 1000 && answer <= 1024, `${answer}`);
+    assert.deepEqual([long.think, long.stream, long.images], [false, false, undefined]);
+    assert.deepEqual(long.format.required, ['title', 'correspondent', 'tags', 'document_type', 'document_date', 'language', 'confidence']);
+    const short = await filed('ollama-short', 'Contract Power Ltd. A short letter about electricity. Total 12.00.');
+    assert.equal(short.options.num_ctx, size, 'another size would load the model again');
+  } finally { await use('compatible', { baseUrl: APP_AI }); }
+});
+
 /* ---------- when something goes wrong ---------- */
 
 let made = 0;
@@ -845,6 +874,8 @@ test('a page from before a change of the archive does nothing in the new one', a
   await noAccess('while the question is open');
   assert.equal((await call('POST', '/api/paperless/test', {})).data.ok, true, 'the address can be tried');
   assert.equal((await withKey(oldKey, 'POST', '/api/scan/now', {})).status, 409);
+  const unnamed = await call('GET', '/api/history/filters');
+  assert.equal(unnamed.status, 409, unnamed.text);
   assert.equal((await answer({ answer: 'same', ...seen }, { from: none })).status, 409, 'the page is about another question than its answer');
   assert.equal((await answer({ answer: 'yes', ...seen }, { from: none })).status, 409);
   for (const wrong of [{ stored: null }, { stored: undefined }, { stored: OTHER_PAPERLESS }, { address: APP_PAPERLESS }, { address: undefined }, { connection: none }, { connection: undefined }]) {
