@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 3.6.0 - 2027-01-01
 
 A leaner and faster server, current AI models, a sturdier connection to
-Paperless-ngx, and current major versions of the main dependencies. Existing
-installs update without manual steps; saved settings and environment variables
-are unchanged, and version 3.5.1 still starts on the same data folder.
+Paperless-ngx, and current major versions of the main dependencies. Saved
+settings and environment variables are unchanged, and version 3.5.1 still starts
+on the same data folder. Two groups have something to do: people who use Ollama
+without a saved model, and people whose own programs change documents through the
+API. Both are in the list below.
 
 ### What you may notice after the update
 
@@ -17,6 +19,9 @@ are unchanged, and version 3.5.1 still starts on the same data folder.
   clear `false`, `no`, `off` or `0` switches on automatic writing.
 - **A changed Paperless address asks one question**: the same Paperless under a
   new address, or a different one. Until you answer, nothing is processed.
+- **Ollama without a saved model now starts with `qwen3.5:4b`** instead of
+  `llama3.2`. Run `ollama pull qwen3.5:4b` before the update. A model you saved or
+  set as `OLLAMA_MODEL` stays.
 - **Programs that use the API key may need one more header.** See "Changed"
   below. The webhook and "scan now" stay as they are.
 - **With ignore tags set, Tagvico's Paperless account has to see every tag.** A
@@ -34,7 +39,7 @@ endpoint, 5,000 documents), against the previous version on the same machine:
   Review first, and 7 instead of 10 in Automatic. Tagvico's own part of a scan
   is about three times as fast (2.3 times in Automatic). With a real model
   most of the time is still the wait for its answer.
-- **About half the memory when idle** (237 MB down to 137 MB) and a start that
+- **About 40 % less memory when idle** (237 MB down to 137 MB) and a start that
   is about a quarter faster. The OpenAI, Copilot, Codex and Discord libraries
   load when they are used.
 - **History opens at once.** The page data took about 330 ms because every
@@ -48,8 +53,8 @@ endpoint, 5,000 documents), against the previous version on the same machine:
 Checked against the providers' own documentation and model lists on
 2026-12-31; see [`docs/providers`](docs/providers/README.md).
 
-- New defaults for new setups: `gpt-6-luna` for the Codex and Copilot adapters
-  and `glm-5.3-flash` for OpenCode Go. Your saved model stays selected.
+- New defaults for new setups: `gpt-6-luna` for the Codex and Copilot adapters,
+  `glm-5.3-flash` for OpenCode Go and `qwen3.5:4b` for Ollama. Your saved model stays selected.
 - **Retired models say so.** Settings shows a notice when the saved model has
   been switched off or has an announced end date, with the suggested
   replacement, and a scan that meets a retired model stops with that message.
@@ -77,6 +82,14 @@ Checked against the providers' own documentation and model lists on
 - Telegram answers several people at the same time and waits when Telegram asks
   it to; Discord reconnects after a network failure. Uploads through a bot keep
   the tags Paperless set and follow your filing rules.
+
+### A second version, written in Blood (pre-alpha)
+
+- The repository now also holds [Tagvico in the Blood language](blood/README.md).
+  It uses the same data folder, and `scripts/switch-version.sh` changes to it and
+  back, each time with a checked copy of your data first. It is off unless you
+  switch, is not in the released image, and has no webhook and no bots yet. Only
+  try it with documents you can spare.
 
 ### Fixed
 

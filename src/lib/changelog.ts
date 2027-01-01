@@ -9,6 +9,39 @@ export type ChangelogEntry = {
 
 export const changelogEntries: ChangelogEntry[] = [
   {
+    version: '3.6.0',
+    date: '1 January 2027',
+    title: 'Faster scans and current models',
+    summary: 'Tagvico\'s own part of a scan is about three times as fast, it needs about 40 % less memory when idle, and all model lists are up to date.',
+    status: 'released',
+    groups: [
+      {
+        title: 'Faster and smaller',
+        items: [
+          'A scan asks Paperless for half as much in Review first, and for about a third less in Automatic.',
+          'The history opens at once, also with many tags.',
+          'The Docker image is 521 MB to download instead of 680 MB.'
+        ]
+      },
+      {
+        title: 'Models',
+        items: [
+          'Current defaults for every provider. Ollama starts with qwen3.5:4b instead of llama3.2. A model you saved stays selected.',
+          'Settings tells you when your saved model was switched off or soon will be, and names a replacement.'
+        ]
+      },
+      {
+        title: 'Safer with your documents',
+        items: [
+          'What a person edits while Tagvico works on a document stays.',
+          'After a change of the Paperless address, Tagvico asks whether it is the same Paperless before it touches a document.',
+          'Unclear amounts and dates wait for you instead of being guessed.',
+          'A Paperless workflow can have new documents filed right away.'
+        ]
+      }
+    ]
+  },
+  {
     version: '3.5.1',
     date: '14 December 2026',
     title: 'A faster chat and clearer setup',
@@ -356,4 +389,4 @@ export const changelogEntries: ChangelogEntry[] = [
   }
 ];
 
-export const currentChangelogAnnouncement = changelogEntries.find((entry) => entry.version === '3.5.1')!;
+export const currentChangelogAnnouncement = changelogEntries.find((entry) => entry.version === '3.6.0')!;

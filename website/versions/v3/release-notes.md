@@ -1,5 +1,27 @@
 # Release notes
 
+## v3.6.0
+
+Released 1 January 2027.
+
+Tagvico 3.6.0 is a leaner and faster server with current AI models. Apart from
+the wait for the model, scans are about three times as fast in Review first and
+about twice as fast in Automatic. Idle memory falls from 237 to 137 MB, and the
+image from 680 to 521 MB.
+
+Every provider has current default models, and Settings says when a saved model
+was switched off. New documents can be filed right away through a Paperless
+workflow. Paperless-ngx 3.6 works.
+
+Tagvico is more careful with your documents: edits made while it works survive,
+unclear amounts and dates wait for you, and after a change of the Paperless
+address it asks before it touches anything.
+
+The repository also holds a pre-alpha of Tagvico in the Blood language. It is not
+in the released image.
+
+Before you update, read [Upgrading to 3.6](./upgrading#upgrading-to-3-6).
+
 ## v3.5.1
 
 Released 14 December 2026.

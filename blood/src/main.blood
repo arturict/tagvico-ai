@@ -3,7 +3,7 @@
 namespace tagvico
 
 /// The Tagvico release this rewrite follows, and that it is not that release.
-pub const VERSION: str = "3.5.1-blood-pre-alpha"
+pub const VERSION: str = "3.6.0-blood-pre-alpha"
 pub const TOOLCHAIN: str = "0.0.28"
 
 const HEALTH: u32 = 1

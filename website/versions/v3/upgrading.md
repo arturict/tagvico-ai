@@ -57,6 +57,30 @@ review flow. These are navigation and presentation changes; existing history,
 conversations, provider credentials, automation rules and recovery queues stay
 in the same v3 data volume.
 
+## Upgrading to 3.6
+
+For most installations the usual image swap is enough. Saved settings stay, and
+version 3.5.1 still starts on the same data folder. Check these points:
+
+- **Ollama without a saved model** starts with `qwen3.5:4b` instead of
+  `llama3.2`. Run `ollama pull qwen3.5:4b` before the update. A model you saved,
+  or set as `OLLAMA_MODEL`, stays.
+- **Own programs that change documents through the API** have to send the header
+  `X-Tagvico-Connection` with the value from the response that gave them the
+  record. Otherwise they get `409`. The webhook and `/api/scan/now` stay as they
+  are. The [changelog](https://github.com/arturict/tagvico-ai/blob/main/CHANGELOG.md)
+  lists the addresses.
+- **With ignore tags**, the Paperless account of Tagvico has to see every tag. A
+  document with a tag it cannot see is left alone.
+- **With automatic filing**, more documents can wait for review, because an answer
+  without confidence values is no longer written.
+- **`DRY_RUN`** that is empty, `on` or misspelt now means Review first.
+- **Another Paperless address** makes Tagvico ask one question before it goes on.
+  If you answer that it is a different Paperless, you get a new Tagvico API key,
+  shown once.
+- **If you go back to 3.5.1** after connecting a different Paperless, it accepts the
+  old API key again. Set a new one.
+
 ## Upgrading to 3.5
 
 Version 3.5 changes the interface and one Compose default. It does not change
