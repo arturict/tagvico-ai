@@ -28,7 +28,9 @@ RUN set -eu; \
 WORKDIR /work
 COPY blood/package.blood blood/package.lock ./
 COPY blood/src ./src
-RUN /opt/blood/blood build --release -o /work/tagvico
+# The compiler moves folders in its cache, which fails (errno 18) for those of an earlier image
+# layer. So the cache does not become part of this one, and "blood test" starts with its own.
+RUN /opt/blood/blood build --release -o /work/tagvico && rm -rf /root/.cache/blood
 
 FROM debian:trixie-slim
 
