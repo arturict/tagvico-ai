@@ -19,10 +19,6 @@ The first two use the throwaway Paperless of `docker-compose.e2e.yml` and **dele
 it**. They refuse to work with a Paperless that does not have its test account. The AI endpoint is
 a fake one in `fake-ai.mjs`; no key and no request leaves the machine.
 
-The checks need a current version with pull request #85. Until that is in `main`, CI merges it into
-its checkout first; do the same on your machine:
-`git merge 74018dd85643344e82e2c56d57ce47f8744bdb37` on a branch you throw away.
-
 ```bash
 docker compose -f docker-compose.e2e.yml up -d --wait paperless-ngx
 CONTRACT_BASE_URL=http://localhost:3000 node --test tests/contract/contract.test.mjs

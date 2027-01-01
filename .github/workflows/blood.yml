@@ -42,17 +42,6 @@ jobs:
       TAGVICO_E2E_PAPERLESS_PORT: '4311'
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      # The checks are about both versions, and the current one needs pull request #85 for them.
-      # That one is merged first; until then it is added here, at the commit the checks were made for.
-      - name: Add pull request #85 while it is not in main
-        run: |
-          [ ! -e services/paperlessConnection.ts ] || { echo "It is there already."; exit 0; }
-          git fetch -q --no-tags origin 74018dd85643344e82e2c56d57ce47f8744bdb37
-          git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit FETCH_HEAD
-          echo "::notice::Checked together with pull request #85 at 74018dd."
 
       - name: Build with the pinned compiler
         run: |
@@ -103,17 +92,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      # The checks are about both versions, and the current one needs pull request #85 for them.
-      # That one is merged first; until then it is added here, at the commit the checks were made for.
-      - name: Add pull request #85 while it is not in main
-        run: |
-          [ ! -e services/paperlessConnection.ts ] || { echo "It is there already."; exit 0; }
-          git fetch -q --no-tags origin 74018dd85643344e82e2c56d57ce47f8744bdb37
-          git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit FETCH_HEAD
-          echo "::notice::Checked together with pull request #85 at 74018dd."
 
       - name: Set up Node
         uses: actions/setup-node@v7
