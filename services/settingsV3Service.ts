@@ -16,6 +16,7 @@ import { getWriteMode } from './writeMode';
 
 const providerRegistryModule = require('./providerRegistry');
 const providerRegistry = providerRegistryModule.default || providerRegistryModule;
+const promptPolicyService = require('./promptPolicyService');
 const tagGroupService = require('./tagGroupService');
 const cron = require('node-cron');
 const runtimeConfig = require('../config/config');
@@ -294,7 +295,7 @@ async function getSettings() {
       assignCustomFields: yes(effective.ACTIVATE_CUSTOM_FIELDS, true),
       assignOwner: yes(effective.ACTIVATE_OWNER_ASSIGNMENT, true),
       ownerProfiles: String(effective.OWNER_PROFILES || ''),
-      customPrompt: String(effective.CUSTOM_PROMPT || effective.TAGVICO_CUSTOM_PROMPT || ''),
+      customPrompt: promptPolicyService.customInstructions(effective),
       advancedSystemPrompt: String(effective.SYSTEM_PROMPT || '')
     },
     tags: {
